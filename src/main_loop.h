@@ -1,0 +1,856 @@
+/* Main-loop wiring (session 8 slice C): menus / tutor / audio
+ * driven from the frame loop, headless-testable.
+ *
+ * Until session 7 the pieces existed side by side but nothing in
+ * main.cpp connected them: the menu model was never loaded,
+ * submenu_word was unset so 0xf8xx submenu commands were unrouted,
+ * menu_action/begin_song were unset, the LIFETUTOR state machine
+ * was never driven, and the SoundPlayer / PCM sink were never fed.
+ * This is the coordinator object main.cpp owns.
+ *
+ * What is wired here, and on what evidence:
+ *  * Menu dispatch: raw WM_COMMAND ids are classified exactly as
+ *    the shim classifies them and handed to GameInputHandler, whose
+ *    menu_action hook lands in MainLoop_on_menu_event.  The loaded
+ *    MenuBar supplies submenu_word and MenuState checked marks are
+ *    refreshed for speed (_MenuMarkSpeedSelected 6:0x3a82) and
+ *    disasters (_MenuMarkDisasters 6:0x3ace, checked part only).
+ *  * _DoCommand subset (6:0xc986 -> _DoCommandB): ids 0..4 set
+ *    gSimSpeed, option toggles 0x7d2/0x7d7/0x7d8/0x7d9/0x7da/0x7ef/
+ *    0x801/0x86d, difficulty ids 0x7fc..0x7ff/0x842 via
+ *    set_difficulty + make_physics_consistent, and the
+ *    Disasters-menu toggles (plague 0x888, STD 0x7f4, heat 0x884,
+ *    cold 0x88c, flood 0x885, drought 0x886, fire 0x882,
+ *    poacher/dozer 0x866, no-disasters 0x86e).  Disaster start/end
+ *    bodies are reported through MainLoopHooks.disaster_body.
+ *    Comet 0x841 and teleport 0x843 are one-shot body hooks.
+ *    Everything else is counted unrouted and reported, never
+ *    guessed.
+ *  * Speed/pause -> world: MainLoop_on_timer_frame runs the
+ *    verified _Dawdle pacing (dawdle_plan) and calls
+ *    MainLoopHooks.tick_world when speed != 0.
+ *  * Tutor: MainLoop_start_tutorial runs _SetupTutorial, applies
+ *    its effects to SimState, installs menu bar 1; every timer
+ *    frame syncs the external mirrors and calls Tutor_engine with
+ *    _TickCount() = elapsed_ms/55.
+ *  * Audio (session 13, applying notes/session12_sound.md section
+ *    6): an embedded SoundMain (src/sound_main.h) over the caller's
+ *    PcmSink, advanced by the frame's elapsed ms (explicit clock,
+ *    no threads).  MainLoop_play_sfx_id / begin_song_id / stop_song
+ *    delegate to it, so the exact _PlayResourceSound gate truth
+ *    table replaces the old both-off approximation; the 0x7d7/
+ *    0x7d8/0x801 toggles delegate to SoundMain_toggle_* (driver/
+ *    capability gates + _gOptionKey title-restart quirk, 5:0xe83a);
+ *    0xfdac cycles via SoundMain_cycle_next_song (raw SZ codes,
+ *    skip 0x2afe, wrap past 0x2b01, MAINWNDPROC 11:0xdb1e).
+ *    SimState flags are authoritative: delegates sync sim ->
+ *    sound.config before and stats after, toggles/config-apply
+ *    write back to sim.  Payloads come from the user's own data
+ *    through hooks.  QRand pitch jitter is not plumbed (qrand 0):
+ *    _QRand 5:0x0014 shares the CRT rand stream, so drawing it
+ *    would move the simulation RNG sequence; see
+ *    notes/session13_sound.md.
+ *
+ * C17 conversion: was header-only; implementation moved to
+ * main_loop.c (report for CMake).  Hooks are {fn, ctx} pairs, NULL
+ * fn = unset.  Loader hooks that returned std::optional<T> now
+ * return bool and fill an initialised out-parameter (ownership
+ * transfers to the MainLoop).
+ *
+ * Session 10 slice D: panel wiring.  The session-9 ui_panels
+ * composites (BioLab win 12, SpeciesLab 13, ClimateLab 19, census
+ * graph 20, census diversity 17) are reachable from the running
+ * port: _ProcMenu bytes 0x47/0x48/0x49 (ClimateLab/BiologyLab/
+ * CensusWindow, already decoded in input_handlers) open panels
+ * here instead of only recording an open-window id, the species
+ * edit-menu actions (0x11/0x13..0x16) bring SpeciesLab forward,
+ * Edit/Map menu actions close the panel, and _DoEvent clicks
+ * (InputHooks.ui_event, filled by MainLoop_make_input_hooks) are
+ * routed to the active panel's click basics.  Drawing goes
+ * through MainLoop_draw_active_panel with caller-owned
+ * WingalfWindows/DrawContext (bring-your-own-data; main.c loads
+ * them).  Navigation that has no lifted _Proc* body yet is
+ * labelled reconstructed at each site in main_loop.c: BioLab
+ * main-tile click -> SpeciesLab.  No panel is open by default,
+ * so headless smoke rendering/checksums are unchanged until a
+ * panel is opened by menu, click navigation, or the --panel
+ * CLI flag.
+ *
+ * Session 15 slice A: SpeciesLab editing is reachable from
+ * main clicks (editor load on open, canvas paint/commit,
+ * picture cyclers + confirm-modal apply, gauges saved on
+ * close, menu undo/cut/copy/paste/clear in-front only) via
+ * borrowed MainLoopSpeciesLabHooks, and presentation
+ * dialog/news are modal (stop depth blocks tick/tutor/menu/
+ * panel input, DISASTERDLG 15 s auto-dismiss, queue FIFO).
+ * Evidence/citations: notes/session15_main.md.
+ *
+ * Session 12 slice A: all nine census windows are panels and
+ * clicks on the foreground census panel dispatch through the
+ * lifted _Proc* bodies (census_proc_handle, _DoEvent dispatch
+ * by win_id>>8 [V]), replacing the reconstructed census
+ * double-click graph<->diversity toggle.  Navigation results
+ * (census menu / prev-next, attractor -> food web, food-web
+ * Ctrl bar -> attractor, grid double-click -> SpeciesLab) open
+ * the target panel; a click for an open-but-not-foreground
+ * census window brings it forward without dispatching
+ * [H single-panel foreground model].  Caller popup/tutor/help
+ * behaviour goes through MainLoop_set_census_hooks; overlay
+ * data for the seven non-graph/diversity windows through
+ * MainLoop_set_census_overlay_data. */
+#ifndef SIMLIFE_MAIN_LOOP_H
+#define SIMLIFE_MAIN_LOOP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "c_util.h"
+#include "census_graph.h" /* census _Proc* dispatch (session 12) */
+#include "game_state_io.h"
+#include "help_viewer.h" /* WinHelp viewer (session 15) */ /* dawdle_plan, tick_count_from_ms */
+#include "input_handlers.h"
+#include "lifetutor.h"
+#include "menu_model.h"
+#include "menu_ui.h" /* session 18 menu-bar UI */
+#include "midi.h"
+#include "sim_init.h" /* set_difficulty, make_physics_consistent */
+#include "sim_state.h"
+#include "sound.h"
+#include "sound_main.h" /* embedded SoundMain (session 13) */
+#include "ui_panels.h" /* BioLabState, PanelStats, draw_*_window */
+
+typedef struct {
+    void (*fn)(void *ctx, int ticks);
+    void *ctx;
+} MainLoopTickWorldHook;
+typedef struct { void (*fn)(void *ctx); void *ctx; } MainLoopVoidHook;
+typedef struct {
+    void (*fn)(void *ctx, bool save_as);
+    void *ctx;
+} MainLoopSaveGameHook;
+typedef struct {
+    void (*fn)(void *ctx, const MenuEvent *ev);
+    void *ctx;
+} MainLoopMenuActionHook;
+typedef struct {
+    void (*fn)(void *ctx, int do_command_id, bool turning_on);
+    void *ctx;
+} MainLoopDisasterBodyHook;
+typedef struct {
+    void (*fn)(void *ctx, int value);
+    void *ctx;
+} MainLoopIntHook; /* do_command_unrouted, open/close window */
+/* Loader hooks: return false to leave current menu / silence in
+ * place (counted).  On true, *out ownership transfers. */
+typedef struct {
+    bool (*fn)(void *ctx, int menu_id, MenuBar *out);
+    void *ctx;
+} MainLoopLoadMenuBarHook;
+/* Session 18: WINGALF type-6 submenu popup by resource id. */
+typedef struct {
+    bool (*fn)(void *ctx, int popup_id, PopupMenu *out);
+    void *ctx;
+} MainLoopLoadPopupHook;
+typedef struct {
+    bool (*fn)(void *ctx, int song_id, SlBytes *out);
+    void *ctx;
+} MainLoopLoadSongHook;
+/* WINGALF index -> (payload, resource type 5 or 51). */
+typedef struct {
+    bool (*fn)(void *ctx, int wingalf_index, SlBytes *out_payload,
+               int *out_type);
+    void *ctx;
+} MainLoopLoadSfxHook;
+typedef struct {
+    void (*fn)(void *ctx, const TutorState *state);
+    void *ctx;
+} MainLoopTutorMessageHook;
+typedef struct {
+    void (*fn)(void *ctx, const char *text);
+    void *ctx;
+} MainLoopLogHook;
+
+typedef struct {
+    /* Advance the world n engine ticks (_Dawdle loop iterations). */
+    MainLoopTickWorldHook tick_world;
+    MainLoopVoidHook quit;
+    /* Sweep 2: _SelectScenarioDialog continuation after the
+     * _CheckSaveGame prompt (MenuAction_NewScenario). */
+    MainLoopVoidHook new_scenario;
+    MainLoopSaveGameHook save_game;
+    /* Observer for every decoded menu event. */
+    MainLoopMenuActionHook menu_action;
+    /* Disaster start/end body (DailyWorldIO territory). */
+    MainLoopDisasterBodyHook disaster_body;
+    MainLoopIntHook do_command_unrouted;
+    /* User-data loaders (bring-your-own-data). */
+    MainLoopLoadMenuBarHook load_menu_bar;
+    MainLoopLoadPopupHook load_popup;
+    MainLoopLoadSongHook load_song_smf;
+    MainLoopLoadSfxHook load_sfx_payload;
+    /* _PopUpHelpWin rendering (drawing layer pending). */
+    MainLoopTutorMessageHook tutor_message;
+    MainLoopIntHook open_window;
+    MainLoopIntHook close_window;
+    MainLoopLogHook log;
+    /* Session 18: dialog world effects (populate place/kill,
+     * build world).  action: 1 place, 2 kill, 3 build;
+     * a = count/size code, b = species index | plant<<8.
+     * Unset = counted in panel.dialog_actions only. */
+    struct {
+        void (*fn)(void *ctx, int action, int a, int b);
+        void *ctx;
+    } dialog_action;
+    /* _QBeep = MessageBeep (6 sites, sound_main trigger table);
+     * session 13.  Unset = counted in sound.stats.beeps only. */
+    MainLoopVoidHook beep;
+} MainLoopHooks;
+void MainLoopHooks_init(MainLoopHooks *self);
+
+typedef struct {
+    uint64_t frames;
+    uint64_t menu_commands;    /* dispatch_command calls */
+    uint64_t menu_events;      /* decoded MenuEvents seen */
+    uint64_t do_commands;      /* do_command() calls */
+    uint64_t do_commands_handled;
+    uint64_t do_commands_unrouted;
+    uint64_t world_ticks;      /* ticks requested of hook */
+    uint64_t tutor_engine_calls;
+    uint64_t tutor_messages;   /* pop_up_help_win firings */
+    int last_tutor_msg;
+    uint64_t sfx_played;
+    uint64_t sfx_dropped;      /* gated / no payload / decode */
+    uint64_t songs_started;
+    uint64_t songs_dropped;
+    int current_song;
+    uint64_t audio_frames_written;
+} MainLoopStats;
+void MainLoopStats_init(MainLoopStats *self);
+
+/* --- Panels (session 10) ----------------------------------------
+ * One panel is active at a time (the port draws it over the map;
+ * the original's multi-window manager is not lifted).  Window ids
+ * are the win_ ids (kind << 8) already used by open_windows. */
+typedef enum {
+    MainPanel_None = 0,
+    MainPanel_BioLab,          /* win 12, _ProcBiologyLab */
+    MainPanel_SpeciesLab,      /* win 13, _ProcSpeciesLab */
+    MainPanel_ClimateLab,      /* win 19, _ProcClimateLab */
+    MainPanel_CensusGraph,     /* win 20, _ProcCensusGraph */
+    MainPanel_CensusDiversity, /* win 17, _ProcCensusDiversity */
+    /* Session 12: remaining census windows (appended so the
+     * session-10 values above are unchanged). */
+    MainPanel_CensusEvaluation, /* win 21, _ProcEvaluation */
+    MainPanel_CensusGenePool,   /* win 22, _ProcCensusGenePool */
+    MainPanel_CensusAttractor,  /* win 23, _ProcCensusAttractor */
+    MainPanel_CensusMortality,  /* win 24, _ProcCensusMortality */
+    MainPanel_CensusPopulation, /* win 25, _ProcCensusPopulation */
+    MainPanel_CensusFoodWeb,    /* win 26, _ProcCensusFoodWeb */
+    MainPanel_CensusHistory,    /* win 28, _ProcCensusHistory */
+    /* Session 18: dialog panels (tutorial producers live here). */
+    MainPanel_Populate,         /* win 6, _DoPopulateDialog */
+    MainPanel_WorldDesign,      /* win 2, _ShowWorldDesignDLOG */
+    MainPanel_Physics,          /* win 16, _ProcPhysicsDlg */
+    MainPanel_AnimalGenome,     /* win 14, _ProcAnimalGenome */
+    MainPanel_PlantGenome       /* win 15, _ProcPlantGenome */
+} MainPanel;
+const char *MainPanel_name(MainPanel panel);
+/* win_ id for a panel, -1 for MainPanel_None. */
+int MainPanel_window_id(MainPanel panel);
+/* UiWindowKind for a panel (UiWindowKind_Edit for None; check
+ * panel != MainPanel_None first). */
+UiWindowKind MainPanel_window_kind(MainPanel panel);
+/* Panel for a _DoEvent window kind, MainPanel_None when the kind
+ * has no ui_panels composite. */
+MainPanel MainPanel_from_window_kind(UiWindowKind kind);
+/* Census kind for a panel; false for non-census panels. */
+bool MainPanel_census_kind(MainPanel panel, CensusWindowKind *out);
+MainPanel MainPanel_from_census_kind(CensusWindowKind kind);
+
+/* Session 15: SpeciesLab editing producer hooks.  The caller
+ * (main.c) owns the tile bank, species protos and RNG; MainLoop
+ * owns the editor model and click routing (_ProcSpeciesLab
+ * 8:0x2704).  resolve_species fills borrowed proto (1012 B) and
+ * inner (58 B, may be NULL for plants) pointers for the current
+ * plant_mode/species_index; edited fires after any commit/proto
+ * edit so the caller can supply the tile bank back to the world
+ * (main.c: World_set_species_tile_bank) before its read-back. */
+typedef struct {
+    TileSet *tiles; /* borrowed; NULL = selection-only panel */
+    SimRng *rng;    /* borrowed; picture getters draw QRandom */
+    bool (*resolve_species)(void *ctx, bool plant_mode,
+                            int species_index, uint8_t **proto,
+                            uint8_t **inner);
+    void (*edited)(void *ctx);
+    void *ctx;
+} MainLoopSpeciesLabHooks;
+static inline void MainLoopSpeciesLabHooks_init(
+    MainLoopSpeciesLabHooks *self) {
+    memset(self, 0, sizeof *self);
+}
+
+typedef struct {
+    MainPanel active;
+    /* Shared BioLab/SpeciesLab selection state (ui_panels). */
+    BioLabState bio;
+    /* Session 15 SpeciesLab editor state: scratch editor loaded
+     * on panel open (_InitSpeciesLab 8:0x175a), pending picture
+     * values + dirty flags (DGROUP 0x6136/0x6138/0x613a), gauge
+     * values saved to the proto on close (_CloseSpeciesLab
+     * 8:0x1b10: 0xd35->proto+0x31, 0xd36->+0x3ed, 0xd37->+0x3ec). */
+    SpeciesLabEditor lab_editor;
+    bool lab_editor_loaded;
+    int lab_picture[3];
+    bool lab_picture_dirty[3];
+    GenomeThresholds lab_gauges;
+    bool lab_gauges_loaded;
+    MainLoopSpeciesLabHooks lab_hooks;
+    uint64_t lab_paints, lab_commits, lab_picture_applies,
+        lab_gauge_saves, lab_menu_edits, lab_ignored_clicks;
+    /* Census diversity input: per-species counts, row-major as
+     * draw_diversity_grid expects (24 animal / 64 plant cells). */
+    bool census_animal_mode;
+    uint32_t census_counts[64];
+    size_t census_count_count;
+    /* Census graph input: 4 series x up to 50 points (the
+     * original's 50-slot ring width), colours in
+     * kCensusGraphColors order.  Series semantics are the
+     * caller's (main.c records alive/species totals); the lifted
+     * _UpdateCensusGraph data filling is still unlifted. */
+    uint32_t graph_values[4][50];
+    size_t graph_count; /* points per series */
+    /* Census _Proc* state/hooks/result (session 12).  sim is
+     * bound by MainLoop_init; zoo/leaf presence, history and
+     * food-web ranked arrays are the caller's to fill (main.c
+     * sync patch in notes/session12_census.md).  census_data
+     * feeds draw_census_overlay_window for the seven census
+     * panels other than graph/diversity. */
+    CensusProcState census_state;
+    CensusProcHooks census_hooks;
+    CensusProcResult last_census_result;
+    CensusOverlayData census_data;
+    uint64_t census_dispatches; /* census_proc_handle calls */
+    int origin_x, origin_y; /* framebuffer origin for drawing;
+                             * auto-layout (session 11) rewrites
+                             * these at draw time unless explicit */
+    bool origin_explicit;   /* set via MainLoop_set_panel_origin */
+    int surface_w, surface_h; /* last drawn framebuffer size;
+                               * bounds census popups (hunt 4) */
+    /* Borrowed window definitions for draw + click geometry;
+     * must outlive the MainLoop (main.c owns them). */
+    const WingalfWindows *windows;
+    PanelStats last_draw_stats;
+    PanelAction last_click_action;
+    uint64_t opens;
+    uint64_t closes;
+    uint64_t draws;
+    uint64_t draw_failures; /* active panel, no window definition */
+    uint64_t clicks;        /* press events routed to the panel */
+    uint64_t click_actions; /* clicks that changed state/panel */
+    /* Session 18 dialog state.  Populate: mode 9/10/11
+     * (_DoPopulateDialog local_e0: 9/10 place, 11 kill),
+     * count clamped 1..400 (_gPopulatePlaceNumber), species
+     * selection from the species box.  WorldDesign: size code
+     * (0/1/4/0x10) + option bits. */
+    int populate_mode;
+    int populate_count;
+    int populate_species;
+    bool populate_plant;
+    int world_size_code;
+    uint32_t world_options;
+    uint64_t dialog_actions; /* populate/build hook firings */
+    /* Session 18 SpeciesLab popups: pop<->proto mode
+     * (0xd1a pop->proto _DoPopulation2Protoype, 0xd1b
+     * proto->pop), icon-select popup 0xd30 open state +
+     * chosen icon, rename 0xd34 text entry (NE dialog 400;
+     * name copied to proto+0xc on OK), drag-paint stroke. */
+    bool lab_proto_mode;
+    bool lab_icon_popup_open;
+    int lab_icon_choice; /* -1 none */
+    bool lab_rename_active;
+    char lab_rename_text[32];
+    char lab_species_name[32];
+    bool lab_dragging;
+    uint64_t lab_popup_actions;
+} MainPanelState;
+void MainPanelState_init(MainPanelState *self);
+
+typedef struct {
+    SimState *sim;   /* not owned */
+    PcmSink *sink;   /* not owned */
+    MainLoopHooks hooks;
+    /* Session 13: the sound adoption layer, embedded.  The union
+     * keeps the pre-session-13 `loop.player` spelling (main.c
+     * --song report, mainloop8 test) valid: SoundMain.player is
+     * its first member, so &loop.player == &loop.sound.player
+     * (static-asserted in main_loop.c).  New code uses loop.sound. */
+    union {
+        SoundMain sound;
+        SoundPlayer player;
+    };
+    Tutor tutor;
+    GameInputHandler *input; /* not owned; bind before dispatching */
+    struct { bool has; MenuBar value; } menu_bar;
+    int menu_bar_id;
+    MenuState menu_state;
+    /* Session 18: interactive menu bar + NE accelerator table
+     * handle (shim Haccel, 0 = none loaded). */
+    MenuUi menu_ui;
+    int accel_handle;
+    /* Open window ids, sorted array (was std::set<int>). */
+    struct { int *data; size_t size, cap; } open_windows;
+    MainPanelState panel;
+    /* Session 15 modal dialog/news (dialog_render.h plans):
+     * _ShowDisasterDialog 5:0xada0 / _DisasterOver 5:0xae54 /
+     * _ShowGeneralDialog 5:0xa968 stop the simulation
+     * (_StopSimulation 11:0xabcc depth++) and present a modal
+     * box; dismissal restarts (11:0xac0a) except the preserved
+     * general-dialog quirk where an unmapped MessageBox result
+     * leaves the depth raised.  While sim_stop_depth > 0 the
+     * timer frame does not tick the world or tutor, and menu /
+     * panel input is blocked (counted); the DISASTERDLG 15 s
+     * auto-dismiss timer still advances.  Further dialogs queue
+     * FIFO (the original shows them synchronously in sequence;
+     * the presentation log batches, so the port queues). */
+    struct {
+        bool open;
+        int kind; /* MainModalKind */
+        int code; /* disaster code / general dialog id */
+        int news_index, news_event;
+        int style;       /* MessageBox style (general) */
+        int bitmap_id;   /* DISASTERDLG paint bitmap */
+        int pending;     /* MainModalPending confirm action */
+        uint64_t elapsed_ms;
+        bool iconic;     /* IsIconic(main) gate input */
+        struct {
+            int kind, code, news_index, news_event, style, pending;
+        } queue[8];
+        int queue_count;
+        uint64_t shown, dismissed, auto_dismissed, suppressed,
+            queued, queue_dropped, blocked_ticks, blocked_inputs;
+        int last_result, last_return;
+        int focus; /* hunt 7: keyboard-focused button index */
+    } modal;
+    int sim_stop_depth;  /* _StopSimulation nesting depth */
+    /* Session 15 WinHelp viewer adoption: document loaded lazily
+     * from user-supplied SL31.HLP/SL30.HLP bytes (main owns file
+     * choice: SL31 first, SL30 fallback; both extract identical
+     * text).  View borrows document topics. */
+    WinHelpDocument help_doc;
+    WinHelpView help_view;
+    bool help_loaded;
+    int timer_period_ms; /* 34 active / 340 inactive restart */
+    bool app_active;     /* DGROUP 0x1fcc inactive flag */
+    bool update_all_wind;
+    uint64_t clock_ms;
+    int64_t last_dawdle_tick;
+    MainLoopStats stats;
+} MainLoop;
+
+/* hooks may be NULL (all unset); copied by value otherwise.
+ * self must be zeroed or previously initialised/freed. */
+void MainLoop_init(MainLoop *self, SimState *sim, PcmSink *sink,
+                   const MainLoopHooks *hooks);
+void MainLoop_free(MainLoop *self);
+
+/* The input handler is constructed after the loop (its hooks
+ * forward here); bind it before dispatching. */
+static inline void MainLoop_bind_input(MainLoop *self,
+                                       GameInputHandler *handler) {
+    self->input = handler;
+}
+/* Fills the forwarding hooks into initialised out (all other hooks
+ * unset); the caller may add apply_tool / inspect_cell /
+ * single_step on top before constructing the handler.  Session 10:
+ * ui_event is also filled (panel click routing); overriding it
+ * disconnects panel clicks.  The hooks' ctx is the MainLoop,
+ * which must outlive the handler. */
+void MainLoop_make_input_hooks(MainLoop *self, InputHooks *out);
+
+static inline const MenuBar *MainLoop_menu_bar(const MainLoop *self) {
+    return self->menu_bar.has ? &self->menu_bar.value : NULL;
+}
+/* _TickCount(): 55 ms units. */
+static inline uint32_t MainLoop_now_ticks(const MainLoop *self) {
+    return (uint32_t)tick_count_from_ms((uint32_t)self->clock_ms);
+}
+static inline bool MainLoop_is_window_open(const MainLoop *self,
+                                           int window_id) {
+    for (size_t i = 0; i < self->open_windows.size; ++i) {
+        if (self->open_windows.data[i] == window_id) return true;
+        if (self->open_windows.data[i] > window_id) break;
+    }
+    return false;
+}
+
+/* _ms_InitMenu(id): 0 normal, 1 tutorial, 2 cheat/mutant. */
+bool MainLoop_install_menu_bar(MainLoop *self, int menu_id);
+/* Takes ownership of *bar (re-initialised empty on return). */
+void MainLoop_set_menu_bar(MainLoop *self, MenuBar *bar, int menu_id);
+
+/* Synthetic or backend WM_COMMAND through the real handler.
+ * Classification mirrors the shim. */
+long MainLoop_dispatch_command(MainLoop *self, int command);
+
+/* --- Session 18 menu-bar UI + accelerators ----------------------
+ * Key/mouse entry points for main.c's event loop, in Win16
+ * message-loop order: modal first (existing), then the menu
+ * modal loop, then TranslateAccelerator, then game keys.
+ * Both return true when consumed; activation dispatches the
+ * command through MainLoop_dispatch_command.  font may be NULL
+ * (fallback metrics; must match the draw font for hit tests). */
+bool MainLoop_on_menu_key(MainLoop *self, int vk, bool alt,
+                          bool ctrl, bool shift);
+bool MainLoop_on_menu_mouse(MainLoop *self, const ResolvedFont *font,
+                            int kind, int x, int y, int surface_w,
+                            int surface_h);
+static inline bool MainLoop_menu_engaged(const MainLoop *self) {
+    return MenuUi_active(&self->menu_ui);
+}
+void MainLoop_close_menu(MainLoop *self);
+bool MainLoop_draw_menu(MainLoop *self, Framebuffer *fb,
+                        DrawContext *ctx);
+/* Register the shim accelerator table loaded from the user's
+ * SIMLIFEW.EXE (shim_load_ne_ui_resources return). */
+static inline void MainLoop_set_accelerator(MainLoop *self,
+                                            int handle) {
+    self->accel_handle = handle;
+}
+/* Win16 TranslateAccelerator for one key/char message: on a
+ * match the posted WM_COMMAND is drained and dispatched here,
+ * true returned (caller must not dispatch the key to the game).
+ * message is kWmKeyDown/kWmSysKeyDown/kWmChar/kWmSysChar, vk the
+ * virtual-key or character code.  Modifier state is read from
+ * the shim key state, as in the original message loop. */
+bool MainLoop_translate_accelerator(MainLoop *self, int message,
+                                    int vk);
+
+/* _DoCommand(id, 0) supportable subset; true = handled here. */
+bool MainLoop_do_command(MainLoop *self, int id);
+
+/* --- Tutor ----------------------------------------------------- */
+/* _SetupTutorial + install tutorial menu (bar 1).  Returns the
+ * applied effects for logging/tests. */
+TutorSetupEffects MainLoop_start_tutorial(MainLoop *self);
+static inline bool MainLoop_tutor_active(const MainLoop *self) {
+    return self->tutor.state.curr_msg != 0 ||
+           self->tutor.state.menu_installed;
+}
+/* The game reports the player did what message `msg` asked. */
+void MainLoop_tutor_response(MainLoop *self, int msg, uint32_t delay);
+/* Session 18: _ProcEditEvent tool-use producers (seg06
+ * 0x7c54; disasm push/call sites in address order).  tool is
+ * gBioEditTool.  Called by main's apply/inspect hooks. */
+void MainLoop_on_edit_tool_use(MainLoop *self, int tool);
+
+/* --- Audio (session 13: delegates to embedded SoundMain) -------- */
+/* Flag/stats synchronisation.  SimState is authoritative for the
+ * three flags (gMusicOn/gAnimalSoundOn/gSoundOn); every delegate
+ * below syncs sim -> sound.config first and stats after, so a
+ * caller may set sim flags at any time (existing tests do so
+ * after MainLoop_init).  Call sync_from_sim explicitly before
+ * handing &loop.sound to the sound_main hook adapters (world/
+ * daily/engine installation is the coordinator's). */
+void MainLoop_sound_sync_from_sim(MainLoop *self);
+void MainLoop_sound_sync_stats(MainLoop *self);
+/* _PlayResourceSound(id) with the exact gate truth table
+ * (sound_sfx_gate_allows) + rate limiter.  qrand_value is the
+ * caller's QRand jitter draw for the rate table; pass 0 (the
+ * port does not draw QRand -- it would move the sim RNG stream,
+ * notes/session13_sound.md). */
+bool MainLoop_play_sfx_id(MainLoop *self, int id, int qrand_value);
+/* _SZ_BeginSong by song index 0..8 (5 has no record), music-gated,
+ * volume 0x3f (event songs). */
+bool MainLoop_begin_song_id(MainLoop *self, int song_id);
+/* _SZ_BeginSong by index with explicit (dead, recorded) volume:
+ * the engine_loops begin_song hook shape (DIE 8/0x3f,
+ * extinction ALLDIE 2/0x3f / DEATH 0/0x3e). */
+bool MainLoop_begin_song_index(MainLoop *self, int song_index,
+                               int volume);
+/* _SZ_BeginSong by raw code 0x2af9+index: the sim_one
+ * DisasterHooks shape (WARN 0x2b00/0x3f, _StartHeatWave
+ * 2:0x5b2f, _StartColdWave 2:0x5b6b). */
+bool MainLoop_begin_song_sz(MainLoop *self, int sz_code, int volume);
+/* WINMAIN startup title song (11:0xea18, TITLE/126, before
+ * _ShowIntro), music-gated.  main.c call, after menu install and
+ * after CFG/profile flags are applied, before the frame loop:
+ *     MainLoop_begin_title_song(&main_loop);
+ * Returns false (counted dropped) when music is off, as in the
+ * original. */
+bool MainLoop_begin_title_song(MainLoop *self);
+/* MAINWNDPROC 0xfdac cycle (11:0xdb1e): raw-code skip/wrap via
+ * SoundMain_cycle_next_song, volume 126.  The input handler's
+ * begin_song hook is wired to this; its counter argument (the
+ * mirrored raw code) is ignored, SoundMain.cycle_code owns it. */
+bool MainLoop_cycle_next_song(MainLoop *self);
+/* Daily code-space adapters (daily.c codes: song k = index+1,
+ * sfx k = id-10006), for the coordinator's daily/world wiring.
+ * qrand 0, see above. */
+bool MainLoop_daily_begin_song(MainLoop *self, int daily_code);
+bool MainLoop_daily_play_sound(MainLoop *self, int daily_code);
+/* _SZ_EndSong/_StopSong: stop queued audio, clear current song. */
+void MainLoop_stop_song(MainLoop *self);
+void MainLoop_end_song(MainLoop *self); /* alias of stop_song */
+/* _QBeep: counted, forwarded to hooks.beep when set. */
+void MainLoop_beep(MainLoop *self);
+/* MAINWNDPROC deactivate/activate (11:0xd44a): deactivate stops
+ * the song and saves+zeroes the three flags in sim and sound;
+ * activate restores them, no song restart. */
+void MainLoop_sound_deactivate(MainLoop *self);
+void MainLoop_sound_activate(MainLoop *self);
+/* Parse + render + enqueue an SMF song (Replace mode), ungated:
+ * the --song CLI path, not _SZ_BeginSong.  song_id is recorded
+ * in stats (-1 = unknown). */
+bool MainLoop_begin_song_smf(MainLoop *self, SlConstByteSpan smf_bytes,
+                             int song_id);
+/* Copies *pcm; the caller keeps ownership and must free it. */
+bool MainLoop_enqueue_pcm(MainLoop *self, const PcmBuffer *pcm,
+                          SoundPlayMode mode);
+/* CFG/profile apply (WINMAIN GetProfileInt [SimLife] music/
+ * animalsound/othersound; SIMLIFEW.CFG "Sound Mode: N").  Text
+ * is caller-read (paths/storage are main.c's decision); applied
+ * values write back to the sim flags.  Missing keys keep current
+ * values (the original default rule).  apply_profile returns the
+ * number of keys applied; apply_cfg returns true when a Sound
+ * Mode line was found.  Sound Mode 0 gating is a labelled
+ * hypothesis, off unless set_cfg_gates(true). */
+bool MainLoop_sound_apply_cfg_text(MainLoop *self, const char *text);
+int MainLoop_sound_apply_profile_text(MainLoop *self, const char *text);
+void MainLoop_sound_set_cfg_gates(MainLoop *self, bool gates);
+/* Exit write-back text for the three profile keys (caller-owned,
+ * sl_string_free).  Syncs from sim first. */
+SlString MainLoop_sound_profile_text(MainLoop *self);
+/* Port master gain/mute (not an original control): 0..512 q8,
+ * 256 unity; 0 also stops queued audio. */
+void MainLoop_sound_set_master_gain_q8(MainLoop *self, int gain_q8);
+
+/* --- Frame ----------------------------------------------------- */
+/* One timer frame (34 ms active / 340 ms inactive in the
+ * original).  tick_world_enabled=false keeps headless smoke
+ * checksums unchanged while tutor/audio/menu still advance. */
+void MainLoop_on_timer_frame(MainLoop *self, uint64_t elapsed_ms,
+                             bool tick_world_enabled);
+
+/* Checked marks for speed + disaster menu items. */
+void MainLoop_refresh_menu_marks(MainLoop *self);
+
+/* --- Panels (session 10) ---------------------------------------- */
+/* Borrowed WINGALF window definitions (draw + click geometry).
+ * NULL clears them; panels then open/route but cannot draw. */
+static inline void MainLoop_set_panel_windows(
+    MainLoop *self, const WingalfWindows *windows) {
+    self->panel.windows = windows;
+}
+static inline MainPanel MainLoop_active_panel(const MainLoop *self) {
+    return self->panel.active;
+}
+static inline void MainLoop_set_panel_origin(MainLoop *self, int x,
+                                             int y) {
+    self->panel.origin_x = x;
+    self->panel.origin_y = y;
+    self->panel.origin_explicit = true;
+}
+/* Session 11 panel layout: framebuffer origin for the active
+ * panel.  Explicit origin wins.  Otherwise the panel window's
+ * client bounding box (from the WINGALF object client_rects,
+ * i.e. _win_Recalc output; title objects sit at y=-18) is
+ * centred in the framebuffer -- deterministic, data-driven, and
+ * the closest analogue of the original's authored 640x480-era
+ * window rects (BioLab 140,160 380x190, SpeciesLab 100,125
+ * 445x330, ClimateLab 75,160 445x215, census graph 200,115
+ * 330x315, diversity 200,115 280x260; header flag bit7
+ * centre-on-screen is clear on all five, so authored position
+ * was the original layout, but the port framebuffer is the
+ * 512x256 map surface, where authored origins would clip
+ * harder than centring).  Session 12: on a framebuffer at
+ * least 640x480 a census panel instead uses its authored
+ * WINGALF header-rect origin when that rect fits [H: header
+ * words 0/1 are the authored left/top].  Panels larger than
+ * the framebuffer centre-clip equally on both sides.  No
+ * window definition:
+ * stored origin.  MainLoop_draw_active_panel stores the result
+ * back into panel.origin_x/y so click geometry
+ * (main_loop_panel_object_rect) and the ev->x/y translation in
+ * MainLoop_on_panel_event use the same origin. */
+void MainLoop_panel_layout_origin(const MainLoop *self, int fb_width,
+                                  int fb_height, int *out_x,
+                                  int *out_y);
+/* Open a panel (MainPanel_None closes).  Switching closes the
+ * previous panel window and opens the new one through the
+ * open_window/close_window hooks and open_windows, and sets the
+ * matching redraw flag (gRedrawBioLab / gRedrawCensus /
+ * gRedrawWeather).  Returns true when the active panel changed
+ * or was already the requested panel. */
+bool MainLoop_open_panel(MainLoop *self, MainPanel panel);
+void MainLoop_close_panel(MainLoop *self);
+/* Feed BioLab/SpeciesLab species presence (present may be NULL =
+ * none present).  selected is clamped to 0..31. */
+void MainLoop_set_panel_species(MainLoop *self, bool plant_mode,
+                                const bool present[32], int selected);
+/* Feed census diversity counts (copied, at most 64). */
+void MainLoop_set_census_counts(MainLoop *self, const uint32_t *counts,
+                                size_t count, bool animal_mode);
+/* Replace one census graph series (0..3, at most 50 points);
+ * graph_count becomes the longest series length. */
+void MainLoop_set_graph_series(MainLoop *self, int series,
+                               const uint32_t *values, size_t count);
+/* Append one census sample (shift-left ring of 50): series 0..3
+ * take the four values in order.  main.c samples alive/species
+ * totals when the world tick count changes; the original's
+ * daily _GetSpeciesStatsDay filling is unlifted, so this is port
+ * sampling, not lifted behaviour. */
+void MainLoop_record_census_sample(MainLoop *self, uint32_t series0,
+                                   uint32_t series1, uint32_t series2,
+                                   uint32_t series3);
+/* Census popup/tutor/help hooks (copied; NULL clears).  The
+ * open_census/open_species_lab hooks are observers: MainLoop
+ * performs the navigation itself from the proc result. */
+void MainLoop_set_census_hooks(MainLoop *self,
+                               const CensusProcHooks *hooks);
+/* Overlay data for evaluation/gene-pool/attractor/mortality/
+ * population/food-web/history drawing (copied; the tile_hook
+ * pointer inside is borrowed).  NULL resets to empty. */
+void MainLoop_set_census_overlay_data(MainLoop *self,
+                                      const CensusOverlayData *data);
+/* Draw the active panel over fb via the ui_panels composite for
+ * its window.  False when no panel is active or its window
+ * definition is unavailable (counted in draw_failures); fb is
+ * untouched then.  hook/hits may be NULL.  Clears the panel's
+ * redraw flag on success. */
+bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
+                                DrawContext *ctx,
+                                const PanelTileHook *hook,
+                                HitRectVec *hits);
+/* Route one _DoEvent click to the active panel.  Wired into
+ * InputHooks.ui_event by MainLoop_make_input_hooks; also callable
+ * directly with synthetic events.  Press events only (left
+ * down / left double-click; modifier_word shift bits 0-1, ctrl
+ * bit 2).  Census clicks dispatch to census_proc_handle for
+ * the foreground census panel; a census click for an open but
+ * non-foreground census window brings it forward and is
+ * consumed without dispatching [H]; other non-active kinds
+ * are ignored.  Returns true when the click was handled by a
+ * census proc, changed panel/selection state, or foregrounded
+ * a census window. */
+bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev);
+/* Session 18: rename text entry (0xd34) + drag-paint.
+ * on_char returns true while rename owns the keyboard
+ * (printable append, Backspace, Enter commit, Esc cancel).
+ * on_panel_drag: button down/move/up in framebuffer coords
+ * while SpeciesLab is active; paints canvas cells along the
+ * stroke without restarting it (begin_stroke once). */
+bool MainLoop_on_char(MainLoop *self, int ch);
+bool MainLoop_rename_active(const MainLoop *self);
+/* Sweep 3: rename dialog owns KeyDown (swallowed; action
+ * arrives as Char).  True while rename is active. */
+bool MainLoop_on_rename_key(MainLoop *self, int vk);
+/* Sweep 3: focus/capture loss -- cancel menu engagement,
+ * SpeciesLab drag stroke and census popup (held-button /
+ * modal-loop states); modal/help/rename persist. */
+void MainLoop_cancel_input_transients(MainLoop *self);
+bool MainLoop_on_panel_drag(MainLoop *self, int x, int y,
+                            bool down);
+/* Session 18: census popup hover producer (mouse-move):
+ * feeds census_popup_species_hover / menu hit while a popup
+ * is open; true when a popup consumed the move. */
+bool MainLoop_on_mouse_move(MainLoop *self, int x, int y);
+
+/* --- SpeciesLab editing producer (session 15) ------------------- */
+/* Install borrowed tile/proto/RNG hooks (copied; NULL clears).
+ * If SpeciesLab is already active the editor loads immediately. */
+void MainLoop_set_species_lab_hooks(
+    MainLoop *self, const MainLoopSpeciesLabHooks *hooks);
+/* (Re)load editor/picture/gauges for the current selection
+ * (_InitSpeciesLab); saves outgoing gauges first when a
+ * different species was loaded.  False without hooks/proto. */
+bool MainLoop_species_lab_reload(MainLoop *self);
+
+/* --- Modal dialog/news (session 15) ----------------------------- */
+typedef enum {
+    MainModal_None = 0,
+    MainModal_Disaster,       /* _ShowDisasterDialog 5:0xada0 */
+    MainModal_DisasterOver,   /* _DisasterOver 5:0xae54 (news) */
+    MainModal_General,        /* _ShowGeneralDialog 5:0xa968 */
+    MainModal_GeneralStop,    /* _ShowGeneralStopDialog 5:0xa9f4 */
+    MainModal_SavePrompt      /* _CheckSaveGame 7:0x1028 (sweep 2) */
+} MainModalKind;
+typedef enum {
+    MainModalPending_None = 0,
+    MainModalPending_SpeciesLabPictureApply,
+    /* Session 18: _BagTheTutorial confirm (general dialog
+     * 0x3f0) when closing a dialog inside its tutor range. */
+    MainModalPending_BagTutorial,
+    MainModalPending_SavePromptQuit,
+    MainModalPending_SavePromptNewScenario
+} MainModalPending;
+
+static inline bool MainLoop_modal_open(const MainLoop *self) {
+    return self->modal.open;
+}
+static inline bool MainLoop_simulation_stopped(const MainLoop *self) {
+    return self->sim_stop_depth > 0;
+}
+/* _StopSimulation 11:0xabcc / _RestartSimulation 11:0xac0a:
+ * depth nesting; restart to zero resets the dawdle tick (no
+ * catch-up burst) and records the timer period (340 ms when
+ * the inactive flag DGROUP 0x1fcc is clear, else 34 ms -- the
+ * port has no inactive flag, so 34 ms; labelled). */
+void MainLoop_stop_simulation(MainLoop *self);
+/* Session 18: WM_ACTIVATEAPP inactive flag (DGROUP 0x1fcc):
+ * timer period 340 ms inactive / 34 ms active. */
+void MainLoop_set_app_active(MainLoop *self, bool active);
+void MainLoop_restart_simulation(MainLoop *self);
+/* Present (or queue) a modal.  Disaster/news honour the
+ * !iconic && gMessagesOn gate: gated out = suppressed, no stop,
+ * returns false.  General dialogs honour general_dialog_plan
+ * (iconic early return for 0x3eb/0x40b returns true with
+ * nothing shown).  pending runs on a confirming dismissal. */
+bool MainLoop_show_disaster_dialog(MainLoop *self, int code);
+bool MainLoop_show_disaster_over_news(MainLoop *self, int news_index,
+                                      int event);
+bool MainLoop_show_general_dialog(MainLoop *self, int dialog_id,
+                                  MainModalPending pending);
+bool MainLoop_show_general_stop_dialog(MainLoop *self);
+/* _CheckSaveGame 7:0x1028: Yes/No/Cancel MessageBox
+ * (_YesNoCancelDialog 5:0xb23e, style 0x23, stop/restart).
+ * Yes saves via hooks.save_game then runs the pending
+ * action; No runs it; Cancel aborts.  String ids: quit
+ * 0x7d7 (6:0x4177), new scenario 0x7d8 (6:0x40fb) -- text
+ * is WINGALF type-10 user data, not embedded. */
+bool MainLoop_show_save_prompt(MainLoop *self,
+                               MainModalPending pending);
+/* Dismiss the open modal with a MessageBox/DISASTERDLG result
+ * (1 OK, 6 Yes, 7 No, ...).  Returns the _ShowGeneralDialog
+ * return value for general dialogs, 1 for DISASTERDLG kinds,
+ * 0 when no modal was open.  Queued modals present next. */
+int MainLoop_dismiss_modal(MainLoop *self, int box_result);
+/* Click in surface coords: dismisses when a button is hit. */
+bool MainLoop_on_modal_click(MainLoop *self, int x, int y,
+                             int surface_w, int surface_h);
+/* Hunt 7: modal keyboard (Win16 DialogBox chrome, reconstructed
+ * like the modal box itself): Tab/Left/Right cycle the focused
+ * button, Enter/Space activate it, Escape cancels when a
+ * cancel button exists (ignored otherwise, as MessageBox).  Returns
+ * true when the key was consumed by the modal. */
+bool MainLoop_on_modal_key(MainLoop *self, int vk);
+bool MainLoop_on_modal_key_ex(MainLoop *self, int vk, bool shift);
+/* Hunt 7: help-viewer keyboard (reconstructed WinHelp chrome):
+ * Escape closes, Up/Down scroll a line, PageUp/PageDown a page.
+ * Returns true when consumed (viewer open). */
+bool MainLoop_on_help_key(MainLoop *self, int vk);
+/* Draw the open modal over fb; false when none is open. */
+bool MainLoop_draw_modal(MainLoop *self, Framebuffer *fb);
+/* Session 15 help viewer: load .HLP bytes, open contents or a
+ * context id (HELP_CONTENTS / HELP_CONTEXT), scroll, close,
+ * draw overlay box (text lines via help_view; glyph rendering
+ * reconstructed bars, exact text exposed through the view). */
+bool MainLoop_load_help(MainLoop *self, SlConstByteSpan hlp_bytes);
+bool MainLoop_open_help_contents(MainLoop *self);
+bool MainLoop_open_help_context(MainLoop *self, uint32_t context_id);
+void MainLoop_scroll_help(MainLoop *self, int delta_lines);
+void MainLoop_close_help(MainLoop *self);
+bool MainLoop_help_open(const MainLoop *self);
+bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb);
+
+#endif /* SIMLIFE_MAIN_LOOP_H */

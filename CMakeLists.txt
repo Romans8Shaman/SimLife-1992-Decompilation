@@ -1,0 +1,682 @@
+cmake_minimum_required(VERSION 3.20)
+project(simlife_port C)
+
+# SimLife native port (bring-your-own-data: no original assets/code
+# are bundled; the user supplies data files from their own copy).
+# Portable by construction: the core library is plain C17 with no
+# POSIX/Win32/SDL calls; OS-shaped code lives in simlife_platform
+# (src/platform.c), whose SDL and Win32 backends are compiled only
+# when available.  The headless software-framebuffer backend is
+# always available.  Build entry points: CMakePresets.json
+# (linux-*, mingw-cross-x64, windows-msvc-*, msys2-ucrt64) and
+# cmake/toolchains/*.cmake; exact commands and tested/untested
+# status are in notes/windows_build.md (session 6).
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+# Strict C17 hides POSIX declarations (lstat, readlink, ...) on
+# glibc; implicit declarations are errors on GCC 14+.  Define the
+# feature macros for every non-Windows target (RC1 fix; c_util.h
+# also defines them when included first).
+if(NOT WIN32)
+  add_compile_definitions(_POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+endif()
+
+option(SIMLIFE_ENABLE_SDL
+       "Use SDL2/SDL3 window backend if found (headless always works)" ON)
+option(SIMLIFE_WIN32_SUBSYSTEM
+       "Build simlife_port as a Windows GUI-subsystem app (WinMain, no console)"
+       OFF)
+option(SIMLIFE_STATIC_RUNTIME
+       "Static C runtime: MSVC /MT, mingw -static-libgcc"
+       OFF)
+# User-supplied disc extraction for the data-dependent tests.  Cache
+# variable (not just $ENV) so it can be set from a preset or with
+# -DSIMLIFE_DISC_DIR=... in PowerShell/MSYS2 without env juggling;
+# initialised from the environment for compatibility.
+set(SIMLIFE_DISC_DIR "$ENV{SIMLIFE_DISC_DIR}" CACHE PATH
+    "Path to user-supplied SimLife disc extraction (tests only)")
+
+# Static runtime must be selected before any target is created.
+if(SIMLIFE_STATIC_RUNTIME)
+  if(MSVC)
+    # CMP0091 is NEW via cmake_minimum_required(3.20).
+    set(CMAKE_MSVC_RUNTIME_LIBRARY
+        "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  elseif(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    # mingw: removes libgcc DLL dependency.  libwinpthread may
+    # still be a DLL dependency; fully static
+    # (-static) is left to the packager, it interacts badly with
+    # SDL DLLs.  See notes/windows_build.md.
+    add_link_options(-static-libgcc)
+  endif()
+endif()
+
+# /W4 on MSVC, -Wall -Wextra elsewhere (GCC/Clang/mingw).  Applied
+# per-target so a future vendored target can opt out.
+function(simlife_warnings target)
+  if(MSVC)
+    # /utf-8: some headers contain non-ASCII comments; without it
+    # MSVC assumes the system code page and may warn/misparse.
+    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+    # The shim intentionally implements strcpy/vsprintf-shaped Win16
+    # APIs; silence C4996 deprecation noise for those, not real bugs.
+    # NOMINMAX/WIN32_LEAN_AND_MEAN: sources also guard these, defining
+    # them here covers any future windows.h includer.
+    target_compile_definitions(${target} PRIVATE
+        _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endfunction()
+
+# --- Lifted simulation core: portable, no OS headers ----------------
+add_library(simlife_core
+    src/rng.c
+    src/sim_init.c
+    src/engine.c
+    src/file_io.c
+    src/data_files.c
+    src/game_state_io.c
+    src/sim_one.c
+    src/sim_two.c
+    src/lifemap.c
+    src/world.c
+    src/daily.c
+    src/genome.c
+    src/engine_loops.c
+    src/dump.c
+    src/iso9660.c)
+target_include_directories(simlife_core PUBLIC src)
+simlife_warnings(simlife_core)
+if(NOT MSVC)
+  target_link_libraries(simlife_core PUBLIC m)
+endif()
+
+add_library(win16_shim src/shim/win16_shim.c src/sound.c
+    src/midi.c src/synth.c src/menu_model.c src/menu_ui.c src/lifetutor.c
+    src/input_handlers.c src/main_loop.c src/ui_windows.c
+    src/ui_draw.c src/ui_panels.c src/tile_set.c
+    src/census_graph.c src/sound_main.c src/help_viewer.c)
+target_include_directories(win16_shim PUBLIC src)
+simlife_warnings(win16_shim)
+
+# --- Platform + software renderer -----------------------------------
+add_library(simlife_platform
+    src/platform.c
+    src/render.c
+    src/font.c
+    src/audio_sdl.c)
+target_include_directories(simlife_platform PUBLIC src)
+simlife_warnings(simlife_platform)
+# platform.c uses c_util path helpers, which route virtual
+# disc-image paths (sliso:) to the ISO9660 reader in core.
+target_link_libraries(simlife_platform PUBLIC simlife_core)
+# Shim UI code uses platform fonts/framebuffer and core data types.
+target_link_libraries(win16_shim PUBLIC simlife_platform simlife_core)
+
+# Optional SDL: SDL3 preferred, SDL2 accepted.  QUIET detection only;
+# absence is not an error (headless + native Win32 backends remain).
+# We link only the SDL library itself, never SDL2main/SDL3main:
+# platform.c defines SDL_MAIN_HANDLED and calls SDL_SetMainReady(),
+# so our own main()/WinMain stays the entry point on every platform.
+if(SIMLIFE_ENABLE_SDL)
+  find_package(SDL3 QUIET)
+  if(SDL3_FOUND AND TARGET SDL3::SDL3)
+    target_link_libraries(simlife_platform PRIVATE SDL3::SDL3)
+    target_compile_definitions(simlife_platform
+        PRIVATE SIMLIFE_HAVE_SDL=1 SIMLIFE_SDL_MAJOR=3)
+    message(STATUS "simlife: SDL3 found, SDL window backend enabled")
+  else()
+    find_package(SDL2 QUIET)
+    if(SDL2_FOUND AND TARGET SDL2::SDL2)
+      target_link_libraries(simlife_platform PRIVATE SDL2::SDL2)
+      target_compile_definitions(simlife_platform
+          PRIVATE SIMLIFE_HAVE_SDL=1 SIMLIFE_SDL_MAJOR=2)
+      message(STATUS "simlife: SDL2 found, SDL window backend enabled")
+    elseif(SDL2_FOUND AND SDL2_LIBRARIES)
+      # Older SDL2 CMake configs export variables, not the
+      # SDL2::SDL2 imported target.  platform.c includes <SDL.h>,
+      # so the include dirs must point at .../include/SDL2.
+      target_include_directories(simlife_platform
+          PRIVATE ${SDL2_INCLUDE_DIRS})
+      target_link_libraries(simlife_platform PRIVATE ${SDL2_LIBRARIES})
+      target_compile_definitions(simlife_platform
+          PRIVATE SIMLIFE_HAVE_SDL=1 SIMLIFE_SDL_MAJOR=2)
+      message(STATUS
+        "simlife: SDL2 found (variable-style config), SDL backend on")
+    elseif(NOT CMAKE_CROSSCOMPILING)
+      # Last resort: pkg-config (some distro SDL2 installs).
+      # Never when cross-compiling: pkg-config happily reports the
+      # HOST SDL2 (/usr/include, host .so/.a), which breaks the
+      # target build with host-header errors (verified session 6
+      # mingw cross build).  Cross SDL must come via a target
+      # CMAKE_PREFIX_PATH + find_package above.
+      find_package(PkgConfig QUIET)
+      if(PkgConfig_FOUND)
+        pkg_check_modules(SIMLIFE_SDL2 QUIET IMPORTED_TARGET sdl2)
+      endif()
+      if(TARGET PkgConfig::SIMLIFE_SDL2)
+        target_link_libraries(simlife_platform
+            PRIVATE PkgConfig::SIMLIFE_SDL2)
+        target_compile_definitions(simlife_platform
+            PRIVATE SIMLIFE_HAVE_SDL=1 SIMLIFE_SDL_MAJOR=2)
+        message(STATUS
+          "simlife: SDL2 found via pkg-config, SDL backend on")
+      else()
+        message(STATUS
+          "simlife: no SDL2/SDL3 found, headless backend only "
+          "(native Win32 backend still applies on Windows)")
+      endif()
+    else()
+      message(STATUS
+        "simlife: cross-compiling, no target SDL2/SDL3 found, "
+        "headless + native Win32 backends only")
+    endif()
+  endif()
+endif()
+
+# sleep (platform.c): on mingw this needs
+# winpthread, which CMake's Threads module wires up; on MSVC/glibc
+# it is effectively a no-op.  Without this, mingw links can fail
+# with undefined pthread references depending on the GCC build.
+find_package(Threads REQUIRED)
+target_link_libraries(simlife_platform PRIVATE Threads::Threads)
+
+# Native Win32 backend (src/platform.c, _WIN32-guarded) needs
+# user32 (window/message loop) and gdi32 (DIB/StretchBlt present).
+# UNICODE/_UNICODE: the backend uses explicit W APIs and wide
+# strings; without these, resource macros like IDC_ARROW expand to
+# LPSTR and LoadCursorW fails to compile (found by the session-6
+# mingw cross build, platform.c:419; MSVC/CMake does not define
+# UNICODE by default either, unlike the VS project template).
+if(WIN32)
+  target_link_libraries(simlife_platform PRIVATE user32 gdi32)
+  target_compile_definitions(simlife_platform PRIVATE UNICODE _UNICODE)
+endif()
+
+# --- Executable ------------------------------------------------------
+# Console subsystem by default even on Windows, so --help and
+# --headless-smoke print somewhere; SIMLIFE_WIN32_SUBSYSTEM=ON
+# switches to a GUI-subsystem WinMain entry (src/main.c).
+if(WIN32 AND SIMLIFE_WIN32_SUBSYSTEM)
+  add_executable(simlife_port WIN32 src/main.c)
+  target_compile_definitions(simlife_port PRIVATE SIMLIFE_WIN32_SUBSYSTEM=1)
+else()
+  add_executable(simlife_port src/main.c)
+endif()
+target_link_libraries(simlife_port PRIVATE simlife_core simlife_platform win16_shim)
+if(WIN32)
+  # CommandLineToArgvW for UTF-8 argv conversion in main.c (RC1).
+  target_link_libraries(simlife_port PRIVATE shell32)
+endif()
+simlife_warnings(simlife_port)
+
+if(WIN32 AND NOT CMAKE_CROSSCOMPILING
+   AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
+  # Also copy non-system runtime DLLs (SDL2/SDL3, mingw runtime if
+  # not statically linked) next to the exe on install.  System DLLs
+  # (user32/gdi32/kernel32/...) are excluded by the regexes; the
+  # MSVC runtime is handled by the redistributable or /MT instead.
+  install(TARGETS simlife_port
+      RUNTIME_DEPENDENCIES
+        PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
+        POST_EXCLUDE_REGEXES ".*[\\\\/][Ww]indows[\\\\/].*"
+      RUNTIME DESTINATION bin)
+else()
+  install(TARGETS simlife_port RUNTIME DESTINATION bin)
+endif()
+
+# --- Tests -----------------------------------------------------------
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(simlife_tests tests/test_main.c)
+  target_link_libraries(simlife_tests PRIVATE simlife_core)
+  simlife_warnings(simlife_tests)
+  add_test(NAME simlife_tests COMMAND simlife_tests)
+
+  add_executable(engine_test tests/engine_test.c)
+  target_link_libraries(engine_test PRIVATE simlife_core)
+  simlife_warnings(engine_test)
+  add_test(NAME engine_test COMMAND engine_test)
+
+  add_executable(shim_test tests/shim_test.c)
+  target_link_libraries(shim_test PRIVATE win16_shim)
+  simlife_warnings(shim_test)
+  add_test(NAME shim_test COMMAND shim_test)
+
+  add_executable(engine_loops_test tests/engine_loops_test.c)
+  target_link_libraries(engine_loops_test PRIVATE simlife_core)
+  simlife_warnings(engine_loops_test)
+  add_test(NAME engine_loops_test COMMAND engine_loops_test)
+
+  add_executable(world_test tests/world_test.c)
+  target_link_libraries(world_test PRIVATE simlife_core)
+  simlife_warnings(world_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME world_test COMMAND world_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME world_test COMMAND world_test)
+  endif()
+
+  add_executable(platform_test tests/platform_test.c)
+  target_link_libraries(platform_test PRIVATE simlife_platform simlife_core)
+  simlife_warnings(platform_test)
+  add_test(NAME platform_test COMMAND platform_test)
+
+  # data_files_test needs a user-supplied disc extraction path; build it
+  # with the other tests, register with CTest only when SIMLIFE_DISC_DIR
+  # (cache var or env at first configure) is provided.
+  add_executable(data_files_test tests/data_files_test.c)
+  target_link_libraries(data_files_test PRIVATE simlife_core)
+  simlife_warnings(data_files_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME data_files_test COMMAND data_files_test ${SIMLIFE_DISC_DIR})
+  endif()
+
+  # Session-7 expansion: SDL audio sink, MIDI parse, menu model,
+  # LIFETUTOR state machine.  Optional argv = disc SIMLIFE dir
+  # (WINGALF + SOUND) for user-data validation, like world_test.
+  add_executable(expansion_test tests/expansion_test.c)
+  target_link_libraries(expansion_test
+      PRIVATE simlife_platform win16_shim simlife_core)
+  simlife_warnings(expansion_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME expansion_test
+             COMMAND expansion_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME expansion_test COMMAND expansion_test)
+  endif()
+
+  # Session-9 slice D: BioLab/SpeciesLab/census panels, graphs,
+  # edit tiles/tools.  Optional argv = disc SIMLIFE dir.
+  add_executable(ui_panels_test tests/ui_panels_test.c)
+  target_link_libraries(ui_panels_test
+      PRIVATE win16_shim simlife_platform)
+  simlife_warnings(ui_panels_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME ui_panels_test COMMAND ui_panels_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME ui_panels_test COMMAND ui_panels_test)
+  endif()
+
+  add_executable(save_test tests/save_test.c)
+  target_link_libraries(save_test PRIVATE simlife_core)
+  simlife_warnings(save_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME save_test COMMAND save_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME save_test COMMAND save_test)
+  endif()
+endif()
+
+# Session-8 slice C: menus/tutor/audio wired into the main loop
+# (src/main_loop.h) + MIDI note-event PCM rendering.  Optional
+# argv = disc SIMLIFE dir, like expansion_test.  Quarantined
+# 2026-12-13 (segfault), reinstated session 9 in C17; root causes
+# and test fixes in notes/session9_quarantine.md.
+if(BUILD_TESTING)
+  add_executable(mainloop8_test tests/mainloop8_test.c)
+  target_link_libraries(mainloop8_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(mainloop8_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME mainloop8_test
+             COMMAND mainloop8_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME mainloop8_test COMMAND mainloop8_test)
+  endif()
+endif()
+
+# Session-8 slice D: UI drawing layer (src/ui_draw.h).  Optional
+# argv = disc SIMLIFE dir for user-data validation.  Quarantined
+# 2026-12-13, reinstated session 9 in C17 (see above).
+if(BUILD_TESTING)
+  add_executable(ui8_test tests/ui8_test.c)
+  target_link_libraries(ui8_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(ui8_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME ui8_test COMMAND ui8_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME ui8_test COMMAND ui8_test)
+  endif()
+endif()
+
+# Session-9 slice C: crater/menu disaster bodies, autospeciated
+# save append, menu/tutor/audio main-loop checks.
+if(BUILD_TESTING)
+  add_executable(session9c_test tests/session9c_test.c)
+  target_link_libraries(session9c_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session9c_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session9c_test
+             COMMAND session9c_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session9c_test COMMAND session9c_test)
+  endif()
+endif()
+
+# Session 10: tile-set decode, census overlays/graphs, daily hooks,
+# panel wiring into main.  Optional argv = disc dir where noted.
+if(BUILD_TESTING)
+  add_executable(tile_set_test tests/tile_set_test.c)
+  target_link_libraries(tile_set_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(tile_set_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME tile_set_test COMMAND tile_set_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME tile_set_test COMMAND tile_set_test)
+  endif()
+
+  add_executable(census_graph_test tests/census_graph_test.c)
+  target_link_libraries(census_graph_test
+      PRIVATE win16_shim simlife_platform)
+  simlife_warnings(census_graph_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME census_graph_test
+             COMMAND census_graph_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME census_graph_test COMMAND census_graph_test)
+  endif()
+
+  add_executable(session10_daily_test tests/session10_daily_test.c)
+  target_link_libraries(session10_daily_test PRIVATE simlife_core)
+  simlife_warnings(session10_daily_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session10_daily_test
+             COMMAND session10_daily_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session10_daily_test COMMAND session10_daily_test)
+  endif()
+
+  add_executable(session10_main_test tests/session10_main_test.c)
+  target_link_libraries(session10_main_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session10_main_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session10_main_test
+             COMMAND session10_main_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session10_main_test COMMAND session10_main_test)
+  endif()
+endif()
+
+# Session 11 slice C: deterministic GM-family MIDI synth + SFX
+# playback path (src/synth.*, src/sound.*).  Optional argv = disc
+# dir for rendering the 8 SOUND/*.MID + WINGALF SFX ids.
+if(BUILD_TESTING)
+  add_executable(synth_test tests/synth_test.c)
+  target_link_libraries(synth_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(synth_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME synth_test COMMAND synth_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME synth_test COMMAND synth_test)
+  endif()
+endif()
+
+# Headless sound dump CLI (session 11): render a user-supplied .MID
+# or WINGALF SFX id to a WAV file + print stats/checksums.  Writes
+# only where the user points it; no audio data in the repo.
+add_executable(sound_dump tools/sound_dump.c)
+target_link_libraries(sound_dump
+    PRIVATE win16_shim simlife_platform simlife_core)
+simlife_warnings(sound_dump)
+
+# Session 11 slice A: census live slots + _Proc* + biomass.
+if(BUILD_TESTING)
+  add_executable(session11_census_test tests/session11_census_test.c)
+  target_link_libraries(session11_census_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session11_census_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session11_census_test
+             COMMAND session11_census_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session11_census_test COMMAND session11_census_test)
+  endif()
+endif()
+
+# Session 11 slice B: BioLab genome editing + daily owner hooks.
+if(BUILD_TESTING)
+  add_executable(session11_biolab_test tests/session11_biolab_test.c)
+  target_link_libraries(session11_biolab_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session11_biolab_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session11_biolab_test
+             COMMAND session11_biolab_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session11_biolab_test COMMAND session11_biolab_test)
+  endif()
+endif()
+
+# Session 11 slice D: expansion (perf fast paths, save round-trip
+# fixes, panel layout).  Optional argv = disc SIMLIFE dir.
+if(BUILD_TESTING)
+  add_executable(session11_expansion_test
+      tests/session11_expansion_test.c)
+  target_link_libraries(session11_expansion_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session11_expansion_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session11_expansion_test
+             COMMAND session11_expansion_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session11_expansion_test
+             COMMAND session11_expansion_test)
+  endif()
+endif()
+
+# Session 12 tests (census wiring, world initialize, data-log
+# dump format, sound main-loop adoption).
+if(BUILD_TESTING)
+  foreach(t session12_census_test session12_dump_test
+            session12_sound_test)
+    add_executable(${t} tests/${t}.c)
+    target_link_libraries(${t}
+        PRIVATE win16_shim simlife_platform simlife_core)
+    simlife_warnings(${t})
+    if(SIMLIFE_DISC_DIR)
+      add_test(NAME ${t} COMMAND ${t} ${SIMLIFE_DISC_DIR})
+    else()
+      add_test(NAME ${t} COMMAND ${t})
+    endif()
+  endforeach()
+  add_executable(session12_world_test tests/session12_world_test.c)
+  target_link_libraries(session12_world_test PRIVATE simlife_core)
+  simlife_warnings(session12_world_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session12_world_test
+             COMMAND session12_world_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session12_world_test
+             COMMAND session12_world_test)
+  endif()
+endif()
+
+# Session-15: WinHelp |TOPIC body grammar (argv[1] = disc dir).
+if(BUILD_TESTING)
+  add_executable(session15_help_test tests/session15_help_test.c)
+  target_link_libraries(session15_help_test PRIVATE win16_shim)
+  simlife_warnings(session15_help_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session15_help_test
+             COMMAND session15_help_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session15_help_test COMMAND session15_help_test)
+  endif()
+endif()
+
+# Session-16 bughunts: regression tests (synthetic fixtures only).
+if(BUILD_TESTING)
+  add_executable(session16_bughunt_test tests/session16_bughunt_test.c)
+  target_link_libraries(session16_bughunt_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session16_bughunt_test)
+  add_test(NAME session16_bughunt_test COMMAND session16_bughunt_test)
+endif()
+
+# Session-17 bughunts: regression tests (synthetic fixtures only).
+if(BUILD_TESTING)
+  add_executable(session17_bughunt_test tests/session17_bughunt_test.c)
+  target_link_libraries(session17_bughunt_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session17_bughunt_test)
+  add_test(NAME session17_bughunt_test COMMAND session17_bughunt_test)
+endif()
+
+# Session 18: menu-bar UI / accelerators (+ later items).
+if(BUILD_TESTING)
+  add_executable(session18_test tests/session18_test.c)
+  target_link_libraries(session18_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session18_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session18_test COMMAND session18_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session18_test COMMAND session18_test)
+  endif()
+endif()
+
+# ISO9660/BIN-CUE disc-image reader (RC1 follow-up): synthetic
+# images only, no disc data needed.
+if(BUILD_TESTING)
+  add_executable(iso9660_test tests/iso9660_test.c)
+  target_link_libraries(iso9660_test PRIVATE simlife_core)
+  simlife_warnings(iso9660_test)
+  add_test(NAME iso9660_test COMMAND iso9660_test)
+endif()
+
+# Session-19 bughunt 1: long-run soak invariants.  ctest mode is
+# short (256 ticks/world); the 100k-tick soak is gated behind
+# SIMLIFE_SOAK_* environment variables (see the test header).
+if(BUILD_TESTING)
+  add_executable(session19_soak_test tests/session19_soak_test.c)
+  target_link_libraries(session19_soak_test PRIVATE simlife_core)
+  simlife_warnings(session19_soak_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session19_soak_test
+             COMMAND session19_soak_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session19_soak_test COMMAND session19_soak_test)
+  endif()
+endif()
+
+# Session-19 bughunt 2: save/load trajectory identity.  ctest mode
+# is short; the full hunt is gated behind SIMLIFE_SAVELOAD_LONG.
+if(BUILD_TESTING)
+  add_executable(session19_saveload_test tests/session19_saveload_test.c)
+  target_link_libraries(session19_saveload_test PRIVATE simlife_core)
+  simlife_warnings(session19_saveload_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session19_saveload_test
+             COMMAND session19_saveload_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session19_saveload_test COMMAND session19_saveload_test)
+  endif()
+endif()
+
+# Session-19 bughunt 3: seeded random UI state-machine fuzzing.
+# ctest mode is short (3 seeds x 4000 events); the long hunt is
+# gated behind SIMLIFE_UI_FUZZ_* environment variables.
+if(BUILD_TESTING)
+  add_executable(session19_uifuzz_test tests/session19_uifuzz_test.c)
+  target_link_libraries(session19_uifuzz_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session19_uifuzz_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session19_uifuzz_test
+             COMMAND session19_uifuzz_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session19_uifuzz_test COMMAND session19_uifuzz_test)
+  endif()
+endif()
+
+# Session-19 bughunt 5: audio path (SMF/synth mutations, WINGALF
+# SFX decode, gate/limiter/cycle/config/player).  ctest mode is
+# short; the long hunt is gated behind SIMLIFE_AUDIO_LONG.
+if(BUILD_TESTING)
+  add_executable(session19_audio_test tests/session19_audio_test.c)
+  target_link_libraries(session19_audio_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session19_audio_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session19_audio_test
+             COMMAND session19_audio_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session19_audio_test COMMAND session19_audio_test)
+  endif()
+  set_tests_properties(session19_audio_test PROPERTIES TIMEOUT 300)
+  add_executable(session19_bughunt6_test tests/session19_bughunt6_test.c)
+  target_link_libraries(session19_bughunt6_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session19_bughunt6_test)
+  add_test(NAME session19_bughunt6_test COMMAND session19_bughunt6_test)
+endif()
+
+# Session-21 sweep 1: behavioural/property (metamorphic) sweep.
+# ctest mode is short; SIMLIFE_SWEEP1_LONG=1 raises counts.
+if(BUILD_TESTING)
+  add_executable(session21_sweep1_test tests/session21_sweep1_test.c)
+  target_link_libraries(session21_sweep1_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session21_sweep1_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session21_sweep1_test
+             COMMAND session21_sweep1_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session21_sweep1_test COMMAND session21_sweep1_test)
+  endif()
+  set_tests_properties(session21_sweep1_test PROPERTIES TIMEOUT 300)
+  add_executable(session21_sweep2_test tests/session21_sweep2_test.c)
+  target_link_libraries(session21_sweep2_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session21_sweep2_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session21_sweep2_test
+             COMMAND session21_sweep2_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session21_sweep2_test COMMAND session21_sweep2_test)
+  endif()
+  set_tests_properties(session21_sweep2_test PROPERTIES TIMEOUT 300)
+  add_executable(session21_sweep3_test tests/session21_sweep3_test.c)
+  target_link_libraries(session21_sweep3_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session21_sweep3_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session21_sweep3_test
+             COMMAND session21_sweep3_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session21_sweep3_test COMMAND session21_sweep3_test)
+  endif()
+  set_tests_properties(session21_sweep3_test PROPERTIES TIMEOUT 300)
+  add_executable(session21_sweep4_test tests/session21_sweep4_test.c)
+  target_link_libraries(session21_sweep4_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session21_sweep4_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session21_sweep4_test
+             COMMAND session21_sweep4_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session21_sweep4_test COMMAND session21_sweep4_test)
+  endif()
+  set_tests_properties(session21_sweep4_test PROPERTIES TIMEOUT 300)
+  add_executable(session21_sweep5_test tests/session21_sweep5_test.c)
+  target_link_libraries(session21_sweep5_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session21_sweep5_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session21_sweep5_test
+             COMMAND session21_sweep5_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session21_sweep5_test COMMAND session21_sweep5_test)
+  endif()
+  set_tests_properties(session21_sweep5_test PROPERTIES TIMEOUT 300)
+endif()

@@ -1,0 +1,612 @@
+/* Panel drawing + edit-tool bodies (session 9 slice D): BioLab /
+ * SpeciesLab windows, census graph / diversity / allele drawing,
+ * edit-window tile area, and the non-terrain edit tools.
+ * Bring-your-own-data: window definitions, pictures and fonts come
+ * from the user's own WINGALF/FONT files via ui_draw; species tile
+ * pixels come through a caller hook because the tile set
+ * (_GetTile / _gr_FastMaskTileNoMask source) is not decoded yet.
+ *
+ * Lifted-original logic (decompiled bodies + loader_view
+ * disassembly for dropped call arguments):
+ *  - _win_DrawBioLabWindow (8:0x03b4): tile ids for objects
+ *    0xc10 (0x217), 0xc0f (species tile / 5 / 6), icon grid 0xc0c.
+ *  - _DrawIconGrid: 4x8 grid, 18px pitch, 16px tiles at +2,
+ *    selected+present outline colour 0xd thickness 2, else
+ *    colour 0 thickness 1; tile id formulae both modes.
+ *  - _win_DrawSpeciesLabWindow (8:0x123a): part tiles 0xd24-0xd27
+ *    formulae, colour grid 0xd2e (2 cols x 8 rows of 16px,
+ *    colour = col*8+row (session 15 correction: the draw loop
+ *    at 8:0x123a iterates columns outer, colour = col*8+row,
+ *    matching the selected-cell geometry and the _ProcSpeciesLab
+ *    0xd2e hit formula; the earlier row*8+col fill/hit produced
+ *    colours up to 57), outline colour 1), part outlines
+ *    colour 8, selected part colour 0xd, selected-colour cell
+ *    geometry ((sel&0xfff8)*2, (sel&7)*16).
+ *  - _win_DrawCensusGraphWindow (10:0x01ea): graph object 0x1402,
+ *    outline colour 0, 4+4 grid lines colour 7 at fifths,
+ *    series colours 1 / 4 / 2 / 0xb in draw order.
+ *  - _DoSingleDayBioMass / _DoSingleYearBioMass: 50-slot ring
+ *    index (base+offset+1, wrap past 0x31), u32 accumulation,
+ *    selected-species copy.
+ *  - _DrawPopColors: count thresholds 2/6/11/21/41/81, level
+ *    colours 0/0xb/1/0xd/5/4/0xc, centred square side 2*level,
+ *    background fill colour 8, level-0 outline colour 0.
+ *  - _win_DrawCensusDiversityWindow: legend swatches at object
+ *    0x1104, animal grid object 0x1102 (4x6, offset +0x3f/+3),
+ *    plant grid object 0x1103 (8x8, offset +0x3b/+7), 15px pitch,
+ *    10px cells.
+ *  - _DrawAlleleGraph bar tail: 6 bars, outline colour 0, fill
+ *    colour 0xb, width (count<<6)/total with minimum 1 for a
+ *    nonzero count, present-allele label colour 0xd.
+ *  - _ProcEditEvent tool dispatch (arguments recovered by
+ *    disassembly at 6:0x87f0-0x8897): water 0x16 gated by
+ *    _gWaterEditOnBool; rocks 0x17 -> _DrawArtifact(1,1,x,y)
+ *    gated _gRocksEditOnBool; poison 0x18 -> artifact 4 gated
+ *    _gPoisonEditOnBool; mutagen 0x19 -> artifact 3 gated
+ *    _gMutagenEditOnBool; food 0x1b -> artifact 2 gated
+ *    _gFoodEditOnBool.  Artifact types match lifemap.c
+ *    (1 walls, 2 food, 3 mutagens, 4 toxins, 5 bones).
+ *  - _DrawArtifact paint/erase: mode fixed by the starting cell;
+ *    paint only into artifact-free cells with no animal/plant
+ *    orgot (cell bit 0x80 clear in both orgot layers); erase
+ *    clears pres bits 0-2 only where the type matches.
+ *  - Water tool body: mode fixed by starting cellLo bit 0x40;
+ *    paint sets cellLo bits 0xc0 and pres = (pres & 0x87) | 8;
+ *    erase clears cellLo bits 0xc0 only.
+ *  - _SquirtAnOrgot gate: artifact-free cell, matching orgot
+ *    layer bit 0x80 clear, species selected; placement itself
+ *    (_AddOrgotWithStorage) is a caller hook.
+ *  - Dirty neighbourhood: FrameArrayDirty over x-1..x+1,
+ *    y-1..y+1 (clipped) after water/artifact/orgot edits.
+ * Reconstructed / placeholder (labelled at each site): graph
+ * series polyline geometry (the unnamed plotter at 10:0x00e0 is
+ * not decompiled), tile placeholder art, allele present-marker,
+ * selected-colour invert, edit-tile fallback colours/markers,
+ * _win_ScaleRect treated as identity (authoring coordinates).
+ * Nothing here is oracle-verified. */
+#ifndef SIMLIFE_UI_PANELS_H
+#define SIMLIFE_UI_PANELS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "daily.h" /* DailyPresentationLog (session 13) */
+#include "genome.h" /* session 11 BioLab genome editing */
+#include "tile_set.h"
+#include "ui_draw.h"
+
+/* ---- Shared panel primitives / stats ------------------------------ */
+typedef struct {
+    int tiles_drawn;       /* tile hook drew the tile */
+    int tiles_placeholder; /* no hook / hook declined */
+    int graph_series;
+    int graph_points;
+    int pop_cells;
+    int allele_bars;
+    int allele_present;
+    int icon_cells;
+    int color_cells;
+    int edit_cells;
+    int objects_overlaid; /* window objects given panel content */
+} PanelStats;
+static inline void PanelStats_init(PanelStats *self) {
+    memset(self, 0, sizeof *self);
+}
+
+/* Species/part tile provider: draw a 16x16 tile with its top-left
+ * at (x, y); return false to decline (placeholder is drawn). */
+typedef struct {
+    bool (*fn)(void *ctx, int tile_id, Framebuffer *fb, int x, int y);
+    void *ctx;
+} PanelTileHook;
+static inline void PanelTileHook_init(PanelTileHook *self) {
+    self->fn = NULL;
+    self->ctx = NULL;
+}
+
+void panel_fill_rect(Framebuffer *fb, RectI r, uint8_t color);
+void panel_outline_rect(Framebuffer *fb, RectI r, uint8_t color,
+                        int thickness);
+void panel_draw_line(Framebuffer *fb, int x0, int y0, int x1, int y1,
+                     uint8_t color);
+/* Draw one 16x16 tile through the hook, or the placeholder. */
+void panel_draw_tile(Framebuffer *fb, const PanelTileHook *hook,
+                     int tile_id, int x, int y, PanelStats *stats);
+
+/* ---- Census graph -------------------------------------------------- */
+typedef struct {
+    const uint32_t *values; /* ring order as supplied by caller */
+    size_t count;
+    uint8_t color;
+    bool visible;
+} GraphSeries;
+static inline void GraphSeries_init(GraphSeries *self) {
+    self->values = NULL;
+    self->count = 0;
+    self->color = 0;
+    self->visible = true;
+}
+/* Series colours in _win_DrawCensusGraphWindow draw order. */
+static const uint8_t kCensusGraphColors[4] = {1, 4, 2, 0xb};
+
+uint32_t graph_series_max(const GraphSeries *series, size_t count);
+
+/* Grid + series polylines inside rect (inclusive).  max_value 0
+ * means auto-scale to the largest visible value (at least 1).
+ * Returns points plotted. */
+int draw_census_graph(Framebuffer *fb, RectI rect,
+                      const GraphSeries *series, size_t series_count,
+                      uint32_t max_value, PanelStats *stats);
+
+/* _DoSingleDayBioMass/_DoSingleYearBioMass accumulation over one
+ * proto's 50-slot u32 series: slot = base_counter + offset + 1,
+ * wrapped by -50 when past 49.  Adds the slot to *total; when
+ * is_selected, also copies it to *selected_out (either may be
+ * NULL).  False when series is NULL or the slot is out of range
+ * after wrapping (caller counters outside the original ranges). */
+bool census_biomass_accumulate(const uint32_t series[50],
+                               int base_counter, int offset,
+                               bool is_selected, uint32_t *selected_out,
+                               uint32_t *total);
+
+/* ---- Population colours / diversity -------------------------------- */
+int pop_color_level(uint32_t count);       /* 0..7 */
+uint8_t pop_level_color(int level);        /* level 1..7, else 0 */
+void draw_pop_color_cell(Framebuffer *fb, RectI rect, uint32_t count,
+                         PanelStats *stats);
+/* Legend swatches for object 0x1104's rect. */
+void draw_diversity_legend(Framebuffer *fb, RectI obj_rect,
+                           PanelStats *stats);
+/* Diversity grid relative to the grid object's rect.  animal_mode
+ * selects the 0x1102 geometry (4 cols x 6 rows); plant mode the
+ * 0x1103 geometry (8x8).  counts is row-major cols*rows (NULL or
+ * short reads as 0 via count_count). */
+void draw_diversity_grid(Framebuffer *fb, RectI obj_rect,
+                         const uint32_t *counts, size_t count_count,
+                         bool animal_mode, PanelStats *stats);
+
+/* ---- Allele bars ---------------------------------------------------- */
+/* (count<<6)/total, minimum 1 when count > 0, 0 when total == 0. */
+int allele_bar_width(uint32_t count, uint32_t total);
+/* Six bars in caller-supplied rects (gene-pool window objects);
+ * present[i] marks the selected species carrying allele i.
+ * Returns bars with a nonzero fill. */
+int draw_allele_bars(Framebuffer *fb, const RectI rects[6],
+                     const uint32_t counts[6], uint32_t total,
+                     const bool present[6], PanelStats *stats);
+
+/* ---- BioLab / SpeciesLab -------------------------------------------- */
+typedef struct {
+    bool plant_mode; /* _gIsPlantLab-ish mode word != 0 */
+    int species_index; /* 0..31, or -1 = none (absent click) */
+    bool species_present[32];
+    int selected_part;  /* 0..3, SpeciesLab part objects */
+    int selected_color; /* 0..15, SpeciesLab colour grid */
+} BioLabState;
+static inline void BioLabState_init(BioLabState *self) {
+    memset(self, 0, sizeof *self);
+    self->species_index = 0;
+    self->selected_part = 0;
+    self->selected_color = 0;
+}
+
+/* Tile id formulae (see header).  selected_present is the
+ * _win_DrawBioLabWindow selected-proto-non-null test. */
+int biolab_main_tile_id(bool plant_mode, int species_index,
+                        bool selected_present);
+int biolab_icon_tile_id(bool plant_mode, int index, bool present);
+int species_lab_part_tile_id(bool plant_mode, int species_index,
+                             int part);
+
+/* 4x8 icon grid with tiles at (origin_x+2+col*18,
+ * origin_y+2+row*18).  Returns cells drawn (32). */
+int draw_icon_grid(Framebuffer *fb, int origin_x, int origin_y,
+                   const BioLabState *state, const PanelTileHook *hook,
+                   PanelStats *stats);
+/* Index under a point in the icon grid, or -1. */
+int icon_grid_hit(int origin_x, int origin_y, int px, int py);
+
+/* SpeciesLab colour grid inside rect (2 cols x 8 rows). */
+void draw_species_color_grid(Framebuffer *fb, RectI rect,
+                             int selected_color, PanelStats *stats);
+int species_color_grid_hit(RectI rect, int px, int py);
+
+/* Whole-window composites: draw_window base objects, then panel
+ * overlays on the custom objects.  hits/stats may be NULL. */
+void draw_biolab_window(Framebuffer *fb, DrawContext *ctx,
+                        const WindowDef *window, int origin_x,
+                        int origin_y, const BioLabState *state,
+                        const PanelTileHook *hook, DrawStats *draw_stats,
+                        PanelStats *stats, HitRectVec *hits);
+void draw_species_lab_window(Framebuffer *fb, DrawContext *ctx,
+                             const WindowDef *window, int origin_x,
+                             int origin_y, const BioLabState *state,
+                             const PanelTileHook *hook,
+                             DrawStats *draw_stats, PanelStats *stats,
+                             HitRectVec *hits);
+
+typedef enum {
+    PanelAction_None,
+    PanelAction_SpeciesSelected,
+    PanelAction_PartSelected,
+    PanelAction_ColorSelected,
+    /* Session 15: _ProcSpeciesLab 8:0x2704 click outcomes. */
+    PanelAction_IconPainted,    /* canvas 0xd2f paint + commit */
+    PanelAction_PictureCycled,  /* picture cycler, pending value */
+    PanelAction_PictureApplied, /* 0xd19 apply (post-confirm) */
+    PanelAction_PictureReset,   /* 0xd18 reset from proto */
+    PanelAction_GaugeSet,       /* 0xd35..0xd37 gauge value */
+    PanelAction_LabClosed,      /* 0xd1d close -> BioLab */
+    PanelAction_LabUndo,        /* 0xd31 / menu undo */
+    PanelAction_LabClear,       /* 0xd32 / menu clear */
+    PanelAction_LabCopy,        /* menu copy */
+    PanelAction_LabPaste,       /* menu paste */
+    PanelAction_LabCut          /* menu cut = copy + clear */
+} PanelAction;
+/* Synthetic-click handling basics: icon grid selects a present
+ * species; SpeciesLab part rects / colour grid select part/colour. */
+PanelAction biolab_handle_click(BioLabState *state, int grid_origin_x,
+                                int grid_origin_y, int px, int py);
+PanelAction species_lab_handle_click(BioLabState *state,
+                                     const RectI part_rects[4],
+                                     RectI color_rect, int px, int py);
+
+/* ---- Session 11: SpeciesLab icon editor + BioLab genome edit ------
+ * Model of _InitSpeciesLab/_OpenSpeciesLab/_ProcSpeciesLab paint,
+ * _DoSpeciesLabCopy/Paste/Undo/Clear.  Scratch buffers are
+ * bottom-up (load row-reverses bank tiles, commit row-reverses
+ * back); part objects 0..3 map to bank parts 0,2,1,3.  Animal
+ * mode paints a mirrored second scratch (selected object 0 ->
+ * second object 2, any nonzero -> object 3, preserved quirk)
+ * and only objects 0/1 are selectable.  Clear fills 0xdd
+ * (magenta/magenta, the transparent key).  Paint row 0 writes
+ * scratch row 0, so a top-left canvas paint lands on the bank
+ * tile's bottom-left after commit (faithful, tested).
+ * Static-verified only. */
+typedef struct {
+    bool plant_mode;
+    int species_index;   /* 0..31 */
+    int selected_part;   /* part object 0..3 */
+    int selected_color;  /* 0..15 */
+    uint8_t scratch[4][128];
+    uint8_t undo[4][128];
+    uint8_t clipboard[2][128]; /* current + animal second */
+    bool clipboard_valid;
+    bool undo_valid;
+    bool undo_full; /* all four parts vs current/second */
+    int undo_part;  /* part the snapshot belongs to (hunt 4:
+                     * undo after a part switch restored into
+                     * the newly selected part) */
+} SpeciesLabEditor;
+static inline void SpeciesLabEditor_init(SpeciesLabEditor *self) {
+    memset(self, 0, sizeof *self);
+    self->plant_mode = true;
+    self->selected_part = 1; /* _InitSpeciesLab plant default */
+}
+/* Load all four part tiles from the bank into scratch
+ * (row-reversed).  False when the bank lacks the tiles. */
+bool species_lab_editor_load(SpeciesLabEditor *editor,
+                             const TileSet *tiles, bool plant_mode,
+                             int species_index);
+/* Commit current part (+ animal second) or all four parts
+ * back to the bank (row-reversed). */
+bool species_lab_editor_commit(SpeciesLabEditor *editor,
+                               TileSet *tiles);
+bool species_lab_editor_commit_all(SpeciesLabEditor *editor,
+                                   TileSet *tiles);
+/* Select part object; animal mode rejects objects 2/3. */
+bool species_lab_editor_select_part(SpeciesLabEditor *editor,
+                                    int part_object);
+void species_lab_editor_select_color(SpeciesLabEditor *editor,
+                                     int color);
+/* Save undo snapshot before a stroke (current/second). */
+void species_lab_editor_begin_stroke(SpeciesLabEditor *editor);
+/* Paint one canvas pixel (0..15, 0..15) in the selected
+ * colour, with the animal mirror write.  False out of range. */
+bool species_lab_editor_paint(SpeciesLabEditor *editor, int x,
+                              int y);
+/* Canvas pixel accessor (scratch row = canvas row). */
+int species_lab_editor_pixel(const SpeciesLabEditor *editor,
+                             int part_object, int x, int y);
+/* _DoSpeciesLabClear/Copy/Paste/Undo.  Paste/undo return
+ * false when no clipboard/undo snapshot exists.  Clear and
+ * paste save undo first, as in the original cases. */
+void species_lab_editor_clear(SpeciesLabEditor *editor);
+void species_lab_editor_copy(SpeciesLabEditor *editor);
+bool species_lab_editor_paste(SpeciesLabEditor *editor);
+bool species_lab_editor_undo(SpeciesLabEditor *editor,
+                             TileSet *tiles);
+/* Icon-select: save full undo, install library icon into the
+ * bank (genome_install_library_icon), reload scratch, store
+ * proto icon id + common colour when proto is non-null. */
+bool species_lab_editor_install_library_icon(
+    SpeciesLabEditor *editor, TileSet *tiles, uint8_t *proto,
+    int icon_id);
+
+/* BioLab picture edit: set proto picture byte for part
+ * (animal 0 head/1 body/2 tail, plant 0 shoot/1 stem/2 root),
+ * run the genome-from-picture getter, then
+ * _MakeSpeciesConsistent.  False on bad part/proto. */
+bool biolab_apply_picture_edit(bool plant_mode, uint8_t *proto,
+                               uint8_t *inner, int part,
+                               uint8_t value, SimRng *rng);
+
+/* ---- Census window composites --------------------------------------- */
+void draw_census_graph_window(Framebuffer *fb, DrawContext *ctx,
+                              const WindowDef *window, int origin_x,
+                              int origin_y, const GraphSeries *series,
+                              size_t series_count, uint32_t max_value,
+                              DrawStats *draw_stats, PanelStats *stats,
+                              HitRectVec *hits);
+void draw_census_diversity_window(Framebuffer *fb, DrawContext *ctx,
+                                  const WindowDef *window, int origin_x,
+                                  int origin_y, const uint32_t *counts,
+                                  size_t count_count, bool animal_mode,
+                                  DrawStats *draw_stats, PanelStats *stats,
+                                  HitRectVec *hits);
+
+/* ClimateLab composite: base objects plus the _win_DrawClimateLabWindow
+ * tile 0xb at object 0x1311.  The three gauge pattern fills
+ * (unnamed helper at 12:0x4e16) are not lifted. */
+void draw_climate_lab_window(Framebuffer *fb, DrawContext *ctx,
+                             const WindowDef *window, int origin_x,
+                             int origin_y, const PanelTileHook *hook,
+                             DrawStats *draw_stats, PanelStats *stats,
+                             HitRectVec *hits);
+
+/* ---- Edit window tiles + tools -------------------------------------- */
+typedef struct {
+    SlByteSpan cell_lo;
+    SlByteSpan pres;        /* altitude/artifact/plague */
+    SlByteSpan animal_cell; /* bit 0x80 = animal present */
+    SlByteSpan plant_cell;  /* bit 0x80 = plant present */
+    int cols;
+    int rows;
+} EditLayers;
+static inline void EditLayers_init(EditLayers *self) {
+    memset(self, 0, sizeof *self);
+}
+
+/* Per-cell fallback colour when no tile hook draws the cell. */
+typedef struct {
+    uint8_t (*fn)(void *ctx, int cell_x, int cell_y);
+    void *ctx;
+} EditCellColorHook;
+static inline void EditCellColorHook_init(EditCellColorHook *self) {
+    self->fn = NULL;
+    self->ctx = NULL;
+}
+
+/* 16px edit tiles filling rect from view origin cell
+ * (view_cell_x, view_cell_y); clipped to rect and the map.
+ * Artifact/orgot markers are reconstructed (see .c).  Returns
+ * cells drawn. */
+int draw_edit_tiles(Framebuffer *fb, RectI rect, int view_cell_x,
+                    int view_cell_y, const EditLayers *layers,
+                    const EditCellColorHook *color_hook,
+                    PanelStats *stats);
+
+/* Edit-window composite: base objects plus edit tiles in the
+ * largest type-1 (custom area) object, when one exists. */
+void draw_edit_window(Framebuffer *fb, DrawContext *ctx,
+                      const WindowDef *window, int origin_x, int origin_y,
+                      int view_cell_x, int view_cell_y,
+                      const EditLayers *layers,
+                      const EditCellColorHook *color_hook,
+                      DrawStats *draw_stats, PanelStats *stats,
+                      HitRectVec *hits);
+
+typedef struct {
+    bool water;   /* _gWaterEditOnBool */
+    bool rocks;   /* _gRocksEditOnBool */
+    bool food;    /* _gFoodEditOnBool */
+    bool mutagen; /* _gMutagenEditOnBool */
+    bool poison;  /* _gPoisonEditOnBool */
+} EditToolGates;
+static inline void EditToolGates_init(EditToolGates *self) {
+    self->water = self->rocks = self->food = self->mutagen =
+        self->poison = true;
+}
+
+typedef enum {
+    EditApply_Applied,
+    EditApply_Erased,
+    EditApply_Blocked,      /* cell refuses the paint */
+    EditApply_GateOff,      /* world-building option off */
+    EditApply_OutOfBounds,
+    EditApply_NotEditTool,  /* terrain/inspect/unknown: elsewhere */
+    EditApply_NeedsOrgot    /* bio tool: use squirt_orgot_cell */
+} EditApplyResult;
+
+/* Artifact type for a tool id (0x17/0x1b/0x19/0x18 -> 1/2/3/4),
+ * or 0 when the tool is not an artifact tool. */
+int edit_tool_artifact_type(int tool);
+static inline bool is_water_tool(int tool) { return tool == 0x16; }
+static inline bool is_bio_tool(int tool) { return tool == 1; }
+
+/* A drag stroke: paint/erase mode is fixed at stroke start from
+ * the starting cell, exactly as _DrawArtifact / the water body. */
+typedef struct {
+    int tool;
+    bool erase_mode;
+    bool active;
+} EditStroke;
+static inline void EditStroke_init(EditStroke *self) {
+    self->tool = 0;
+    self->erase_mode = false;
+    self->active = false;
+}
+
+/* Begin a water/artifact stroke at a cell.  GateOff / NotEditTool
+ * / OutOfBounds leave the stroke inactive. */
+EditApplyResult begin_edit_stroke(int tool, const EditLayers *layers,
+                                  int cx, int cy,
+                                  const EditToolGates *gates,
+                                  EditStroke *stroke);
+/* Apply the stroke to one cell (drag repeat).  dirty_cells, when
+ * non-NULL, receives the clipped 3x3 dirty neighbourhood in cell
+ * coordinates on Applied/Erased. */
+EditApplyResult apply_edit_stroke(const EditStroke *stroke,
+                                  EditLayers *layers, int cx, int cy,
+                                  RectI *dirty_cells);
+/* One click: begin + apply. */
+EditApplyResult apply_edit_tool_once(int tool, EditLayers *layers, int cx,
+                                     int cy, const EditToolGates *gates,
+                                     RectI *dirty_cells);
+
+/* _SquirtAnOrgot gate + placement hook.  kind 1 = animal,
+ * 2 = plant.  add_hook performs _AddOrgotWithStorage and returns
+ * its success; NULL hook reports NeedsOrgot when the gate passes. */
+typedef struct {
+    bool (*fn)(void *ctx, int kind, int cx, int cy);
+    void *ctx;
+} OrgotAddHook;
+static inline void OrgotAddHook_init(OrgotAddHook *self) {
+    self->fn = NULL;
+    self->ctx = NULL;
+}
+EditApplyResult squirt_orgot_cell(EditLayers *layers, int cx, int cy,
+                                  int kind, bool species_selected,
+                                  const OrgotAddHook *add_hook,
+                                  RectI *dirty_cells);
+
+
+/* ---- Session 13: panel layout on a surface -------------------------
+ * Authored layout: WINGALF header words 0/1 are the window
+ * left/top on the original 640x480-era surface (all twelve
+ * panel windows -- BioLab 12, SpeciesLab 13, ClimateLab 19 and
+ * the nine census windows 17/20/21/22/23/24/25/26/28 -- fit
+ * 640x480 at their authored origin on the supplied data,
+ * title objects at client y=-18 included; verified in
+ * session10_main_test disc checks).  panel_layout_origin uses
+ * the authored origin when the surface is at least 640x480
+ * and the whole client bbox then fits; otherwise it centres
+ * the bbox, centre-clipping equally on both sides when the
+ * panel is larger than the surface (the 512x256 map surface).
+ * Origin is the value draw_*_window / MainLoop_set_panel_origin
+ * expect: client_rect coords + origin = surface coords. */
+bool panel_window_bbox(const WindowDef *window, RectI *out_bbox);
+bool panel_layout_origin(const WindowDef *window, int surface_w,
+                         int surface_h, int *out_x, int *out_y);
+/* Bbox at origin, intersected with the surface; empty rect
+ * (right<left) when nothing is visible. */
+RectI panel_layout_clipped_rect(RectI bbox, int origin_x, int origin_y,
+                                int surface_w, int surface_h);
+
+/* ---- Session 13: tile-bank sync (main <-> World) -------------------
+ * main owns the decoded TileSet; World owns its copy of the
+ * raw bank (World_set_species_tile_bank) that autospeciate /
+ * initialize / icon edits mutate.  Supply after WINGALF load,
+ * read back after ticks/menu disaster bodies/lab edits so
+ * rendering and save stay in sync.  Both return false (no
+ * change) when the source bank is absent/short. */
+bool tile_set_sync_from_bank(TileSet *tiles, const uint8_t *bank,
+                             int32_t bank_tiles);
+
+/* ---- Session 13: World.presentation consumer -----------------------
+ * Daily presentation defaults only record into
+ * World.presentation (counters + last code).  This consumer
+ * turns new records into real UI/audio actions through hooks
+ * main supplies (dialog/news display state, census panel
+ * open/update, MainLoop song/SFX).  Codes are the daily.c
+ * code spaces: song k -> song index k-1, sound k -> SFX id
+ * 10006+k (sound_main.h adapters; conversion is the hook's).
+ * The log retains only the last code per kind, so a batch of
+ * N>1 same-kind records between consumes fires the hook once
+ * with the last code and counts the rest coalesced -- a log
+ * design limitation, labelled, not hidden.  Service-song
+ * records are faithful no-ops (retf stub) and only counted.
+ * Census updates fire only the update hook; whether a census
+ * window is open is main's state to publish back into
+ * presentation.census_windows_open before ticks. */
+typedef struct {
+    void (*fn)(void *ctx, int code);
+    void *ctx;
+} PresentationCodeHook; /* dialog, song, sound, census update */
+typedef struct {
+    void (*fn)(void *ctx, int news_index, int event);
+    void *ctx;
+} PresentationNewsHook;
+typedef struct {
+    PresentationCodeHook show_dialog;   /* disaster + general */
+    PresentationNewsHook show_news;     /* disaster over */
+    PresentationCodeHook begin_song;    /* daily song code */
+    PresentationCodeHook play_sound;    /* daily sound code */
+    PresentationCodeHook census_update; /* window id */
+} PresentationHooks;
+static inline void PresentationHooks_init(PresentationHooks *self) {
+    memset(self, 0, sizeof *self);
+}
+typedef struct {
+    DailyPresentationLog seen; /* counters already consumed */
+    bool dialog_visible;
+    int dialog_code;
+    bool news_visible;
+    int news_index, news_event;
+    uint64_t dialogs_shown, news_shown, songs_fired, sounds_fired,
+        census_updates_fired, service_noops, coalesced;
+    int last_song_code, last_sound_code, last_census_window;
+} PresentationConsumer;
+static inline void PresentationConsumer_init(
+    PresentationConsumer *self) {
+    memset(self, 0, sizeof *self);
+    DailyPresentationLog_init(&self->seen);
+    self->dialog_code = -1;
+    self->news_index = self->news_event = -1;
+    self->last_song_code = self->last_sound_code = -1;
+    self->last_census_window = -1;
+}
+/* Consume records newer than consumer->seen.  Hooks may be
+ * NULL (state still tracked).  Returns hook firings. */
+int presentation_consume(PresentationConsumer *consumer,
+                         const DailyPresentationLog *log,
+                         const PresentationHooks *hooks);
+void presentation_dismiss_dialog(PresentationConsumer *consumer);
+void presentation_dismiss_news(PresentationConsumer *consumer);
+
+/* ---- Session 15: SpeciesLab canvas + modal dialog rendering ------
+ * Canvas object 0xd2f: _win_DrawSpeciesLabWindow 8:0x123a tail
+ * draws the selected part scratch into 0xd2f (FUN_1038_10fe);
+ * the paint loop at 8:0x617c maps mouse to cells with
+ * (pos - rect_origin) >> 3, i.e. 8px cells, 16x16 over a
+ * 128x128 canvas.  draw_species_lab_canvas renders the editor
+ * scratch at that geometry (clipped to rect); the editor
+ * variant of the window composite overlays it when object
+ * 0xd2f exists.  The plain composite keeps its old stats. */
+void draw_species_lab_canvas(Framebuffer *fb, RectI rect,
+                             const SpeciesLabEditor *editor,
+                             PanelStats *stats);
+void draw_species_lab_window_editor(
+    Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
+    int origin_x, int origin_y, const BioLabState *state,
+    const SpeciesLabEditor *editor, const PanelTileHook *hook,
+    DrawStats *draw_stats, PanelStats *stats, HitRectVec *hits);
+/* Canvas cell under a point, or false outside the 16x16 grid. */
+bool species_lab_canvas_hit(RectI rect, int px, int py, int *out_x,
+                            int *out_y);
+
+/* Modal dialog box (DISASTERDLG 5:0xaa24 / MessageBox): the
+ * template is 100x100 dialog units with an OK button 30x15 at
+ * ((100-30)/2, 100-20) (_AllocateDisasterTemplate 5:0xac4e);
+ * paint fills white, bitmap centred at y=10, styled text below.
+ * The port has no user text/bitmap wired into this layer
+ * (bring-your-own-data), so geometry is reconstructed: a
+ * centred box up to 320x200, white face, placeholder bitmap
+ * block encoding bitmap_id, placeholder text bars, and button
+ * rects along the bottom.  modal_dialog_geometry is the single
+ * source for draw + hit-test; buttons/results are caller arrays
+ * of 3 (results from dialog_render modal_button_results, or
+ * {1} for DISASTERDLG).  Returns the button count placed. */
+int modal_dialog_geometry(int surface_w, int surface_h,
+                          const int results[3], int result_count,
+                          RectI *out_box, RectI buttons[3]);
+void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
+                       const int results[3], int result_count,
+                       PanelStats *stats);
+/* Result id of the button under (px, py), or 0 for none. */
+int modal_dialog_hit(int surface_w, int surface_h,
+                     const int results[3], int result_count, int px,
+                     int py);
+
+#endif /* SIMLIFE_UI_PANELS_H */

@@ -1,0 +1,367 @@
+// Deterministic world loading + headless engine-run backbone.
+//
+// This is the bring-your-own-data spine of the native port: it owns the
+// provisional SimState, the seedable SimRng, the five .LIF grid layers,
+// the embedded species/member records (raw, via data_files parser) and
+// an optional WINGALF index summary, and it advances the world one
+// engine call ("tick") at a time through run_sim_life_engine.
+//
+// Session 5 wiring: the lifted cell/animal loop drivers and helpers
+// (bone, plant age/seasonal/metabolism/sprout/drop-leaves, animal
+// neighbourhood/health/older/gestation/tick-energy decision tree,
+// kill/death) run against a decoded engine model (species protos,
+// member/inner records) built from the raw .LIF records at load.
+// Session 6 wiring: the eat/move/sex/birth/turn/seed/pollination
+// action bodies are lifted and wired (notes/engine_actions.md);
+// births and seeds append/reuse member slots in the flat model.
+// Session 7/8: daily/disaster/soil/climate/autospeciate bodies
+// wired; remaining no-op hooks are UI/dialog/song/dump plus the
+// precise hooks listed in notes/daily_session8.md.
+// Session 12: default initialize/free species are backed by
+// World storage (protos/inner/records/members/census/tile bank),
+// so scramble randomize/populate runs in the World path; see
+// notes/session12_world.md.
+//
+// Evidence/hypothesis status: notes/world_loading.md (loading),
+// notes/engine_wiring.md (tick wiring, checksum change rationale).
+
+#ifndef SIMLIFE_WORLD_H
+#define SIMLIFE_WORLD_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "c_util.h"
+#include "daily.h"  /* CensusBufferRegistry (session 10) */
+#include "data_files.h"
+#include "engine.h"
+#include "engine_loops.h"
+#include "game_state_io.h"
+#include "rng.h"
+#include "sim_state.h"
+
+/* C17 ownership: World_init/World_free own layers, records,
+ * members, strings, bio, lif_base, wingalf, loop_state and every
+ * model vector below.  World_copy deep-copies, World_move
+ * transfers (dst initialised; move re-inits src).  WingalfSummary/
+ * WorldSummary/LoadOptions likewise have _init/_free (LoadOptions
+ * _init sets load_wingalf=true, seed unset).  Output params must
+ * be initialised and are reset before use; error may be NULL;
+ * options may be NULL meaning defaults.  Methods are
+ * World_<name>(World *self, ...) / (const World *self, ...);
+ * WorldSummary_to_string(const WorldSummary *, SlString *out). */
+
+/* Named vector types for World model fields (field names kept). */
+typedef struct { uint16_t *data; size_t size, cap; } U16Vec;
+typedef struct { int32_t *data; size_t size, cap; } I32Vec;
+typedef struct { char *data; size_t size, cap; } CharVec;
+
+// .LIF layer order (loader order, notes/record_layouts.md): flags bits
+// 2..6 in _gLoadMapLayers.  _cellHi2/_gPresPtr are not persisted.
+typedef enum {
+    kCellLo = 0,
+    kCellHi1 = 1,
+    kPlantCell = 2,
+    kAnimalCell = 3,
+    kTrailCell = 4
+} Layer;
+enum { kLayerCount = 5 };
+
+// WINGALF.DAT/.NDX index summary.  Header/index validation only; the
+// payload/LZSS/DPCM decoding stays in tools/wingalf_unpack.py until a
+// C++ consumer (renderer/sound) exists -- no duplicated unpacker here.
+// Format: notes/wingalf.md + tools/wingalf_unpack.py header.
+typedef struct {
+    uint32_t record_count;
+    uint32_t payload_bytes;   // DAT header field; file is 14+this
+    uint32_t packed_records;  // NDX flags bit0 set (0x05/0x01)
+    // Record count per NDX type/class byte (index = type).
+    uint32_t by_type[256];
+} WingalfSummary;
+void WingalfSummary_init(WingalfSummary *self);
+void WingalfSummary_free(WingalfSummary *self);
+
+typedef struct {
+    SlString world_name;
+    SlString source_path;  // .LIF path loaded, "" for synthetic
+    int32_t rows;
+    int32_t cols;
+    size_t plant_species;
+    size_t animal_species;
+    size_t plant_members;
+    size_t animal_members;
+    int32_t day;
+    int32_t year;
+    int32_t time_of_day;
+    int16_t season;
+    int16_t day_of_season;
+    uint64_t ticks_run;
+    bool has_wingalf;
+    uint32_t wingalf_records;
+    uint64_t checksum;
+} WorldSummary;
+void WorldSummary_init(WorldSummary *self);
+void WorldSummary_free(WorldSummary *self);
+void WorldSummary_copy(WorldSummary *dst, const WorldSummary *src);
+void WorldSummary_to_string(const WorldSummary *self, SlString *out);
+
+typedef struct {
+    SimState state;
+    SimRng rng;
+
+    int32_t rows;
+    int32_t cols;
+    SlBytes layers[kLayerCount];
+
+    SpeciesRecordVec plant_records;
+    SpeciesRecordVec animal_records;
+    MemberRecordVec plant_members;
+    MemberRecordVec animal_members;
+
+    // .LIF metadata preserved verbatim (empty/zero for synthetic worlds).
+    SlString world_name;
+    SlString source_path;
+    uint8_t lif_flags;
+    SlBytes bio_raw;  // 1702-byte BioGameRec as loaded
+    BioGameState bio;  // decoded converter state (session 5)
+    bool has_bio;
+    // Parsed .LIF as loaded (session 8), retained as the save
+    // base for container/icon preservation in World_save_lif().
+    // plant_records/animal_records above are the live species
+    // records (appended/erased by autospeciation); lif_base's
+    // copies stay as-loaded.
+    LifFile lif_base;
+    bool has_lif_base;
+    struct { bool has; WingalfSummary value; } wingalf;
+
+    // Decoded engine model (session 5; authoritative during ticks,
+    // raw records above remain the loaded source).  Flat storage so
+    // World stays copyable; pointer views are rebuilt every tick.
+    // Far pointers in the original records are marker dwords (0/1)
+    // here, resolved by index through the hook lambdas in world.c.
+    WeatherFactors weather;
+    int16_t sound_count[11];  // gSoundCount, zeroed daily
+    EngineLoopState loop_state;
+    Proto1012Vec leaf_protos;
+    Proto1012Vec zoo_protos;
+    SlBytes leaf_proto_inner;  // stride 58, aligned with leaf_protos
+    SlBytes zoo_proto_inner;   // stride 58, aligned with zoo_protos;
+                             // genes at +0x1e from record +40..63
+    SlBytes plant_member_model;   // stride 0x26, file order
+    SlBytes animal_member_model;  // stride 0x26, grouped by species
+    SlBytes animal_inner_model;   // stride 58, aligned with animals
+    U16Vec plant_member_species;
+    I32Vec plant_member_cell;
+    U16Vec animal_member_species;
+    SlBytes plant_pollen;    // 10 B per plant member
+    SlBytes animal_pollen;   // 10 B per animal member
+    SlBytes animal_fathers;  // 34 B per animal member
+    CharVec plant_has_pollen;
+    CharVec animal_has_pollen;
+    CharVec animal_has_fathers;
+    // Cell -> animal slot index for find hooks (backbone only,
+    // rebuilt each tick, maintained on move/birth/kill; not part
+    // of the checksum).  Without it the find hooks are O(n^2) at
+    // map-filling populations (SOCIALLE reaches ~8000 animals).
+    I32Vec animal_cell_index;
+    /* Census dynamic-stat buffers (session 10): persist across
+     * days; proto pointers remapped on copy. */
+    CensusBufferRegistry census_buffers;
+    /* Session 12 species-storage integration.  species_tile_bank
+     * is the World-owned raw icon tile bank (128 B/tile, genome.h
+     * layout; empty until World_set_species_tile_bank copies one
+     * in, e.g. from TileSet.tiles).  Daily initialize/icon/
+     * modify-icons bodies operate on it in place; it is
+     * presentation state and deliberately excluded from
+     * World_checksum (like the WINGALF summary).  Deep-copied.
+     * presentation/mutant counters/diversity/evaluation are the
+     * DailyWorldIO fields that must persist across the stack-lived
+     * DailyIoOwner instances world.c builds per daily/engine call
+     * (original DGROUP globals); synced in/out by the owner.
+     * data_log_file is borrowed (caller owns/closes it, World_free
+     * never does; a World_copy shares the sink). */
+    SlBytes species_tile_bank;
+    int32_t species_tile_bank_tiles;
+    DailyPresentationLog presentation;
+    int32_t leaf_mutant_num;  /* _gLeafMutantNum */
+    int32_t meat_mutant_num;  /* _gMeatMutantNum */
+    int16_t animal_diversity[4][6];
+    int16_t plant_diversity[8][8];
+    int16_t animal_move_diversity[4];
+    int16_t animal_food_diversity[6];
+    int32_t evaluation_score;
+    int32_t evaluation_pct_change;
+    bool data_log_on;
+    FILE *data_log_file;
+    uint32_t data_log_options; /* 24-bit DUMP_OPT_* word; 0 = ALL sentinel */
+    const DumpTables *dump_tables;        /* borrowed, may be NULL */
+    const DumpStringTable *dump_history_texts; /* borrowed, may be NULL */
+    bool fix_icon_recolour;  /* opt-in _ChangeTileColor fix */
+    // Hook/action statistics (not original globals).  stub_* names
+    // kept for compatibility; session 6 they count lifted calls.
+    uint64_t deaths_by_cause[8];
+    uint64_t kills;
+    uint64_t sprout_calls;
+    uint64_t stub_try_birth;
+    uint64_t stub_drop_seed;
+    uint64_t stub_bring_seed;
+    uint64_t stub_pollinate;
+    uint64_t stub_give_pollen;
+    uint64_t stub_eat;
+    uint64_t stub_move;
+    uint64_t stub_sex;
+    uint64_t stub_share;
+    uint64_t stub_turn;
+    uint64_t stub_auto_speciate;  // lifted calls (session 7)
+
+    // Backbone bookkeeping (not original globals).
+    uint64_t ticks_run;
+    uint64_t cells_visited;
+    uint64_t trail_cleared;
+    uint64_t krill_gate_draws;  // Random() draws at the krill gate
+    uint64_t krill_steps;       // sun_krill_step calls that changed a byte
+    int16_t last_animal_start_species;  // QRandom()&31 draw, see .c
+} World;
+void World_init(World *self);
+void World_free(World *self);
+void World_copy(World *dst, const World *src);
+void World_move(World *dst, World *src);
+size_t World_plant_alive(const World *self);
+size_t World_animal_alive(const World *self);
+SlBytes *World_layer(World *self, Layer l);
+const SlBytes *World_layer_const(const World *self, Layer l);
+int32_t World_num_cells(const World *self);
+/* One tick = one _RunSimLifeEngine call at the current
+ * gTimeOfDay, then counter advance (notes/world_loading.md).
+ * run_ticks(n) is n ticks; n<=0 is a no-op.  Deterministic for
+ * a given (data, seed). */
+void World_run_tick(World *self);
+void World_run_ticks(World *self, int64_t n);
+/* Disasters-menu body dispatch (session 9): run the lifted
+ * _DoCommandB start/end body for a disaster command id whose
+ * in-progress flag the caller (MainLoop) has already toggled
+ * to turning_on.  Ids: plague 0x888, STD 0x7f4, heat 0x884,
+ * cold 0x88c, flood 0x885 (off = _EndOfFlood), drought 0x886
+ * (off = _EndOfDrought), fire 0x882 (on = _StartAFire with
+ * the _DoCommandB QRandom count, off = _ExtinguishFires),
+ * poacher 0x866 (_StartDozer/_EndDozer), comet 0x841 and
+ * teleport 0x843 (one-shot, turning_on ignored).  Returns
+ * false for any other id (nothing run).  UI/dialog/song
+ * effects inside the bodies are the DailyWorldIO no-op hooks
+ * (headless); history is recorded. */
+bool World_apply_disaster_command(World *self, int id,
+                                  bool turning_on);
+/* ---- Species storage (session 12) -------------------------------
+ * The default _InitializeSpecies/_FreeOneSpecies owner hooks,
+ * backed by World storage instead of daily.c's owned slots:
+ * proto (1012 B) + proto inner (58 B) + SpeciesRecord (save
+ * record, icons synced from the tile bank when one is set) stay
+ * index-aligned in leaf/zoo arrays, members keep flat slots
+ * (dead slots are reused by later births/populate), census
+ * buffers are freed/reallocated through census_buffers, and
+ * io.zoo/io.leaf views are refreshed for the daily bodies.
+ * These hooks are wired into every DailyIoOwner world.c builds,
+ * so _ScrambleExtinctSpecies randomize/populate and the
+ * scenario-5 yearly free run on World storage in the tick path.
+ *
+ * World_set_species_tile_bank copies tiles*128 bytes in
+ * (bank NULL with tiles 0 clears); false on bad arguments.
+ * The bank is presentation state, excluded from the checksum. */
+bool World_set_species_tile_bank(World *self, const uint8_t *bank,
+                                 int32_t tiles);
+/* Session 13 read-back: copy the World bank (autospeciate /
+ * initialize / icon edits) into dst (tiles*128 bytes).
+ * False, dst untouched, when no bank is set or it is shorter
+ * than requested. */
+bool World_read_species_tile_bank(const World *self, uint8_t *dst,
+                                  int32_t tiles);
+/* Initialize (create or reuse) species slot `index`: live
+ * members of a reused slot are killed, its census buffer freed,
+ * proto/inner/record zeroed, then initialize_species_core runs
+ * (genome, icon tile base/flips/common colour, census alloc
+ * when gAllStatsOn).  `index` must be 0..31 and at most the
+ * current slot count (append); a gap index is rejected (NULL,
+ * no state change) because World storage is contiguous where
+ * the original zoo/leaf pointer arrays could hold holes --
+ * scramble fills slots sequentially, so it never hits this.
+ * Appending bumps gNumPlant/AnimalSpecies to index+1 (the
+ * randomize is_new caller duty; the hook itself does not, so
+ * scramble does not double-count).  Returns the proto in World
+ * storage (invalidated by species delete/copy/move/free), or
+ * NULL on a bad index.  RNG draws are initialize_species_core's. */
+uint8_t *World_initialize_species(World *self, bool is_animal,
+                                  int16_t index, const char *name);
+/* _FreeOneSpecies on a World slot: daily default semantics
+ * (population-dword-zero is a no-op returning 0) plus World
+ * cell-index/side-record cleanup.  The slot, record and species
+ * count are retained (extinct species, reusable by
+ * World_initialize_species); the census buffer is freed.
+ * Returns members killed, or -1 on a bad index. */
+int32_t World_free_one_species(World *self, bool is_animal,
+                               int16_t index);
+/* _ScrambleExtinctSpecies(0) against World storage (the daily
+ * block already calls it yearly in scenario 5; this entry is
+ * for menus/tests).  Randomize/populate now run because the
+ * initialize hook is World-backed. */
+void World_scramble_extinct_species(World *self);
+/* FNV-1a 64 over a defined field list (world.c) + all layer,
+ * species-record and member-record bytes; includes RNG state.
+ * grid_checksum covers layers only. */
+uint64_t World_checksum(const World *self);
+/* Sweep 2: _DrawTheMap plague pre-pass input (6:0x25ea):
+ * out[cell] = 1 where a live animal with member[8] & 2
+ * (plague/STD) sits.  out is zeroed for n cells first. */
+void World_plague_cells(const World *self, uint8_t *out, size_t n);
+uint64_t World_grid_checksum(const World *self);
+/* Save the live world as .LIF bytes (session 8; see world.c).
+ * Requires has_lif_base.  When options->world_name is unset and
+ * world_name is non-empty it is passed through, as the CLI did. */
+bool World_save_lif(const World *self, SlBytes *out,
+                    const LifSaveOptions *options, SlString *error);
+void World_summary(const World *self, WorldSummary *out);
+
+typedef struct {
+    // Deterministic seed.  When unset, a .LIF load uses the file's
+    // BioGameRec rng_seed (the original _gLoadGameFile re-seeds via
+    // _SetQRandSeed, notes/record_layouts.md); a synthetic world uses 1
+    // (the DGROUP initial QRand seed).
+    struct { bool has; int32_t value; } seed;
+    // When loading from a directory, also summarise WINGALF.DAT/.NDX if
+    // found next to the game data.  Absent archive is not an error;
+    // a present-but-corrupt one is.
+    bool load_wingalf;
+} LoadOptions;
+void LoadOptions_init(LoadOptions *self);
+void LoadOptions_free(LoadOptions *self);
+
+// Initialise a synthetic empty world (zeroed layers) through the same
+// SIMINIT order as a file load.  rows/cols must be positive.
+bool make_empty_world(int32_t rows, int32_t cols, World *out,
+                      SlString *error, const LoadOptions *options);
+
+// Load a .LIF world from raw file bytes (MacBinary-wrapped, as shipped).
+bool load_world_from_lif_bytes(const SlBytes *data, World *out,
+                               SlString *error,
+                               const LoadOptions *options);
+
+// Load from a path that is either a .LIF file or a data directory.
+// Directory search (first match wins, .LIF names sorted for
+// determinism): <dir>/*.LIF, <dir>/GAMES/*.LIF, <dir>/SIMLIFE/GAMES/*.LIF.
+// WINGALF is looked for in <dir>, <dir>/SIMLIFE and the .LIF's parent's
+// parent (GAMES/..).  The chosen .LIF is recorded in source_path.
+bool load_world(const char *path, World *out, SlString *error,
+                const LoadOptions *options);
+
+// Read + parse a standalone species/zoo file (ANL/PNT/ZAN/ZPL) via the
+// data_files parser.  Exposed so callers/tests need not duplicate the
+// file-reading + error-reporting boilerplate.
+bool load_species_file(const char *path, SpeciesFile *out,
+                       SlString *error);
+
+// Validate + summarise a WINGALF.DAT/.NDX pair (headers and index only;
+// payloads are bounds-checked, not retained or decoded).
+bool load_wingalf_summary(const char *dat_path, const char *ndx_path,
+                          WingalfSummary *out, SlString *error);
+
+#endif /* SIMLIFE_WORLD_H */

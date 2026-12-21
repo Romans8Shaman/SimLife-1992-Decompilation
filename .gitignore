@@ -1,0 +1,25 @@
+# Copyrighted / user-supplied material: never commit
+work/
+*.bin
+*.cue
+*.iso
+*.exe
+*.dll
+*.sym
+*.hlp
+*.mvb
+*.lif
+*.anl
+*.pnt
+*.zan
+*.zpl
+*.mid
+*.dat
+*.ndx
+*.mst
+*.fon
+# Build output
+build/
+*.o
+*.obj
+build-asan/

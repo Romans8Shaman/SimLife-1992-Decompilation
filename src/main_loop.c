@@ -1,0 +1,3216 @@
+/* See main_loop.h for provenance.  Session-8 partial work converted
+ * as-is; behaviour identical to the C++ header.  Session 13:
+ * audio delegates to the embedded SoundMain (sound_main.h). */
+#include "main_loop.h"
+
+/* Session 15 modal plans.  dialog_render.h's span-based
+ * history_message_present helper clashes with daily.h's
+ * BioGameState one (both pre-existing); rename on include. */
+#define history_message_present dialog_history_message_present
+#include "dialog_render.h"
+#undef history_message_present
+
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+/* loop.player must alias loop.sound.player (see main_loop.h). */
+_Static_assert(offsetof(SoundMain, player) == 0,
+               "SoundMain.player must be the first member");
+
+void MainLoopHooks_init(MainLoopHooks *self) {
+    memset(self, 0, sizeof *self);
+}
+void MainLoopStats_init(MainLoopStats *self) {
+    memset(self, 0, sizeof *self);
+    self->current_song = -1;
+}
+
+static void main_loop_log(MainLoop *self, const char *text) {
+    if (self->hooks.log.fn) self->hooks.log.fn(self->hooks.log.ctx, text);
+}
+static void main_loop_open_window(MainLoop *self, int window_id);
+static void main_loop_close_window(MainLoop *self, int window_id);
+static void main_loop_on_menu_event(MainLoop *self, const MenuEvent *ev);
+static void main_loop_census_tutor(void *ctx, int tutor_id, int arg);
+/* Session 15 helpers (defined with the panel/modal code below). */
+static bool main_loop_lab_resolve(MainLoop *self, uint8_t **proto,
+                                  uint8_t **inner);
+static void main_loop_lab_save_gauges(MainLoop *self);
+static void main_loop_lab_edited(MainLoop *self);
+static bool main_loop_lab_apply_picture(MainLoop *self);
+static bool main_loop_modal_present(MainLoop *self, int kind, int code,
+                                    int news_index, int news_event,
+                                    int style, int pending);
+
+/* --- Panels (session 10) ---------------------------------------- */
+const char *MainPanel_name(MainPanel panel) {
+    switch (panel) {
+        case MainPanel_BioLab: return "biolab";
+        case MainPanel_SpeciesLab: return "species";
+        case MainPanel_ClimateLab: return "climate";
+        case MainPanel_CensusGraph: return "census";
+        case MainPanel_CensusDiversity: return "diversity";
+        case MainPanel_CensusEvaluation: return "evaluation";
+        case MainPanel_CensusGenePool: return "genepool";
+        case MainPanel_CensusAttractor: return "attractor";
+        case MainPanel_CensusMortality: return "mortality";
+        case MainPanel_CensusPopulation: return "population";
+        case MainPanel_CensusFoodWeb: return "foodweb";
+        case MainPanel_CensusHistory: return "history";
+        case MainPanel_Populate: return "populate";
+        case MainPanel_WorldDesign: return "world";
+        case MainPanel_Physics: return "physics";
+        case MainPanel_AnimalGenome: return "animalgenome";
+        case MainPanel_PlantGenome: return "plantgenome";
+        case MainPanel_None: return "none";
+    }
+    return "none";
+}
+UiWindowKind MainPanel_window_kind(MainPanel panel) {
+    switch (panel) {
+        case MainPanel_BioLab: return UiWindowKind_BiologyLab;
+        case MainPanel_SpeciesLab: return UiWindowKind_SpeciesLab;
+        case MainPanel_ClimateLab: return UiWindowKind_ClimateLab;
+        case MainPanel_CensusGraph: return UiWindowKind_CensusGraph;
+        case MainPanel_CensusDiversity:
+            return UiWindowKind_CensusDiversity;
+        case MainPanel_CensusEvaluation:
+            return UiWindowKind_Evaluation;
+        case MainPanel_CensusGenePool:
+            return UiWindowKind_CensusGenePool;
+        case MainPanel_CensusAttractor:
+            return UiWindowKind_CensusAttractor;
+        case MainPanel_CensusMortality:
+            return UiWindowKind_CensusMortality;
+        case MainPanel_CensusPopulation:
+            return UiWindowKind_CensusPopulation;
+        case MainPanel_CensusFoodWeb:
+            return UiWindowKind_CensusFoodWeb;
+        case MainPanel_CensusHistory:
+            return UiWindowKind_CensusHistory;
+        case MainPanel_Populate: return UiWindowKind_Populate;
+        case MainPanel_WorldDesign: return UiWindowKind_WorldDesign;
+        case MainPanel_Physics: return UiWindowKind_Physics;
+        case MainPanel_AnimalGenome: return UiWindowKind_AnimalGenome;
+        case MainPanel_PlantGenome: return UiWindowKind_PlantGenome;
+        case MainPanel_None: return UiWindowKind_Edit;
+    }
+    return UiWindowKind_Edit;
+}
+int MainPanel_window_id(MainPanel panel) {
+    if (panel == MainPanel_None) return -1;
+    return window_id(MainPanel_window_kind(panel));
+}
+MainPanel MainPanel_from_window_kind(UiWindowKind kind) {
+    switch (kind) {
+        case UiWindowKind_BiologyLab: return MainPanel_BioLab;
+        case UiWindowKind_SpeciesLab: return MainPanel_SpeciesLab;
+        case UiWindowKind_ClimateLab: return MainPanel_ClimateLab;
+        case UiWindowKind_CensusGraph: return MainPanel_CensusGraph;
+        case UiWindowKind_CensusDiversity:
+            return MainPanel_CensusDiversity;
+        case UiWindowKind_Evaluation:
+            return MainPanel_CensusEvaluation;
+        case UiWindowKind_CensusGenePool:
+            return MainPanel_CensusGenePool;
+        case UiWindowKind_CensusAttractor:
+            return MainPanel_CensusAttractor;
+        case UiWindowKind_CensusMortality:
+            return MainPanel_CensusMortality;
+        case UiWindowKind_CensusPopulation:
+            return MainPanel_CensusPopulation;
+        case UiWindowKind_CensusFoodWeb:
+            return MainPanel_CensusFoodWeb;
+        case UiWindowKind_CensusHistory:
+            return MainPanel_CensusHistory;
+        case UiWindowKind_Populate: return MainPanel_Populate;
+        case UiWindowKind_WorldDesign: return MainPanel_WorldDesign;
+        case UiWindowKind_Physics: return MainPanel_Physics;
+        case UiWindowKind_AnimalGenome: return MainPanel_AnimalGenome;
+        case UiWindowKind_PlantGenome: return MainPanel_PlantGenome;
+        default: return MainPanel_None;
+    }
+}
+bool MainPanel_census_kind(MainPanel panel, CensusWindowKind *out) {
+    CensusWindowKind kind;
+    switch (panel) {
+        case MainPanel_CensusGraph: kind = CensusWindow_Graph; break;
+        case MainPanel_CensusDiversity:
+            kind = CensusWindow_Diversity; break;
+        case MainPanel_CensusEvaluation:
+            kind = CensusWindow_Evaluation; break;
+        case MainPanel_CensusGenePool:
+            kind = CensusWindow_GenePool; break;
+        case MainPanel_CensusAttractor:
+            kind = CensusWindow_Attractor; break;
+        case MainPanel_CensusMortality:
+            kind = CensusWindow_Mortality; break;
+        case MainPanel_CensusPopulation:
+            kind = CensusWindow_Population; break;
+        case MainPanel_CensusFoodWeb:
+            kind = CensusWindow_FoodWeb; break;
+        case MainPanel_CensusHistory:
+            kind = CensusWindow_History; break;
+        default: return false;
+    }
+    if (out) *out = kind;
+    return true;
+}
+MainPanel MainPanel_from_census_kind(CensusWindowKind kind) {
+    switch (kind) {
+        case CensusWindow_Graph: return MainPanel_CensusGraph;
+        case CensusWindow_Diversity: return MainPanel_CensusDiversity;
+        case CensusWindow_Evaluation:
+            return MainPanel_CensusEvaluation;
+        case CensusWindow_GenePool: return MainPanel_CensusGenePool;
+        case CensusWindow_Attractor:
+            return MainPanel_CensusAttractor;
+        case CensusWindow_Mortality:
+            return MainPanel_CensusMortality;
+        case CensusWindow_Population:
+            return MainPanel_CensusPopulation;
+        case CensusWindow_FoodWeb: return MainPanel_CensusFoodWeb;
+        case CensusWindow_History: return MainPanel_CensusHistory;
+        default: return MainPanel_None;
+    }
+}
+void MainPanelState_init(MainPanelState *self) {
+    memset(self, 0, sizeof *self);
+    self->active = MainPanel_None;
+    BioLabState_init(&self->bio);
+    SpeciesLabEditor_init(&self->lab_editor);
+    MainLoopSpeciesLabHooks_init(&self->lab_hooks);
+    self->census_animal_mode = true;
+    CensusProcState_init(&self->census_state, NULL);
+    CensusProcHooks_init(&self->census_hooks);
+    CensusProcResult_init(&self->last_census_result);
+    CensusOverlayData_init(&self->census_data);
+    PanelStats_init(&self->last_draw_stats);
+    self->last_click_action = PanelAction_None;
+    self->lab_icon_choice = -1;
+    self->populate_mode = 9;
+    self->populate_count = 1;
+}
+
+/* --- Tutor hook forwarding (ctx = MainLoop) ---------------------- */
+static void main_loop_tutor_pop_up(void *ctx, const TutorState *state) {
+    MainLoop *self = (MainLoop *)ctx;
+    ++self->stats.tutor_messages;
+    self->stats.last_tutor_msg = state->curr_msg;
+    if (self->hooks.tutor_message.fn)
+        self->hooks.tutor_message.fn(self->hooks.tutor_message.ctx, state);
+}
+static void main_loop_tutor_general_dialog(void *ctx) {
+    main_loop_log((MainLoop *)ctx, "tutor general dialog (rendering hook)");
+}
+static void main_loop_tutor_do_command(void *ctx, int id) {
+    MainLoop_do_command((MainLoop *)ctx, id);
+}
+static void main_loop_tutor_init_menu(void *ctx, int menu_id) {
+    MainLoop_install_menu_bar((MainLoop *)ctx, menu_id);
+}
+static void main_loop_tutor_print_menu_bar(void *ctx) {
+    MainLoop_refresh_menu_marks((MainLoop *)ctx);
+}
+static void main_loop_tutor_close_window(void *ctx, int window_id) {
+    main_loop_close_window((MainLoop *)ctx, window_id);
+}
+static void main_loop_tutor_init_common(void *ctx) {
+    main_loop_log((MainLoop *)ctx, "tutor _InitSomeCommonStuff (hook)");
+}
+static bool main_loop_tutor_can_play_pcm(void *ctx) {
+    MainLoop *self = (MainLoop *)ctx;
+    return PcmSink_sample_rate(self->sink) > 0;
+}
+static bool main_loop_tutor_is_window_active(void *ctx, int window_id) {
+    return MainLoop_is_window_open((const MainLoop *)ctx, window_id);
+}
+static void main_loop_tutor_menu_b(void *ctx) {
+    main_loop_log((MainLoop *)ctx, "tutor menu 'b' window (backend hook)");
+}
+
+
+/* --- Sound (session 13) ------------------------------------------ */
+void MainLoop_sound_sync_from_sim(MainLoop *self) {
+    self->sound.config.music_on = self->sim->gMusicOn != 0;
+    self->sound.config.animal_sound_on = self->sim->gAnimalSoundOn != 0;
+    self->sound.config.other_sound_on = self->sim->gSoundOn != 0;
+}
+static void main_loop_sound_write_flags_to_sim(MainLoop *self) {
+    self->sim->gMusicOn = self->sound.config.music_on ? 1 : 0;
+    self->sim->gAnimalSoundOn = self->sound.config.animal_sound_on ? 1 : 0;
+    self->sim->gSoundOn = self->sound.config.other_sound_on ? 1 : 0;
+}
+void MainLoop_sound_sync_stats(MainLoop *self) {
+    const SoundMainStats *st = &self->sound.stats;
+    self->stats.sfx_played = st->sfx_played;
+    self->stats.sfx_dropped = st->sfx_dropped_gate +
+                              st->sfx_dropped_limiter +
+                              st->sfx_dropped_payload;
+    self->stats.songs_started = st->songs_started;
+    self->stats.songs_dropped = st->songs_dropped;
+    self->stats.current_song = st->current_song;
+    self->stats.audio_frames_written = st->frames_written;
+}
+/* SoundMainHooks adapters over MainLoopHooks (ctx = MainLoop). */
+static bool main_loop_sound_load_song(void *ctx, int song_index,
+                                      SlBytes *out) {
+    MainLoop *self = (MainLoop *)ctx;
+    if (!self->hooks.load_song_smf.fn) return false;
+    return self->hooks.load_song_smf.fn(self->hooks.load_song_smf.ctx,
+                                        song_index, out);
+}
+static bool main_loop_sound_load_sfx(void *ctx, int wingalf_index,
+                                     SlBytes *out_payload,
+                                     int *out_type) {
+    MainLoop *self = (MainLoop *)ctx;
+    if (!self->hooks.load_sfx_payload.fn) return false;
+    return self->hooks.load_sfx_payload.fn(
+        self->hooks.load_sfx_payload.ctx, wingalf_index, out_payload,
+        out_type);
+}
+static void main_loop_sound_beep(void *ctx) {
+    MainLoop *self = (MainLoop *)ctx;
+    if (self->hooks.beep.fn) self->hooks.beep.fn(self->hooks.beep.ctx);
+}
+/* _DoCommandB sound toggles via SoundMain (5:0xe82b/0xe83a/0xe84c
+ * music; animal/other same driver/capability shape).  driver_ok =
+ * a sink with a sample rate is present; can_play_pcm/fm = true
+ * for the port's SDL/Wav/Null sinks (session12_sound.md section
+ * 6; device-capability plumbing is a coordinator decision).
+ * Refused toggles (-1) leave flags unchanged; the original shows
+ * a text record, here it is logged.  Handled either way. */
+static bool main_loop_sound_toggle(MainLoop *self, int id) {
+    const bool driver_ok =
+        self->sink && PcmSink_sample_rate(self->sink) > 0;
+    int result;
+    MainLoop_sound_sync_from_sim(self);
+    switch (id) {
+        case 0x7d7:
+            result = SoundMain_toggle_animal_sound(&self->sound,
+                                                   driver_ok, true);
+            break;
+        case 0x801:
+            result = SoundMain_toggle_other_sound(&self->sound,
+                                                  driver_ok, true);
+            break;
+        default: /* 0x7d8 music; title restart iff _gOptionKey */
+            result = SoundMain_toggle_music(
+                &self->sound, driver_ok, true,
+                self->sim->gOptionKey != 0);
+            break;
+    }
+    if (result < 0)
+        main_loop_log(self, "sound toggle refused (no audio driver)");
+    main_loop_sound_write_flags_to_sim(self);
+    MainLoop_sound_sync_stats(self);
+    return true;
+}
+
+void MainLoop_init(MainLoop *self, SimState *sim, PcmSink *sink,
+                   const MainLoopHooks *hooks) {
+    self->sim = sim;
+    self->sink = sink;
+    if (hooks) {
+        self->hooks = *hooks;
+    } else {
+        MainLoopHooks_init(&self->hooks);
+    }
+    {
+        SoundMainHooks sound_hooks;
+        SoundMainConfig sound_config;
+        SoundMainHooks_init(&sound_hooks);
+        sound_hooks.load_song_smf.fn = main_loop_sound_load_song;
+        sound_hooks.load_song_smf.ctx = self;
+        sound_hooks.load_sfx_payload.fn = main_loop_sound_load_sfx;
+        sound_hooks.load_sfx_payload.ctx = self;
+        sound_hooks.beep.fn = main_loop_sound_beep;
+        sound_hooks.beep.ctx = self;
+        SoundMainConfig_init(&sound_config);
+        /* Sim flags as they stand at init (main.c applies CFG/
+         * profile to sim before MainLoop_init); delegates re-sync
+         * on every call, so later sim writes win. */
+        sound_config.music_on = sim->gMusicOn != 0;
+        sound_config.animal_sound_on = sim->gAnimalSoundOn != 0;
+        sound_config.other_sound_on = sim->gSoundOn != 0;
+        SoundMain_init(&self->sound, sink, &sound_hooks, &sound_config);
+    }
+    TutorHooks tutor_hooks;
+    TutorHooks_init(&tutor_hooks);
+    tutor_hooks.pop_up_help_win.fn = main_loop_tutor_pop_up;
+    tutor_hooks.pop_up_help_win.ctx = self;
+    tutor_hooks.show_general_dialog.fn = main_loop_tutor_general_dialog;
+    tutor_hooks.show_general_dialog.ctx = self;
+    tutor_hooks.do_command.fn = main_loop_tutor_do_command;
+    tutor_hooks.do_command.ctx = self;
+    tutor_hooks.init_menu.fn = main_loop_tutor_init_menu;
+    tutor_hooks.init_menu.ctx = self;
+    tutor_hooks.print_menu_bar.fn = main_loop_tutor_print_menu_bar;
+    tutor_hooks.print_menu_bar.ctx = self;
+    tutor_hooks.close_window.fn = main_loop_tutor_close_window;
+    tutor_hooks.close_window.ctx = self;
+    tutor_hooks.init_common_stuff.fn = main_loop_tutor_init_common;
+    tutor_hooks.init_common_stuff.ctx = self;
+    tutor_hooks.can_play_pcm.fn = main_loop_tutor_can_play_pcm;
+    tutor_hooks.can_play_pcm.ctx = self;
+    tutor_hooks.is_window_active.fn = main_loop_tutor_is_window_active;
+    tutor_hooks.is_window_active.ctx = self;
+    tutor_hooks.tutor_menu_b_window.fn = main_loop_tutor_menu_b;
+    tutor_hooks.tutor_menu_b_window.ctx = self;
+    Tutor_init(&self->tutor, &tutor_hooks);
+    self->input = NULL;
+    self->menu_bar.has = false;
+    MenuBar_init(&self->menu_bar.value);
+    self->menu_bar_id = -1;
+    MenuState_init(&self->menu_state);
+    MenuUi_init(&self->menu_ui);
+    self->accel_handle = 0;
+    SL_VEC_INIT(self->open_windows);
+    MainPanelState_init(&self->panel);
+    self->panel.census_hooks.tutor.fn = main_loop_census_tutor;
+    self->panel.census_hooks.tutor.ctx = self;
+    self->panel.census_state.sim = sim;
+    memset(&self->modal, 0, sizeof self->modal);
+    self->modal.news_index = self->modal.news_event = -1;
+    self->sim_stop_depth = 0;
+    self->timer_period_ms = 34;
+    self->app_active = true;
+    self->update_all_wind = false;
+    self->clock_ms = 0;
+    self->last_dawdle_tick = 0;
+    WinHelpDocument_init(&self->help_doc);
+    WinHelpView_init(&self->help_view);
+    self->help_loaded = false;
+    MainLoopStats_init(&self->stats);
+}
+
+void MainLoop_free(MainLoop *self) {
+    SoundMain_free(&self->sound);
+    Tutor_free(&self->tutor);
+    MenuBar_free(&self->menu_bar.value);
+    self->menu_bar.has = false;
+    MenuState_free(&self->menu_state);
+    MenuUi_free(&self->menu_ui);
+    self->accel_handle = 0;
+    SL_VEC_FREE(self->open_windows);
+    MainPanelState_init(&self->panel);
+    memset(&self->modal, 0, sizeof self->modal);
+    self->modal.news_index = self->modal.news_event = -1;
+    self->sim_stop_depth = 0;
+    self->timer_period_ms = 34;
+    self->sim = NULL;
+    self->sink = NULL;
+    self->input = NULL;
+    WinHelpView_free(&self->help_view);
+    WinHelpDocument_free(&self->help_doc);
+    self->help_loaded = false;
+    MainLoopHooks_init(&self->hooks);
+    self->menu_bar_id = -1;
+    self->update_all_wind = false;
+    self->clock_ms = 0;
+    self->last_dawdle_tick = 0;
+    MainLoopStats_init(&self->stats);
+}
+
+/* --- Input hook forwarding (ctx = MainLoop) ---------------------- */
+static void main_loop_input_menu_action(void *ctx, const MenuEvent *ev) {
+    main_loop_on_menu_event((MainLoop *)ctx, ev);
+}
+static int main_loop_input_submenu_word(void *ctx, int command) {
+    MainLoop *self = (MainLoop *)ctx;
+    return self->menu_bar.has
+               ? MenuBar_submenu_word_for_command(&self->menu_bar.value,
+                                                  command)
+               : 0;
+}
+static void main_loop_input_begin_song(void *ctx, int raw_code) {
+    /* 0xfdac next-song (MAINWNDPROC 11:0xdb1e): the input handler
+     * passes its mirrored raw SZ code; SoundMain.cycle_code is
+     * authoritative and advances with skip-0x2afe/wrap inside
+     * SoundMain_cycle_next_song, so the argument is not used. */
+    (void)raw_code;
+    MainLoop_cycle_next_song((MainLoop *)ctx);
+}
+static void main_loop_input_quit(void *ctx) {
+    MainLoop *self = (MainLoop *)ctx;
+    if (self->hooks.quit.fn) self->hooks.quit.fn(self->hooks.quit.ctx);
+}
+static void main_loop_input_help_topic(void *ctx, int topic) {
+    /* Hunt 7: F1 (topic -1) = WinHelp HELP_CONTENTS
+     * (_HelpKeyDown 11:0xb22a command 3); other topics are
+     * HELP_CONTEXT ids (_DoEvent 11:0xade8 help arm, menu-help
+     * transform in _ProcMenuHelp 11:0xbf90 unlifted).  No-ops
+     * when no .HLP is loaded, as before. */
+    MainLoop *self = (MainLoop *)ctx;
+    if (topic < 0)
+        MainLoop_open_help_contents(self);
+    else
+        MainLoop_open_help_context(self, (uint32_t)topic);
+}
+static void main_loop_census_tutor(void *ctx, int tutor_id, int arg) {
+    MainLoop_tutor_response((MainLoop *)ctx, tutor_id,
+                            (uint32_t)arg);
+}
+static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev);
+static void main_loop_input_ui_event(void *ctx, const UiEvent *ev) {
+    MainLoop *self = (MainLoop *)ctx;
+    /* Hunt 7: ribbon events (_ProcRibbonEvent 5:0x4a62) were
+     * dropped unless a panel was open, so the window-open and
+     * animal/plant toggle objects -- including the 0x4b5
+     * tutorial producer -- were unreachable by mouse or by
+     * arrows+Space.  Route them first; panel events follow. */
+    if (main_loop_ribbon_event(self, ev)) return;
+    MainLoop_on_panel_event(self, ev);
+}
+
+void MainLoop_make_input_hooks(MainLoop *self, InputHooks *out) {
+    InputHooks_init(out);
+    out->menu_action.fn = main_loop_input_menu_action;
+    out->menu_action.ctx = self;
+    out->submenu_word.fn = main_loop_input_submenu_word;
+    out->submenu_word.ctx = self;
+    out->begin_song.fn = main_loop_input_begin_song;
+    out->begin_song.ctx = self;
+    out->quit.fn = main_loop_input_quit;
+    out->quit.ctx = self;
+    out->ui_event.fn = main_loop_input_ui_event;
+    out->ui_event.ctx = self;
+    out->help_topic.fn = main_loop_input_help_topic;
+    out->help_topic.ctx = self;
+}
+
+bool MainLoop_install_menu_bar(MainLoop *self, int menu_id) {
+    if (!self->hooks.load_menu_bar.fn) return false;
+    MenuBar bar;
+    MenuBar_init(&bar);
+    const bool loaded =
+        self->hooks.load_menu_bar.fn(self->hooks.load_menu_bar.ctx, menu_id,
+                                     &bar);
+    if (!loaded || !bar.ok) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "menu bar %d unavailable; keeping current",
+                 menu_id);
+        main_loop_log(self, msg);
+        MenuBar_free(&bar);
+        return false;
+    }
+    MainLoop_set_menu_bar(self, &bar, menu_id);
+    return true;
+}
+
+void MainLoop_set_menu_bar(MainLoop *self, MenuBar *bar, int menu_id) {
+    MenuBar_free(&self->menu_bar.value);
+    self->menu_bar.value = *bar;
+    self->menu_bar.has = true;
+    MenuBar_init(bar);
+    self->menu_bar_id = menu_id;
+    MenuUi_reset(&self->menu_ui);
+    MenuState_clear(&self->menu_state);
+    MainLoop_refresh_menu_marks(self);
+}
+
+long MainLoop_dispatch_command(MainLoop *self, int command) {
+    ++self->stats.menu_commands;
+    if (self->modal.open) { /* DialogBox disables the owner */
+        ++self->modal.blocked_inputs;
+        return 0;
+    }
+    if (!self->input) return 0;
+    Win16Msg msg;
+    Win16Msg_init(&msg);
+    msg.message = kWmCommand;
+    msg.w_param = (Word)command;
+    Win16InputAction action;
+    Win16InputAction_init(&action);
+    action.message = kWmCommand;
+    action.command = (Word)command;
+    const int hi = command & 0xff00;
+    const int lo = command & 0xff;
+    if (hi == 0xf900) {
+        action.kind = Win16InputActionKind_CommandOther;
+    } else if (hi == 0xfd00 && (lo & 0xf0) == 0xa0) {
+        action.kind = Win16InputActionKind_CommandWindow;
+    } else if (hi == 0xfd00 || hi == 0xf800) {
+        action.kind = Win16InputActionKind_CommandMenu;
+    } else {
+        action.kind = Win16InputActionKind_CommandOther;
+    }
+    return (long)GameInputHandler_handle(self->input, &msg, &action);
+}
+
+/* --- Session 18 menu-bar UI + accelerators ---------------------- */
+static MenuUiPopupHook main_loop_popup_hook(MainLoop *self) {
+    MenuUiPopupHook hook;
+    hook.fn = self->hooks.load_popup.fn;
+    hook.ctx = self->hooks.load_popup.ctx;
+    return hook;
+}
+bool MainLoop_on_menu_key(MainLoop *self, int vk, bool alt,
+                          bool ctrl, bool shift) {
+    if (self->modal.open || !self->menu_bar.has) return false;
+    int command = 0;
+    const bool consumed = MenuUi_on_key(
+        &self->menu_ui, &self->menu_bar.value, &self->menu_state,
+        main_loop_popup_hook(self), vk, alt, ctrl, shift, &command);
+    if (command != 0) MainLoop_dispatch_command(self, command);
+    return consumed;
+}
+bool MainLoop_on_menu_mouse(MainLoop *self, const ResolvedFont *font,
+                            int kind, int x, int y, int surface_w,
+                            int surface_h) {
+    if (self->modal.open || !self->menu_bar.has) return false;
+    int command = 0;
+    const bool consumed = MenuUi_on_mouse(
+        &self->menu_ui, &self->menu_bar.value, &self->menu_state,
+        main_loop_popup_hook(self), font, kind, x, y, surface_w,
+        surface_h, &command);
+    if (command != 0) MainLoop_dispatch_command(self, command);
+    return consumed;
+}
+void MainLoop_close_menu(MainLoop *self) {
+    MenuUi_reset(&self->menu_ui);
+}
+bool MainLoop_draw_menu(MainLoop *self, Framebuffer *fb,
+                        DrawContext *ctx) {
+    if (!self->menu_bar.has) return false;
+    return MenuUi_draw(&self->menu_ui, &self->menu_bar.value,
+                       &self->menu_state, fb, ctx);
+}
+bool MainLoop_translate_accelerator(MainLoop *self, int message,
+                                    int vk) {
+    if (self->accel_handle == 0 || self->modal.open) return false;
+    Win16Msg msg;
+    Win16Msg_init(&msg);
+    msg.message = (Word)message;
+    msg.w_param = (Word)vk;
+    if (!Win16_TranslateAccelerator(0, (Haccel)self->accel_handle,
+                                    &msg))
+        return false;
+    /* Drain the posted WM_COMMAND(s) and dispatch them through
+     * the same handler a menu activation uses.  The peek is
+     * filtered to WM_COMMAND so other queued messages (timers
+     * etc.) stay for their owners. */
+    for (;;) {
+        Win16Msg queued;
+        Win16Msg_init(&queued);
+        if (!Win16_PeekMessage(&queued, 0, kWmCommand, kWmCommand,
+                               1 /* PM_REMOVE */))
+            break;
+        MainLoop_dispatch_command(self, queued.w_param);
+    }
+    return true;
+}
+
+static bool main_loop_toggle_flag(int16_t *flag) {
+    *flag = *flag == 0 ? 1 : 0;
+    return *flag != 0;
+}
+/* Disaster toggle: flip the exact flag, report the body. */
+static bool main_loop_disaster_toggle(MainLoop *self, int id, int16_t *flag) {
+    const bool on = main_loop_toggle_flag(flag);
+    /* _gPlagueOrSTDInProgress (0xb964) is derived in both the
+     * plague and STD cases of _DoCommandB. */
+    if (id == 0x888 || id == 0x7f4) {
+        self->sim->gPlagueOrSTDInProgress =
+            (self->sim->gPlagueInProgress != 0 ||
+             self->sim->gSTDInProgress != 0)
+                ? 1
+                : 0;
+    }
+    if (self->hooks.disaster_body.fn)
+        self->hooks.disaster_body.fn(self->hooks.disaster_body.ctx, id, on);
+    return true;
+}
+
+static bool main_loop_do_command_inner(MainLoop *self, int id) {
+    if (id >= 0 && id <= 4) {
+        /* _DoCommandB speed set. */
+        if (!self->input) return false;
+        GameInputState *st = &self->input->state;
+        if (st->sim_speed == 0 && id == 0) {
+            st->sim_speed = st->saved_sim_speed;
+        } else {
+            st->sim_speed = (int16_t)id;
+            if (id != 0) st->saved_sim_speed = st->sim_speed;
+        }
+        return true;
+    }
+    switch (id) {
+        case 0x7d2: /* auto-speciate (not during tutorial) */
+            if (self->tutor.state.curr_msg != 0) return false;
+            main_loop_toggle_flag(&self->sim->gAutoSpeciateOn);
+            return true;
+        case 0x7d7: /* animal sound on/off */
+            return main_loop_sound_toggle(self, id);
+        case 0x7d8: /* music on/off */
+            return main_loop_sound_toggle(self, id);
+        case 0x7d9:
+            main_loop_toggle_flag(&self->sim->gAutoscrollOn);
+            return true;
+        case 0x7da:
+            main_loop_toggle_flag(&self->sim->gMessagesOn);
+            return true;
+        case 0x7ef:
+            main_loop_toggle_flag(&self->sim->gFollowSelectedOn);
+            return true;
+        case 0x801: /* other sound on/off */
+            return main_loop_sound_toggle(self, id);
+        case 0x86d: /* all-stats flag (storage alloc/clear hook) */
+            main_loop_toggle_flag(&self->sim->gAllStatsOn);
+            main_loop_log(self, "all-stats toggled (stat storage hook)");
+            return true;
+        case 0x871: /* update-all-windows toggle */
+            self->update_all_wind = !self->update_all_wind;
+            return true;
+        case 0x7fc: case 0x7fd: case 0x7fe: case 0x7ff:
+        case 0x842: { /* difficulty */
+            if (self->sim->gDifficultyLevel == id) return true;
+            self->sim->gDifficultyLevel = (int16_t)id;
+            set_difficulty(self->sim, NULL);
+            make_physics_consistent(self->sim, NULL);
+            if (id == 0x7ff) MainLoop_tutor_response(self, 0x543, 400);
+            return true;
+        }
+        /* Disasters menu (_DoCommandB exact flags). */
+        case 0x888:
+            return main_loop_disaster_toggle(self, id,
+                                             &self->sim->gPlagueInProgress);
+        case 0x7f4:
+            return main_loop_disaster_toggle(self, id,
+                                             &self->sim->gSTDInProgress);
+        case 0x884:
+            return main_loop_disaster_toggle(
+                self, id, &self->sim->gHeatWaveInProgress);
+        case 0x88c:
+            return main_loop_disaster_toggle(
+                self, id, &self->sim->gColdWaveInProgress);
+        case 0x885:
+            return main_loop_disaster_toggle(self, id,
+                                             &self->sim->gFloodInProgress);
+        case 0x886:
+            return main_loop_disaster_toggle(
+                self, id, &self->sim->gDroughtInProgress);
+        case 0x882:
+            return main_loop_disaster_toggle(self, id,
+                                             &self->sim->gFireInProgress);
+        case 0x866:
+            return main_loop_disaster_toggle(
+                self, id, &self->sim->gPoacherInProgress);
+        case 0x86e: /* no-disasters gate (no body in original) */
+            main_loop_toggle_flag(&self->sim->gNoDisasters);
+            return true;
+        case 0x841: /* comet strike (one-shot body) */
+            MainLoop_tutor_response(self, 0x53f, 0x96);
+            if (self->hooks.disaster_body.fn)
+                self->hooks.disaster_body.fn(self->hooks.disaster_body.ctx,
+                                             id, true);
+            return true;
+        case 0x8a8: /* _ShowPhysicsDLOG (producer 0x547) */
+            MainLoop_tutor_response(self, 0x547, 0x96);
+            self->sim->gPhysicsDialogOpen = 1;
+            MainLoop_open_panel(self, MainPanel_Physics);
+            return true;
+        case 0x843: /* teleport disaster (one-shot body) */
+            if (self->hooks.disaster_body.fn)
+                self->hooks.disaster_body.fn(self->hooks.disaster_body.ctx,
+                                             id, true);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool MainLoop_do_command(MainLoop *self, int id) {
+    ++self->stats.do_commands;
+    const bool handled = main_loop_do_command_inner(self, id);
+    if (handled) {
+        ++self->stats.do_commands_handled;
+        MainLoop_refresh_menu_marks(self);
+    } else {
+        ++self->stats.do_commands_unrouted;
+        if (self->hooks.do_command_unrouted.fn)
+            self->hooks.do_command_unrouted.fn(
+                self->hooks.do_command_unrouted.ctx, id);
+    }
+    return handled;
+}
+
+static bool main_loop_panel_object_rect(const MainLoop *self,
+                                        MainPanel panel,
+                                        int object_id, RectI *out);
+static bool main_loop_lab_commit(MainLoop *self);
+bool MainLoop_on_mouse_move(MainLoop *self, int x, int y) {
+    CensusPopupState *popup = &self->panel.census_state.popup;
+    if (!popup->open || popup->finished) return false;
+    if (popup->kind == CensusPopup_Species) {
+        census_popup_species_hover(
+            popup, x, y, self->panel.census_state.zoo_present,
+            self->panel.census_state.leaf_present);
+        return true;
+    }
+    popup->sel = census_popup_menu_hit(popup, x, y);
+    return true;
+}
+bool MainLoop_rename_active(const MainLoop *self) {
+    return self->panel.lab_rename_active;
+}
+bool MainLoop_on_rename_key(MainLoop *self, int vk) {
+    (void)vk;
+    /* Sweep 3: the rename dialog (RENAMEDLGPROC) is modal --
+     * while it is up, owner accelerators, menu mnemonics,
+     * cheat letters and arrow-cursor movement must not fire
+     * behind it (pre-fix Ctrl+Q quit and Alt+mnemonic opened
+     * the menu mid-rename, because only Char was routed to
+     * the rename).  KeyDown is swallowed whole; the text /
+     * Enter / Esc / Backspace action arrives as Char
+     * (WM_CHAR on Win32, synthesised on SDL), exactly as the
+     * original edit control received it. */
+    return self->panel.lab_rename_active;
+}
+static bool main_loop_lab_resolve(MainLoop *self, uint8_t **proto,
+                                  uint8_t **inner);
+static void main_loop_lab_edited(MainLoop *self);
+bool MainLoop_on_char(MainLoop *self, int ch) {
+    if (!self->panel.lab_rename_active) return false;
+    char *text = self->panel.lab_rename_text;
+    const size_t len = strlen(text);
+    if (ch == '\r' || ch == '\n') {
+        /* RENAMEDLGPROC (1038:2688): edit control capped at
+         * 0x10 incl. NUL (15 chars); OK lstrcpy-s back to
+         * proto+0xc.  Sweep 2 write-back (was panel-only). */
+        uint8_t *proto, *inner;
+        char capped[16];
+        {
+            size_t n = strlen(text);
+            if (n > 15) n = 15;
+            memcpy(capped, text, n);
+            capped[n] = '\0';
+        }
+        snprintf(self->panel.lab_species_name,
+                 sizeof(self->panel.lab_species_name), "%s",
+                 capped);
+        if (main_loop_lab_resolve(self, &proto, &inner)) {
+            memcpy(proto + 0xc, capped, strlen(capped) + 1);
+            main_loop_lab_edited(self);
+        }
+        self->panel.lab_rename_active = false;
+        ++self->panel.lab_popup_actions;
+    } else if (ch == 0x1b) {
+        self->panel.lab_rename_active = false;
+    } else if (ch == 0x08 || ch == 0x7f) {
+        if (len > 0) text[len - 1] = '\0';
+    } else if (ch >= 0x20 && ch < 0x7f && len < 15 &&
+               len + 1 < sizeof(self->panel.lab_rename_text)) {
+        text[len] = (char)ch;
+        text[len + 1] = '\0';
+    }
+    return true;
+}
+bool MainLoop_on_panel_drag(MainLoop *self, int x, int y,
+                            bool down) {
+    if (self->panel.active != MainPanel_SpeciesLab ||
+        !self->panel.lab_editor_loaded)
+        return false;
+    if (!down) {
+        const bool was = self->panel.lab_dragging;
+        self->panel.lab_dragging = false;
+        return was;
+    }
+    RectI rect;
+    RectI_init(&rect);
+    if (!main_loop_panel_object_rect(self, MainPanel_SpeciesLab,
+                                     0xd2f, &rect))
+        return false;
+    int cx, cy;
+    if (!species_lab_canvas_hit(rect, x, y, &cx, &cy))
+        return self->panel.lab_dragging;
+    if (!self->panel.lab_dragging) {
+        species_lab_editor_begin_stroke(&self->panel.lab_editor);
+        self->panel.lab_dragging = true;
+    }
+    if (species_lab_editor_paint(&self->panel.lab_editor, cx, cy) &&
+        main_loop_lab_commit(self))
+        ++self->panel.lab_paints;
+    return true;
+}
+
+
+TutorSetupEffects MainLoop_start_tutorial(MainLoop *self) {
+    const TutorSetupEffects fx = Tutor_setup(
+        &self->tutor, MainLoop_now_ticks(self), self->sim->gAllStatsOn != 0);
+    self->sim->gDiversityAnimalDown = fx.diversity_animal_down ? 1 : 0;
+    self->sim->gAnimalSoundOn = fx.animal_sound_on ? 1 : 0;
+    self->sim->gSoundOn = fx.sound_on ? 1 : 0;
+    self->update_all_wind = fx.update_all_wind;
+    self->sim->gNoDisasters = fx.no_disasters ? 1 : 0;
+    self->sim->gErosionFactor = (int16_t)fx.erosion_factor;
+    self->sim->gPlantNumFactor = (int16_t)fx.plant_num_factor;
+    self->sim->gMessagesOn = self->tutor.state.messages_on ? 1 : 0;
+    /* _SetupTutorial forces animal/other sound on (ANDed with
+     * can-play-PCM in the fx above); mirror into SoundMain. */
+    MainLoop_sound_sync_from_sim(self);
+    if (MainLoop_install_menu_bar(self, 1))
+        self->tutor.state.menu_installed = true;
+    MainLoop_refresh_menu_marks(self);
+    return fx;
+}
+
+void MainLoop_tutor_response(MainLoop *self, int msg, uint32_t delay) {
+    Tutor_response(&self->tutor, msg, delay, MainLoop_now_ticks(self));
+}
+
+void MainLoop_on_edit_tool_use(MainLoop *self, int tool) {
+    switch (tool) {
+        case 0x1b: MainLoop_tutor_response(self, 0x50b, 400); break;
+        case 0x7d9: MainLoop_tutor_response(self, 0x50d, 400); break;
+        case 0x7db: MainLoop_tutor_response(self, 0x4c8, 400); break;
+        case 0x16: MainLoop_tutor_response(self, 0x4c4, 400); break;
+        case 0x17: MainLoop_tutor_response(self, 0x4c6, 400); break;
+        case 1: /* bio-select subcases (acd6): all producers;
+                 * only the current message can match */
+            MainLoop_tutor_response(self, 0x4b9, 800);
+            MainLoop_tutor_response(self, 0x4c2, 400);
+            MainLoop_tutor_response(self, 0x4cb, 400);
+            MainLoop_tutor_response(self, 0x4e3, 400);
+            MainLoop_tutor_response(self, 0x4dc, 400);
+            MainLoop_tutor_response(self, 0x4df, 0x96);
+            MainLoop_tutor_response(self, 0x4d3, 0x96);
+            break;
+        default: break;
+    }
+}
+
+bool MainLoop_play_sfx_id(MainLoop *self, int id, int qrand_value) {
+    MainLoop_sound_sync_from_sim(self);
+    const bool ok = SoundMain_play_sfx_id(&self->sound, id, qrand_value);
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+bool MainLoop_begin_song_index(MainLoop *self, int song_index,
+                               int volume) {
+    MainLoop_sound_sync_from_sim(self);
+    const bool ok =
+        SoundMain_begin_song_index(&self->sound, song_index, volume);
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+bool MainLoop_begin_song_id(MainLoop *self, int song_id) {
+    return MainLoop_begin_song_index(self, song_id,
+                                     SOUND_SZ_VOLUME_EVENT);
+}
+
+bool MainLoop_begin_song_sz(MainLoop *self, int sz_code, int volume) {
+    MainLoop_sound_sync_from_sim(self);
+    const bool ok = SoundMain_begin_song_sz(&self->sound, sz_code, volume);
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+bool MainLoop_begin_title_song(MainLoop *self) {
+    MainLoop_sound_sync_from_sim(self);
+    const bool ok = SoundMain_begin_title_song(&self->sound);
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+bool MainLoop_cycle_next_song(MainLoop *self) {
+    MainLoop_sound_sync_from_sim(self);
+    const bool ok = SoundMain_cycle_next_song(&self->sound);
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+bool MainLoop_daily_begin_song(MainLoop *self, int daily_code) {
+    MainLoop_sound_sync_from_sim(self);
+    const bool ok = SoundMain_daily_begin_song(&self->sound, daily_code);
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+bool MainLoop_daily_play_sound(MainLoop *self, int daily_code) {
+    MainLoop_sound_sync_from_sim(self);
+    /* qrand 0: QRand jitter not plumbed (RNG-stream decision). */
+    const bool ok = SoundMain_daily_play_sound(&self->sound, daily_code, 0);
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+void MainLoop_stop_song(MainLoop *self) {
+    SoundMain_end_song(&self->sound);
+    MainLoop_sound_sync_stats(self);
+}
+
+void MainLoop_end_song(MainLoop *self) { MainLoop_stop_song(self); }
+
+void MainLoop_beep(MainLoop *self) {
+    SoundMain_beep(&self->sound);
+    MainLoop_sound_sync_stats(self);
+}
+
+void MainLoop_sound_deactivate(MainLoop *self) {
+    MainLoop_sound_sync_from_sim(self);
+    SoundMain_deactivate(&self->sound);
+    main_loop_sound_write_flags_to_sim(self);
+    MainLoop_sound_sync_stats(self);
+}
+
+void MainLoop_sound_activate(MainLoop *self) {
+    SoundMain_activate(&self->sound);
+    main_loop_sound_write_flags_to_sim(self);
+    MainLoop_sound_sync_stats(self);
+}
+
+bool MainLoop_begin_song_smf(MainLoop *self, SlConstByteSpan smf_bytes,
+                             int song_id) {
+    const bool ok =
+        SoundMain_begin_song_smf(
+            &self->sound,
+            sound_byte_span(smf_bytes.data, smf_bytes.size), song_id);
+    if (!ok) main_loop_log(self, "song render failed");
+    MainLoop_sound_sync_stats(self);
+    return ok;
+}
+
+bool MainLoop_enqueue_pcm(MainLoop *self, const PcmBuffer *pcm,
+                          SoundPlayMode mode) {
+    return SoundMain_enqueue_pcm(&self->sound, pcm, mode);
+}
+
+bool MainLoop_sound_apply_cfg_text(MainLoop *self, const char *text) {
+    MainLoop_sound_sync_from_sim(self);
+    const bool found =
+        sound_main_config_parse_cfg(&self->sound.config, text);
+    main_loop_sound_write_flags_to_sim(self);
+    return found;
+}
+
+int MainLoop_sound_apply_profile_text(MainLoop *self, const char *text) {
+    MainLoop_sound_sync_from_sim(self);
+    const int applied =
+        sound_main_config_parse_profile(&self->sound.config, text);
+    main_loop_sound_write_flags_to_sim(self);
+    return applied;
+}
+
+void MainLoop_sound_set_cfg_gates(MainLoop *self, bool gates) {
+    self->sound.config.cfg_sound_mode_gates = gates;
+}
+
+SlString MainLoop_sound_profile_text(MainLoop *self) {
+    MainLoop_sound_sync_from_sim(self);
+    return sound_main_config_profile_text(&self->sound.config);
+}
+
+void MainLoop_sound_set_master_gain_q8(MainLoop *self, int gain_q8) {
+    SoundMain_set_master_gain_q8(&self->sound, gain_q8);
+    MainLoop_sound_sync_stats(self);
+}
+
+static void main_loop_sync_tutor_mirrors(MainLoop *self) {
+    TutorState *s = &self->tutor.state;
+    if (self->input) s->sim_speed = self->input->state.sim_speed;
+    s->hilite_orgot = self->sim->gHiliteOrgot != 0;
+    s->animal_genome_open = self->sim->gAnimalGenomeEdOpen != 0;
+    s->populate_dialog_open = self->sim->gPopulateDialogOpen != 0;
+    s->physics_dialog_open = self->sim->gPhysicsDialogOpen != 0;
+    s->build_world_dialog_open = self->sim->gBuildWorldDialogOpen != 0;
+}
+
+void MainLoop_on_timer_frame(MainLoop *self, uint64_t elapsed_ms,
+                             bool tick_world_enabled) {
+    self->clock_ms += elapsed_ms;
+    ++self->stats.frames;
+    const uint32_t now = MainLoop_now_ticks(self);
+    /* Session 15: _StopSimulation killed timer 1, so a stopped
+     * simulation neither ticks nor drives the tutor.  The
+     * DISASTERDLG modal timer (15 s, 5:0xaa24 WM_INITDIALOG)
+     * is a dialog timer and still advances; expiry dismisses
+     * with EndDialog(1).  Sound advance below is kept (the
+     * modal message loop still pumps; labelled). */
+    if (self->modal.open &&
+        (self->modal.kind == MainModal_Disaster ||
+         self->modal.kind == MainModal_DisasterOver)) {
+        self->modal.elapsed_ms += elapsed_ms;
+        if (self->modal.elapsed_ms >=
+            (uint64_t)kDisasterDialogTimerMs) {
+            ++self->modal.auto_dismissed;
+            MainLoop_dismiss_modal(self, 1);
+        }
+    }
+    const bool stopped = self->sim_stop_depth > 0;
+    if (stopped && tick_world_enabled) ++self->modal.blocked_ticks;
+    if (!stopped && tick_world_enabled && self->input) {
+        /* Session 21 sweep 1: dawdle elapsed from the 64-bit
+         * clock, not MainLoop_now_ticks (uint32 ms truncation
+         * stalled a frame at the 2^32 ms wrap and fed dawdle_plan
+         * a huge negative elapsed).  `now` (uint32) still drives
+         * the tutor, matching _TickCount wraparound there. */
+        const int64_t now64 =
+            (int64_t)(self->clock_ms / kTickCountDivisorMs);
+        const int64_t elapsed_ticks = now64 - self->last_dawdle_tick;
+        const DawdlePlan plan =
+            dawdle_plan(self->input->state.sim_speed, elapsed_ticks);
+        if (plan.service) {
+            self->last_dawdle_tick = now64;
+            if (self->input->state.sim_speed != 0 && plan.loop_count > 0 &&
+                self->hooks.tick_world.fn) {
+                self->hooks.tick_world.fn(self->hooks.tick_world.ctx,
+                                          (int)plan.loop_count);
+                self->stats.world_ticks += (uint64_t)plan.loop_count;
+            }
+        }
+    }
+    if (!stopped && MainLoop_tutor_active(self)) {
+        main_loop_sync_tutor_mirrors(self);
+        ++self->stats.tutor_engine_calls;
+        Tutor_engine(&self->tutor, now);
+        self->sim->gMessagesOn = self->tutor.state.messages_on ? 1 : 0;
+    }
+    SoundMain_advance_ms(&self->sound, elapsed_ms);
+    MainLoop_sound_sync_stats(self);
+}
+
+void MainLoop_refresh_menu_marks(MainLoop *self) {
+    if (self->input) {
+        const int checked =
+            GameInputHandler_speed_menu_checked(self->input);
+        static const int bytes[5] = {0x31, 0x33, 0x34, 0x35, 0x36};
+        for (int i = 0; i < 5; ++i) {
+            MenuState_set_item_state(&self->menu_state, bytes[i],
+                                     bytes[i] == checked ? 0x10 : 0x20);
+        }
+    }
+    const struct {
+        int byte;
+        int16_t *flag;
+    } disasters[9] = {
+        {0x51, &self->sim->gPlagueInProgress},
+        {0x52, &self->sim->gSTDInProgress},
+        {0x53, &self->sim->gHeatWaveInProgress},
+        {0x54, &self->sim->gColdWaveInProgress},
+        {0x55, &self->sim->gFloodInProgress},
+        {0x56, &self->sim->gDroughtInProgress},
+        {0x57, &self->sim->gFireInProgress},
+        {0x5a, &self->sim->gPoacherInProgress},
+        {0x5c, &self->sim->gNoDisasters}};
+    for (int i = 0; i < 9; ++i) {
+        MenuState_set_item_state(&self->menu_state, disasters[i].byte,
+                                 *disasters[i].flag != 0 ? 0x10 : 0x20);
+    }
+}
+
+static void main_loop_open_window(MainLoop *self, int window_id) {
+    size_t lo = 0;
+    while (lo < self->open_windows.size &&
+           self->open_windows.data[lo] < window_id)
+        ++lo;
+    if (lo >= self->open_windows.size ||
+        self->open_windows.data[lo] != window_id) {
+        SL_VEC_RESERVE(self->open_windows, self->open_windows.size + 1);
+        if (lo < self->open_windows.size) {
+            memmove(self->open_windows.data + lo + 1,
+                    self->open_windows.data + lo,
+                    (self->open_windows.size - lo) *
+                        sizeof *self->open_windows.data);
+        }
+        self->open_windows.size++;
+        self->open_windows.data[lo] = window_id;
+    }
+    if (self->hooks.open_window.fn)
+        self->hooks.open_window.fn(self->hooks.open_window.ctx, window_id);
+}
+
+static void main_loop_close_window(MainLoop *self, int window_id) {
+    for (size_t i = 0; i < self->open_windows.size; ++i) {
+        if (self->open_windows.data[i] == window_id) {
+            SL_VEC_ERASE(self->open_windows, i);
+            break;
+        }
+    }
+    if (self->hooks.close_window.fn)
+        self->hooks.close_window.fn(self->hooks.close_window.ctx,
+                                    window_id);
+}
+
+/* --- Panel open/close/data/draw/click (session 10) --------------- */
+static void main_loop_panel_redraw_flag(MainLoop *self, MainPanel panel,
+                                        int16_t value) {
+    switch (panel) {
+        case MainPanel_BioLab:
+        case MainPanel_SpeciesLab:
+            self->sim->gRedrawBioLab = value;
+            break;
+        case MainPanel_CensusGraph:
+        case MainPanel_CensusDiversity:
+        case MainPanel_CensusEvaluation:
+        case MainPanel_CensusGenePool:
+        case MainPanel_CensusAttractor:
+        case MainPanel_CensusMortality:
+        case MainPanel_CensusPopulation:
+        case MainPanel_CensusFoodWeb:
+        case MainPanel_CensusHistory:
+            self->sim->gRedrawCensus = value;
+            break;
+        case MainPanel_ClimateLab:
+            self->sim->gRedrawWeather = value;
+            break;
+        case MainPanel_Populate:
+        case MainPanel_WorldDesign:
+        case MainPanel_Physics:
+        case MainPanel_AnimalGenome:
+        case MainPanel_PlantGenome:
+        case MainPanel_None:
+            break;
+    }
+}
+
+/* Hunt 4: a census popup pending on one panel must not
+ * survive a panel switch/close and hijack the next census
+ * click.  Cancel without resuming the stale proc. */
+static void main_loop_clear_census_popup(MainLoop *self) {
+    CensusPopupState *popup = &self->panel.census_state.popup;
+    if (popup->open && !popup->finished)
+        census_popup_cancel(popup);
+    popup->pending_valid = false;
+}
+
+/* Session 19 hunt 3: SpeciesLab transient sub-states (icon
+ * popup 0xd30, rename text entry 0xd34, drag-paint stroke) must
+ * not survive leaving the panel -- the same leak class as the
+ * census popup above.  Pre-fix the icon popup stayed open
+ * across switches (first canvas click on return picked an
+ * icon instead of painting) and rename kept consuming chars
+ * routed before accelerators while other panels were
+ * foreground.  lab_proto_mode is a mode toggle and persists. */
+static void main_loop_clear_lab_transients(MainLoop *self) {
+    self->panel.lab_icon_popup_open = false;
+    self->panel.lab_rename_active = false;
+    self->panel.lab_dragging = false;
+}
+void MainLoop_cancel_input_transients(MainLoop *self) {
+    /* Sweep 3: focus/capture loss.  States that assume a
+     * button is still held or a menu modal loop is running
+     * must not survive Alt-Tab: the matching button-up /
+     * menu-cancel click may never arrive, and pre-fix a
+     * SpeciesLab drag kept painting on plain mouse-move
+     * after refocus and the menu stayed engaged swallowing
+     * keys.  Modal / help / rename dialogs persist (they are
+     * windows, not held-button states); the census popup is
+     * press-hold-release, so it cancels. */
+    MenuUi_reset(&self->menu_ui);
+    self->panel.lab_dragging = false;
+    main_loop_clear_census_popup(self);
+}
+
+bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
+    if (panel < MainPanel_None || panel > MainPanel_PlantGenome)
+        return false;
+    if (panel == MainPanel_None) {
+        MainLoop_close_panel(self);
+        return true;
+    }
+    if (self->panel.active == panel) {
+        /* _OpenSpeciesLab already-open: _win_ToTop only, no
+         * reload (8:0x18b6); same for other panels here. */
+        main_loop_panel_redraw_flag(self, panel, 1);
+        return true;
+    }
+    if (self->panel.active != MainPanel_None) {
+        main_loop_clear_census_popup(self);
+        main_loop_clear_lab_transients(self);
+        if (self->panel.active == MainPanel_SpeciesLab)
+            main_loop_lab_save_gauges(self); /* _CloseSpeciesLab */
+        main_loop_close_window(
+            self, MainPanel_window_id(self->panel.active));
+        ++self->panel.closes;
+    }
+    self->panel.active = panel;
+    ++self->panel.opens;
+    /* Hunt 7: _OpenCensus* tutor producers (delay 0x96):
+     * Diversity 10:0x4e16->0x529, FoodWeb 10:0x713b->0x52c,
+     * GenePool 10:0xb5d2->0x530, Graph 10:0x1189->0x533,
+     * History 10:0xd4ca->0x535, Mortality 10:0x56fe->0x537,
+     * Population 10:0x66c8->0x53a.  Evaluation/Attractor have
+     * no open producer (0x4cf is _ProcEvaluation's). */
+    switch (panel) {
+        case MainPanel_CensusDiversity:
+            MainLoop_tutor_response(self, 0x529, 0x96); break;
+        case MainPanel_CensusFoodWeb:
+            MainLoop_tutor_response(self, 0x52c, 0x96); break;
+        case MainPanel_CensusGenePool:
+            MainLoop_tutor_response(self, 0x530, 0x96); break;
+        case MainPanel_CensusGraph:
+            MainLoop_tutor_response(self, 0x533, 0x96); break;
+        case MainPanel_CensusHistory:
+            MainLoop_tutor_response(self, 0x535, 0x96); break;
+        case MainPanel_CensusMortality:
+            MainLoop_tutor_response(self, 0x537, 0x96); break;
+        case MainPanel_CensusPopulation:
+            MainLoop_tutor_response(self, 0x53a, 0x96); break;
+        default: break;
+    }
+    if (panel == MainPanel_SpeciesLab)
+        MainLoop_species_lab_reload(self); /* _InitSpeciesLab */
+    if (self->input)
+        GameInputHandler_set_active_kind(
+            self->input, MainPanel_window_kind(panel), true);
+    main_loop_open_window(self, MainPanel_window_id(panel));
+    main_loop_panel_redraw_flag(self, panel, 1);
+    return true;
+}
+
+void MainLoop_close_panel(MainLoop *self) {
+    if (self->panel.active == MainPanel_None) return;
+    main_loop_clear_census_popup(self);
+    main_loop_clear_lab_transients(self);
+    if (self->panel.active == MainPanel_SpeciesLab)
+        main_loop_lab_save_gauges(self); /* _CloseSpeciesLab */
+    main_loop_close_window(self,
+                           MainPanel_window_id(self->panel.active));
+    self->panel.active = MainPanel_None;
+    ++self->panel.closes;
+    if (self->input)
+        GameInputHandler_set_active_kind(self->input,
+                                         UiWindowKind_Edit, false);
+}
+
+void MainLoop_set_panel_species(MainLoop *self, bool plant_mode,
+                                const bool present[32], int selected) {
+    if (selected < -1) selected = -1;
+    if (selected > 31) selected = 31;
+    const bool changed = self->panel.bio.plant_mode != plant_mode ||
+                         self->panel.bio.species_index != selected;
+    self->panel.bio.plant_mode = plant_mode;
+    for (int i = 0; i < 32; ++i)
+        self->panel.bio.species_present[i] = present && present[i];
+    self->panel.bio.species_index = selected;
+    /* _InitSpeciesLab on a new species: save outgoing gauges,
+     * load the new editor/picture/gauges (session 15).  The
+     * per-frame sync in main.c passes the same selection, so
+     * this does not reload under the user's edits. */
+    if (changed && self->panel.active == MainPanel_SpeciesLab)
+        MainLoop_species_lab_reload(self);
+}
+
+void MainLoop_set_census_counts(MainLoop *self, const uint32_t *counts,
+                                size_t count, bool animal_mode) {
+    if (count > 64) count = 64;
+    if (!counts) count = 0;
+    for (size_t i = 0; i < 64; ++i)
+        self->panel.census_counts[i] = i < count ? counts[i] : 0;
+    self->panel.census_count_count = count;
+    self->panel.census_animal_mode = animal_mode;
+}
+
+void MainLoop_set_graph_series(MainLoop *self, int series,
+                               const uint32_t *values, size_t count) {
+    if (series < 0 || series > 3) return;
+    if (count > 50) count = 50;
+    if (!values) count = 0;
+    for (size_t i = 0; i < 50; ++i)
+        self->panel.graph_values[series][i] =
+            i < count ? values[i] : 0;
+    if (count > self->panel.graph_count)
+        self->panel.graph_count = count;
+}
+
+void MainLoop_record_census_sample(MainLoop *self, uint32_t series0,
+                                   uint32_t series1, uint32_t series2,
+                                   uint32_t series3) {
+    const uint32_t values[4] = {series0, series1, series2, series3};
+    if (self->panel.graph_count >= 50) {
+        for (int s = 0; s < 4; ++s)
+            memmove(&self->panel.graph_values[s][0],
+                    &self->panel.graph_values[s][1],
+                    49 * sizeof self->panel.graph_values[s][0]);
+        self->panel.graph_count = 49;
+    }
+    for (int s = 0; s < 4; ++s)
+        self->panel.graph_values[s][self->panel.graph_count] = values[s];
+    ++self->panel.graph_count;
+}
+
+void MainLoop_set_census_hooks(MainLoop *self,
+                               const CensusProcHooks *hooks) {
+    if (hooks)
+        self->panel.census_hooks = *hooks;
+    else
+        CensusProcHooks_init(&self->panel.census_hooks);
+    /* Hunt 7: census _Proc* tutor producers (0x52a..0x53c,
+     * 0x4cf) fired into an unset hook in shipped main; default
+     * to the tutor unless the caller supplied its own. */
+    if (!self->panel.census_hooks.tutor.fn) {
+        self->panel.census_hooks.tutor.fn = main_loop_census_tutor;
+        self->panel.census_hooks.tutor.ctx = self;
+    }
+}
+void MainLoop_set_census_overlay_data(MainLoop *self,
+                                      const CensusOverlayData *data) {
+    if (data)
+        self->panel.census_data = *data;
+    else
+        CensusOverlayData_init(&self->panel.census_data);
+}
+
+void MainLoop_panel_layout_origin(const MainLoop *self, int fb_width,
+                                  int fb_height, int *out_x,
+                                  int *out_y) {
+    *out_x = self->panel.origin_x;
+    *out_y = self->panel.origin_y;
+    if (self->panel.origin_explicit ||
+        self->panel.active == MainPanel_None ||
+        !self->panel.windows || fb_width <= 0 || fb_height <= 0)
+        return;
+    const WindowDef *window = WingalfWindows_find(
+        self->panel.windows,
+        (int)MainPanel_window_kind(self->panel.active));
+    if (!window) return;
+    int min_x = 0, min_y = 0, max_x = -1, max_y = -1;
+    bool any = false;
+    for (size_t i = 0; i < window->objects.size; ++i) {
+        const ObjectDef *o = &window->objects.data[i];
+        if (!o->rect_resolved) continue;
+        if (!any) {
+            min_x = o->client_rect[0];
+            min_y = o->client_rect[1];
+            max_x = o->client_rect[2];
+            max_y = o->client_rect[3];
+            any = true;
+        } else {
+            if (o->client_rect[0] < min_x) min_x = o->client_rect[0];
+            if (o->client_rect[1] < min_y) min_y = o->client_rect[1];
+            if (o->client_rect[2] > max_x) max_x = o->client_rect[2];
+            if (o->client_rect[3] > max_y) max_y = o->client_rect[3];
+        }
+    }
+    if (!any) return;
+    /* client_rect right/bottom are inclusive. */
+    const int bbox_w = max_x - min_x + 1;
+    const int bbox_h = max_y - min_y + 1;
+    /* Session 12 expansion: at the authored 640x480 surface a
+     * census panel sits at its WINGALF header-rect origin
+     * (header words 0/1 = left/top [H]) when the whole client
+     * bbox then fits; smaller surfaces keep session-11
+     * centring.  Origin is header origin minus bbox min so
+     * client_rect coords land at authored positions. */
+    CensusWindowKind census_kind;
+    if (fb_width >= 640 && fb_height >= 480 &&
+        MainPanel_census_kind(self->panel.active, &census_kind)) {
+        const int ax = window->header[0] - min_x;
+        const int ay = window->header[1] - min_y;
+        if (window->header[0] >= 0 && window->header[1] >= 0 &&
+            ax + min_x >= 0 && ay + min_y >= 0 &&
+            ax + max_x < fb_width && ay + max_y < fb_height) {
+            *out_x = ax;
+            *out_y = ay;
+            return;
+        }
+    }
+    *out_x = (fb_width - bbox_w) / 2 - min_x;
+    *out_y = (fb_height - bbox_h) / 2 - min_y;
+}
+
+bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
+                                DrawContext *ctx,
+                                const PanelTileHook *hook,
+                                HitRectVec *hits) {
+    const MainPanel panel = self->panel.active;
+    if (panel == MainPanel_None) return false;
+    const WindowDef *window =
+        self->panel.windows
+            ? WingalfWindows_find(
+                  self->panel.windows,
+                  (int)MainPanel_window_kind(panel))
+            : NULL;
+    if (!fb || !ctx || !window) {
+        ++self->panel.draw_failures;
+        return false;
+    }
+    DrawStats draw_stats;
+    DrawStats_init(&draw_stats);
+    PanelStats stats;
+    PanelStats_init(&stats);
+    /* Auto-layout unless explicit; stored back so click
+     * geometry uses the drawn origin (session 11). */
+    int ox, oy;
+    MainLoop_panel_layout_origin(self, fb->width, fb->height, &ox,
+                                 &oy);
+    self->panel.origin_x = ox;
+    self->panel.origin_y = oy;
+    /* Hunt 4: hit-testing translates surface clicks by the
+     * drawn origin; keep the input handler in sync. */
+    if (self->input)
+        GameInputHandler_set_active_origin(self->input, ox, oy);
+    self->panel.surface_w = fb->width;
+    self->panel.surface_h = fb->height;
+    /* Session 13: background census windows (Shift-kept open)
+     * draw first, foreground panel overpaints.  Overlay kinds
+     * only; graph/diversity keep their dedicated draws when
+     * foreground.  Same authored origin [H z-order/origin]. */
+    {
+        CensusWindowKind active_kind;
+        if (MainPanel_census_kind(panel, &active_kind)) {
+            CensusWindowDrawItem items[9];
+            int n = 0;
+            CensusOverlayData shared = self->panel.census_data;
+            if (hook) shared.tile_hook = hook;
+            for (size_t i = 0; i < self->open_windows.size && n < 9;
+                 ++i) {
+                const MainPanel bg = MainPanel_from_window_kind(
+                    (UiWindowKind)(self->open_windows.data[i] >> 8));
+                CensusWindowKind bg_kind;
+                if (bg == panel || bg == MainPanel_None ||
+                    !MainPanel_census_kind(bg, &bg_kind) ||
+                    bg == MainPanel_CensusGraph ||
+                    bg == MainPanel_CensusDiversity)
+                    continue;
+                const WindowDef *bg_win = WingalfWindows_find(
+                    self->panel.windows,
+                    (int)MainPanel_window_kind(bg));
+                if (!bg_win) continue;
+                items[n].kind = bg_kind;
+                items[n].window = bg_win;
+                items[n].origin_x = ox;
+                items[n].origin_y = oy;
+                items[n].foreground = false;
+                items[n].data = NULL;
+                ++n;
+            }
+            if (n > 0)
+                draw_census_windows(fb, ctx, items, n, &shared,
+                                    &draw_stats, &stats, hits);
+        }
+    }
+    switch (panel) {
+        case MainPanel_BioLab:
+            draw_biolab_window(fb, ctx, window, ox, oy, &self->panel.bio,
+                               hook, &draw_stats, &stats, hits);
+            break;
+        case MainPanel_SpeciesLab:
+            if (self->panel.lab_editor_loaded) {
+                draw_species_lab_window_editor(
+                    fb, ctx, window, ox, oy, &self->panel.bio,
+                    &self->panel.lab_editor, hook, &draw_stats,
+                    &stats, hits);
+                if (self->panel.lab_icon_popup_open) {
+                    /* Icon popup grid (case 0x2d): reconstructed
+                     * 16x16 choice grid over the canvas part
+                     * rect; original popup pixels unrecovered
+                     * (notes/session21_sweep2.md).  Pick
+                     * semantics unchanged (canvas click). */
+                    RectI canvas;
+                    RectI_init(&canvas);
+                    if (main_loop_panel_object_rect(
+                            self, panel, 0xd24, &canvas) &&
+                        canvas.right - canvas.left >= 15 &&
+                        canvas.bottom - canvas.top >= 15) {
+                        int gx = ox + canvas.left;
+                        int gy = oy + canvas.top;
+                        int cw = (canvas.right - canvas.left +
+                                  1) /
+                                 16;
+                        int chh = (canvas.bottom - canvas.top +
+                                   1) /
+                                  16;
+                        Framebuffer_fill_rect(fb, gx, gy,
+                                              cw * 16, chh * 16,
+                                              15);
+                        for (int i = 0; i <= 16; ++i) {
+                            Framebuffer_fill_rect(
+                                fb, gx + i * cw, gy, 1,
+                                chh * 16, 0);
+                            Framebuffer_fill_rect(
+                                fb, gx, gy + i * chh, cw * 16,
+                                1, 0);
+                        }
+                        if (self->panel.lab_icon_choice >= 0) {
+                            int cx = self->panel.lab_icon_choice %
+                                     16;
+                            int cy = self->panel.lab_icon_choice /
+                                     16;
+                            Framebuffer_fill_rect(
+                                fb, gx + cx * cw + 1,
+                                gy + cy * chh + 1, cw - 1,
+                                chh - 1, 12);
+                        }
+                    }
+                }
+            }
+            else
+                draw_species_lab_window(fb, ctx, window, ox, oy,
+                                        &self->panel.bio, hook,
+                                        &draw_stats, &stats, hits);
+            break;
+        case MainPanel_ClimateLab:
+            draw_climate_lab_window(fb, ctx, window, ox, oy, hook,
+                                    &draw_stats, &stats, hits);
+            break;
+        case MainPanel_CensusGraph: {
+            GraphSeries series[4];
+            for (int s = 0; s < 4; ++s) {
+                GraphSeries_init(&series[s]);
+                series[s].values = self->panel.graph_values[s];
+                series[s].count = self->panel.graph_count;
+                series[s].color = kCensusGraphColors[s];
+                series[s].visible = self->panel.graph_count > 0;
+            }
+            draw_census_graph_window(fb, ctx, window, ox, oy, series, 4,
+                                     0, &draw_stats, &stats, hits);
+            break;
+        }
+        case MainPanel_CensusDiversity:
+            draw_census_diversity_window(
+                fb, ctx, window, ox, oy, self->panel.census_counts,
+                self->panel.census_count_count,
+                self->panel.census_animal_mode, &draw_stats, &stats,
+                hits);
+            break;
+        case MainPanel_CensusEvaluation:
+        case MainPanel_CensusGenePool:
+        case MainPanel_CensusAttractor:
+        case MainPanel_CensusMortality:
+        case MainPanel_CensusPopulation:
+        case MainPanel_CensusFoodWeb:
+        case MainPanel_CensusHistory: {
+            CensusWindowKind kind;
+            if (MainPanel_census_kind(panel, &kind)) {
+                /* census_data.tile_hook is borrowed; the draw
+                 * hook argument wins when supplied. */
+                CensusOverlayData data = self->panel.census_data;
+                if (hook) data.tile_hook = hook;
+                draw_census_overlay_window(fb, ctx, window, ox, oy,
+                                           kind, &data, &draw_stats,
+                                           &stats, hits);
+            }
+            break;
+        }
+        case MainPanel_Populate:
+        case MainPanel_WorldDesign:
+        case MainPanel_Physics:
+        case MainPanel_AnimalGenome:
+        case MainPanel_PlantGenome:
+            /* Session 18: dialog windows draw their authored
+             * WINGALF objects (draw_window base path). */
+            draw_window(fb, ctx, window, ox, oy, &draw_stats, hits);
+            break;
+        case MainPanel_None:
+            break;
+    }
+    /* Session 13: deferred census popup draws over the panel. */
+    if (self->panel.census_state.popup.open &&
+        !self->panel.census_state.popup.finished) {
+        CensusPopupState *popup = &self->panel.census_state.popup;
+        if (popup->kind == CensusPopup_Species) {
+            /* Session 15: single-grid attractor-Y popup uses
+             * window 46 (0x2e00), two-grid uses window 18. */
+            const WindowDef *win18 = WingalfWindows_find(
+                self->panel.windows, popup->single_grid ? 46 : 18);
+            draw_census_species_popup(
+                fb, ctx, win18, ox, oy, popup,
+                self->panel.census_state.zoo_present,
+                self->panel.census_state.leaf_present, hook,
+                &draw_stats, &stats, hits);
+        } else if (popup->kind == CensusPopup_Menu ||
+                   popup->kind == CensusPopup_CensusMenu) {
+            draw_census_menu_popup(fb, ctx, popup, 0, &stats);
+        }
+    }
+    DrawStats_free(&draw_stats);
+    self->panel.last_draw_stats = stats;
+    ++self->panel.draws;
+    main_loop_panel_redraw_flag(self, panel, 0);
+    return true;
+}
+
+/* Object rect in framebuffer coords from the borrowed window
+ * definitions (same geometry ui_panels composites use). */
+static bool main_loop_panel_object_rect(const MainLoop *self,
+                                        MainPanel panel, int object_id,
+                                        RectI *out) {
+    if (!self->panel.windows) return false;
+    const WindowDef *window = WingalfWindows_find(
+        self->panel.windows, (int)MainPanel_window_kind(panel));
+    if (!window) return false;
+    const int index = object_id & 0xff;
+    if (index < 0 || index >= (int)window->objects.size) return false;
+    const ObjectDef *o = &window->objects.data[index];
+    *out = RectI_make(self->panel.origin_x + o->client_rect[0],
+                      self->panel.origin_y + o->client_rect[1],
+                      self->panel.origin_x + o->client_rect[2],
+                      self->panel.origin_y + o->client_rect[3]);
+    return true;
+}
+
+/* --- Session 15: SpeciesLab editing producer ---------------------
+ * _ProcSpeciesLab 8:0x2704 switch is object_id - 0xd03 (jump
+ * table verified by loader_view at 8:0x270a).  Picture cyclers:
+ * animal part0 0xd03/0xd04 -> bitmap 0xd05 in 2000..2017,
+ * part1 0xd06/0xd07 -> 0xd0a in 3000..3019, part2 0xd08/0xd09
+ * -> 0xd0b in 4000..4005; plant part0 0xd12/0xd15 -> 0xd0f in
+ * 5000..5007, part1 0xd13/0xd16 -> 0xd10 in 6000..6017, part2
+ * 0xd14/0xd17 -> 0xd11 in 7000..7007 (wrap both ways, dirty
+ * flag per part).  0xd18 resets pending values from the proto
+ * (_DrawGenomePicture 2:0xef22 + bitmap refresh, dirty flags
+ * cleared); 0xd19 applies dirty parts (confirm _ShowGeneralDialog
+ * 0x3f0 when _gMessagesOn, skipped on a No result) writing
+ * proto+0x3f0..0x3f2 and running the picture getters.
+ * 0xd1d closes to BioLab (gauges saved, _win_ToTop/_win_Open
+ * 0xc00); 0xd24..0xd27 select part objects 0..3 (animal mode
+ * rejects 2/3); 0xd2e colour grid; 0xd2f canvas paint (undo
+ * snapshot, paint loop 8:0x617c, commit FUN_1038_1fa6);
+ * 0xd30 icon-select popup (unlifted, counted ignored);
+ * 0xd31 undo, 0xd32 clear; gauges 0xd35..0xd37
+ * (_win_ProcGaugeEvent 13:0x5342 value scale, saved on close).
+ * Menu undo/cut/copy/paste/clear act only with SpeciesLab in
+ * front (_ProcMenu 6:0x3ff0 cases 0x11/0x13..0x16; cut is
+ * copy+clear). */
+static bool main_loop_lab_resolve(MainLoop *self, uint8_t **proto,
+                                  uint8_t **inner) {
+    *proto = NULL;
+    *inner = NULL;
+    if (!self->panel.lab_hooks.resolve_species) return false;
+    return self->panel.lab_hooks.resolve_species(
+               self->panel.lab_hooks.ctx,
+               self->panel.bio.plant_mode,
+               self->panel.bio.species_index, proto, inner) &&
+           *proto != NULL;
+}
+static void main_loop_lab_edited(MainLoop *self) {
+    if (self->panel.lab_hooks.edited)
+        self->panel.lab_hooks.edited(self->panel.lab_hooks.ctx);
+}
+static void main_loop_lab_save_gauges(MainLoop *self) {
+    if (!self->panel.lab_gauges_loaded) return;
+    uint8_t *proto, *inner;
+    if (!main_loop_lab_resolve(self, &proto, &inner)) return;
+    genome_thresholds_set(proto, self->panel.lab_gauges);
+    ++self->panel.lab_gauge_saves;
+    main_loop_lab_edited(self);
+}
+bool MainLoop_species_lab_reload(MainLoop *self) {
+    /* Save the outgoing species' gauges first (_InitSpeciesLab
+     * head, 8:0x175a), unless this is the same load. */
+    if (self->panel.lab_editor_loaded &&
+        (self->panel.lab_editor.plant_mode !=
+             self->panel.bio.plant_mode ||
+         self->panel.lab_editor.species_index !=
+             self->panel.bio.species_index))
+        main_loop_lab_save_gauges(self);
+    uint8_t *proto, *inner;
+    if (!self->panel.lab_hooks.tiles ||
+        !main_loop_lab_resolve(self, &proto, &inner)) {
+        self->panel.lab_editor_loaded = false;
+        self->panel.lab_gauges_loaded = false;
+        return false;
+    }
+    if (!species_lab_editor_load(&self->panel.lab_editor,
+                                 self->panel.lab_hooks.tiles,
+                                 self->panel.bio.plant_mode,
+                                 self->panel.bio.species_index)) {
+        self->panel.lab_editor_loaded = false;
+        return false;
+    }
+    self->panel.lab_editor_loaded = true;
+    self->panel.bio.selected_part =
+        self->panel.lab_editor.selected_part;
+    self->panel.lab_editor.selected_color =
+        self->panel.bio.selected_color & 0xf;
+    for (int part = 0; part < 3; ++part) {
+        self->panel.lab_picture[part] = proto[0x3f0 + part];
+        self->panel.lab_picture_dirty[part] = false;
+    }
+    self->panel.lab_gauges = genome_thresholds_get(proto);
+    self->panel.lab_gauges_loaded = true;
+    /* Rename seed = proto name (sweep 2; was never loaded). */
+    {
+        size_t n = 0;
+        while (n < 31 && proto[0xc + n] != 0) ++n;
+        memcpy(self->panel.lab_species_name, proto + 0xc, n);
+        self->panel.lab_species_name[n] = '\0';
+    }
+    return true;
+}
+void MainLoop_set_species_lab_hooks(
+    MainLoop *self, const MainLoopSpeciesLabHooks *hooks) {
+    if (hooks)
+        self->panel.lab_hooks = *hooks;
+    else
+        MainLoopSpeciesLabHooks_init(&self->panel.lab_hooks);
+    if (self->panel.active == MainPanel_SpeciesLab)
+        MainLoop_species_lab_reload(self);
+}
+static bool main_loop_lab_commit(MainLoop *self) {
+    if (!self->panel.lab_editor_loaded ||
+        !self->panel.lab_hooks.tiles)
+        return false;
+    if (!species_lab_editor_commit(&self->panel.lab_editor,
+                                   self->panel.lab_hooks.tiles))
+        return false;
+    ++self->panel.lab_commits;
+    main_loop_lab_edited(self);
+    return true;
+}
+static bool main_loop_lab_apply_picture(MainLoop *self) {
+    uint8_t *proto, *inner;
+    if (!main_loop_lab_resolve(self, &proto, &inner)) return false;
+    bool any = false;
+    for (int part = 0; part < 3; ++part) {
+        if (!self->panel.lab_picture_dirty[part]) continue;
+        /* biolab_apply_picture_edit also runs
+         * _MakeSpeciesConsistent, which _ProcSpeciesLab's
+         * apply case does not call directly (labelled in
+         * notes/session15_main.md). */
+        if (biolab_apply_picture_edit(
+                self->panel.bio.plant_mode, proto, inner, part,
+                (uint8_t)self->panel.lab_picture[part],
+                self->panel.lab_hooks.rng))
+            any = true;
+        self->panel.lab_picture_dirty[part] = false;
+    }
+    if (any) {
+        ++self->panel.lab_picture_applies;
+        main_loop_lab_edited(self);
+    }
+    return any;
+}
+/* Picture cycler object -> (part, delta, max value), current
+ * mode only; false for other objects. */
+static bool main_loop_lab_cycler(const MainLoop *self, int object_id,
+                                 int *part, int *delta, int *max_value) {
+    static const struct {
+        int object_id, part, delta, animal_max, plant_max;
+    } cyclers[] = {
+        {0xd03, 0, +1, 17, -1}, {0xd04, 0, -1, 17, -1},
+        {0xd06, 1, +1, 19, -1}, {0xd07, 1, -1, 19, -1},
+        {0xd08, 2, +1, 5, -1},  {0xd09, 2, -1, 5, -1},
+        {0xd12, 0, +1, -1, 7},  {0xd15, 0, -1, -1, 7},
+        {0xd13, 1, +1, -1, 17}, {0xd16, 1, -1, -1, 17},
+        {0xd14, 2, +1, -1, 7},  {0xd17, 2, -1, -1, 7},
+    };
+    for (size_t i = 0; i < sizeof cyclers / sizeof cyclers[0]; ++i) {
+        if (cyclers[i].object_id != object_id) continue;
+        const int limit = self->panel.bio.plant_mode
+                              ? cyclers[i].plant_max
+                              : cyclers[i].animal_max;
+        if (limit < 0) return false;
+        *part = cyclers[i].part;
+        *delta = cyclers[i].delta;
+        *max_value = limit;
+        return true;
+    }
+    return false;
+}
+/* Gauge click value: _win_ProcGaugeEvent 13:0x5342 stores
+ * 0..0x400 across the object rect (horizontal type 0x17:
+ * (x-left)*0x400/(right-left); vertical: inverted y), and
+ * _win_GetGaugeValue 13:0x5758 maps stored -> 0..0xff as
+ * stored*0xff/0x400.  Object type is not in the port's window
+ * model, so orientation follows the rect aspect [reconstructed]. */
+static int main_loop_lab_gauge_value(RectI rect, int px, int py) {
+    int stored;
+    if (RectI_width(rect) >= RectI_height(rect)) {
+        int x = px;
+        if (x < rect.left) x = rect.left;
+        if (x > rect.right) x = rect.right;
+        const int span = rect.right - rect.left;
+        stored = span > 0 ? (x - rect.left) * 0x400 / span : 0;
+    } else {
+        int y = py;
+        if (y < rect.top) y = rect.top;
+        if (y > rect.bottom) y = rect.bottom;
+        const int span = rect.bottom - rect.top;
+        stored = span > 0 ? (rect.bottom - y) * 0x400 / span : 0;
+    }
+    if (stored > 0x400) stored = 0x400;
+    return stored * 0xff / 0x400;
+}
+
+/* --- Session 15: modal dialog/news ------------------------------- */
+void MainLoop_set_app_active(MainLoop *self, bool active) {
+    self->app_active = active;
+    self->timer_period_ms = active ? 34 : 340;
+}
+void MainLoop_stop_simulation(MainLoop *self) {
+    /* _StopSimulation 11:0xabcc: at depth 0 kill timer 1 and
+     * drain queued WM_TIMER; depth++ unconditionally.  The
+     * port has no queued timer messages to drain. */
+    ++self->sim_stop_depth;
+}
+void MainLoop_restart_simulation(MainLoop *self) {
+    /* _RestartSimulation 11:0xac0a: depth--; at zero SetTimer
+     * (340/34 ms by DGROUP 0x1fcc).  The dawdle-tick reset
+     * (_TickCount store, ac44..ac4f) runs unconditionally --
+     * the jne at ac13 skips only SetTimer -- so a nested
+     * restart resets the cadence clock even while still
+     * stopped (session 21 sweep 1, disassembly-checked).
+     * Depth dec is likewise unconditional in the original:
+     * an unbalanced restart takes it negative. */
+    --self->sim_stop_depth;
+    if (self->sim_stop_depth == 0)
+        self->timer_period_ms = self->app_active ? 34 : 340;
+    self->last_dawdle_tick =
+        (int64_t)(self->clock_ms / kTickCountDivisorMs);
+}
+static int main_loop_modal_bitmap(int kind, int code) {
+    return kind == MainModal_DisasterOver ? kDisasterOverBitmapId
+                                          : code;
+}
+static bool main_loop_modal_present(MainLoop *self, int kind, int code,
+                                    int news_index, int news_event,
+                                    int style, int pending) {
+    if (self->modal.open) {
+        if (self->modal.queue_count >= 8) {
+            ++self->modal.queue_dropped;
+            return false;
+        }
+        const int i = self->modal.queue_count++;
+        self->modal.queue[i].kind = kind;
+        self->modal.queue[i].code = code;
+        self->modal.queue[i].news_index = news_index;
+        self->modal.queue[i].news_event = news_event;
+        self->modal.queue[i].style = style;
+        self->modal.queue[i].pending = pending;
+        ++self->modal.queued;
+        return true;
+    }
+    self->modal.open = true;
+    self->modal.kind = kind;
+    self->modal.code = code;
+    self->modal.news_index = news_index;
+    self->modal.news_event = news_event;
+    self->modal.style = style;
+    self->modal.bitmap_id = main_loop_modal_bitmap(kind, code);
+    self->modal.pending = pending;
+    self->modal.elapsed_ms = 0;
+    self->modal.focus = 0;
+    ++self->modal.shown;
+    MainLoop_stop_simulation(self);
+    return true;
+}
+bool MainLoop_show_disaster_dialog(MainLoop *self, int code) {
+    const DisasterDialogPlan plan = disaster_dialog_plan(
+        code, self->modal.iconic, self->sim->gMessagesOn != 0);
+    if (!plan.show) {
+        ++self->modal.suppressed;
+        return false;
+    }
+    return main_loop_modal_present(self, MainModal_Disaster, code, -1,
+                                   -1, 0, MainModalPending_None);
+}
+bool MainLoop_show_disaster_over_news(MainLoop *self, int news_index,
+                                      int event) {
+    const DisasterDialogPlan plan = disaster_over_plan(
+        self->modal.iconic, self->sim->gMessagesOn != 0);
+    if (!plan.show) {
+        ++self->modal.suppressed;
+        return false;
+    }
+    return main_loop_modal_present(self, MainModal_DisasterOver, 0,
+                                   news_index, event, 0,
+                                   MainModalPending_None);
+}
+bool MainLoop_show_general_dialog(MainLoop *self, int dialog_id,
+                                  MainModalPending pending) {
+    const GeneralDialogPlan plan =
+        general_dialog_plan(dialog_id, self->modal.iconic);
+    if (plan.early_return) return true; /* iconic: return 1 */
+    return main_loop_modal_present(self, MainModal_General, dialog_id,
+                                   -1, -1, plan.style, (int)pending);
+}
+bool MainLoop_show_general_stop_dialog(MainLoop *self) {
+    return main_loop_modal_present(
+        self, MainModal_GeneralStop, 0, -1, -1,
+        kGeneralStopDialogStyle, MainModalPending_None);
+}
+bool MainLoop_show_save_prompt(MainLoop *self,
+                               MainModalPending pending) {
+    int code = pending == MainModalPending_SavePromptQuit
+                   ? 0x7d7
+                   : 0x7d8;
+    return main_loop_modal_present(self, MainModal_SavePrompt,
+                                   code, -1, -1, 0x23,
+                                   (int)pending);
+}
+int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
+    if (!self->modal.open) return 0;
+    const int kind = self->modal.kind;
+    const int pending = self->modal.pending;
+    self->modal.open = false;
+    self->modal.kind = MainModal_None;
+    self->modal.pending = MainModalPending_None;
+    self->modal.last_result = box_result;
+    ++self->modal.dismissed;
+    int return_value;
+    if (kind == MainModal_SavePrompt) {
+        /* _YesNoCancelDialog restarts on Cancel/Yes/No;
+         * _CheckSaveGame: Cancel -> 0, No -> 1, Yes ->
+         * _SaveGame(0) result.  The port save hook is void:
+         * present = saved, absent = cannot save, abort. */
+        MainLoop_restart_simulation(self);
+        if (box_result == 7) {
+            return_value = 1;
+        } else if (box_result == 6 && self->hooks.save_game.fn) {
+            self->hooks.save_game.fn(self->hooks.save_game.ctx,
+                                     false);
+            return_value = 1;
+        } else {
+            return_value = 0;
+        }
+        if (return_value != 0) {
+            if (pending == MainModalPending_SavePromptQuit &&
+                self->hooks.quit.fn)
+                self->hooks.quit.fn(self->hooks.quit.ctx);
+            if (pending ==
+                    MainModalPending_SavePromptNewScenario &&
+                self->hooks.new_scenario.fn)
+                self->hooks.new_scenario.fn(
+                    self->hooks.new_scenario.ctx);
+        }
+    } else if (kind == MainModal_General) {
+        const GeneralDialogResult result =
+            general_dialog_result(box_result);
+        return_value = result.return_value;
+        if (result.restart) MainLoop_restart_simulation(self);
+        /* else: preserved quirk -- depth stays raised, the
+         * simulation remains stopped (dialog_render.h). */
+    } else {
+        /* DISASTERDLG EndDialog(1) / general-stop unconditional
+         * restart (5:0xa9f4). */
+        return_value = 1;
+        MainLoop_restart_simulation(self);
+    }
+    self->modal.last_return = return_value;
+    if (pending == MainModalPending_SpeciesLabPictureApply &&
+        return_value != 0)
+        main_loop_lab_apply_picture(self);
+    if (pending == MainModalPending_BagTutorial) {
+        /* Dialog close confirm: Yes bags the tutorial
+         * (_BagTheTutorial restores menu 0 via tutor hooks);
+         * the dialog panel closes either way. */
+        if (return_value != 0) Tutor_bag(&self->tutor);
+        MainLoop_close_panel(self);
+    }
+    if (self->modal.queue_count > 0) {
+        const int kind0 = self->modal.queue[0].kind;
+        const int code0 = self->modal.queue[0].code;
+        const int news0 = self->modal.queue[0].news_index;
+        const int event0 = self->modal.queue[0].news_event;
+        const int style0 = self->modal.queue[0].style;
+        const int pending0 = self->modal.queue[0].pending;
+        memmove(&self->modal.queue[0], &self->modal.queue[1],
+                (size_t)(self->modal.queue_count - 1) *
+                    sizeof self->modal.queue[0]);
+        --self->modal.queue_count;
+        main_loop_modal_present(self, kind0, code0, news0, event0,
+                                style0, pending0);
+    }
+    return return_value;
+}
+static int main_loop_modal_results(const MainLoop *self,
+                                   int results[3]) {
+    if (self->modal.kind == MainModal_Disaster ||
+        self->modal.kind == MainModal_DisasterOver) {
+        results[0] = 1; /* template OK button */
+        return 1;
+    }
+    return modal_button_results(self->modal.style, results);
+}
+bool MainLoop_on_modal_click(MainLoop *self, int x, int y,
+                             int surface_w, int surface_h) {
+    if (!self->modal.open) return false;
+    int results[3];
+    const int count = main_loop_modal_results(self, results);
+    const int hit =
+        modal_dialog_hit(surface_w, surface_h, results, count, x, y);
+    if (hit == 0) {
+        ++self->modal.blocked_inputs;
+        return false;
+    }
+    MainLoop_dismiss_modal(self, hit);
+    return true;
+}
+bool MainLoop_on_modal_key(MainLoop *self, int vk) {
+    return MainLoop_on_modal_key_ex(self, vk, false);
+}
+bool MainLoop_on_modal_key_ex(MainLoop *self, int vk, bool shift) {
+    if (!self->modal.open) return false;
+    int results[3];
+    const int count = main_loop_modal_results(self, results);
+    if (count <= 0) return true;
+    if (self->modal.focus < 0 || self->modal.focus >= count)
+        self->modal.focus = 0;
+    switch (vk) {
+        case kVkTab:
+            /* DialogBox: Shift+Tab cycles backward (sweep 3;
+             * pre-fix it cycled forward like plain Tab). */
+            self->modal.focus =
+                shift ? (self->modal.focus + count - 1) % count
+                      : (self->modal.focus + 1) % count;
+            return true;
+        case kVkRight: case kVkDown:
+            self->modal.focus = (self->modal.focus + 1) % count;
+            return true;
+        case kVkLeft: case kVkUp:
+            self->modal.focus =
+                (self->modal.focus + count - 1) % count;
+            return true;
+        case kVkReturn: case kVkSpace:
+            MainLoop_dismiss_modal(self, results[self->modal.focus]);
+            return true;
+        case kVkEscape:
+            /* MessageBox: Escape only dismisses when a Cancel
+             * button exists (MB_YESNO ignores it). */
+            for (int i = 0; i < count; ++i)
+                if (results[i] == 2)
+                    MainLoop_dismiss_modal(self, 2);
+            return true;
+        default:
+            return true; /* modal owns the keyboard */
+    }
+}
+bool MainLoop_on_help_key(MainLoop *self, int vk) {
+    if (!MainLoop_help_open(self)) return false;
+    switch (vk) {
+        case kVkEscape: MainLoop_close_help(self); break;
+        case kVkUp: MainLoop_scroll_help(self, -1); break;
+        case kVkDown: MainLoop_scroll_help(self, 1); break;
+        case 0x21: MainLoop_scroll_help(self, -28); break; /* PgUp */
+        case 0x22: MainLoop_scroll_help(self, 28); break;  /* PgDn */
+        case kVkSpace: MainLoop_scroll_help(self, 28); break;
+        case 0x24: /* Home */
+            MainLoop_scroll_help(self, -1000000);
+            break;
+        case 0x23: /* End */
+            MainLoop_scroll_help(self, 1000000);
+            break;
+        default:
+            /* Sweep 3: the help viewer owns the keyboard
+             * while open (WinHelp is the focused window);
+             * pre-fix letters fell through to the cheat ring
+             * and Ctrl+Q quit behind the viewer.  Escape
+             * always exits, so this cannot trap. */
+            break;
+    }
+    return true;
+}
+bool MainLoop_draw_modal(MainLoop *self, Framebuffer *fb) {
+    if (!self->modal.open || !fb) return false;
+    int results[3];
+    const int count = main_loop_modal_results(self, results);
+    PanelStats stats;
+    PanelStats_init(&stats);
+    draw_modal_dialog(fb, self->modal.bitmap_id, results, count,
+                      &stats);
+    return true;
+}
+
+/* --- Session 15 WinHelp viewer adoption ---------------------- */
+bool MainLoop_load_help(MainLoop *self, SlConstByteSpan hlp_bytes) {
+    WinHelpDocument doc;
+    WinHelpDocument_init(&doc);
+    if (!winhelp_document_open(hlp_bytes, &doc, NULL)) {
+        WinHelpDocument_free(&doc);
+        return false;
+    }
+    winhelp_view_close(&self->help_view);
+    WinHelpDocument_free(&self->help_doc);
+    self->help_doc = doc;
+    self->help_loaded = true;
+    return true;
+}
+bool MainLoop_open_help_contents(MainLoop *self) {
+    return self->help_loaded &&
+           winhelp_view_open_contents(&self->help_view,
+                                      &self->help_doc, 72);
+}
+bool MainLoop_open_help_context(MainLoop *self,
+                                uint32_t context_id) {
+    return self->help_loaded &&
+           winhelp_view_open_context_id(&self->help_view,
+                                        &self->help_doc,
+                                        context_id, 72);
+}
+void MainLoop_scroll_help(MainLoop *self, int delta_lines) {
+    winhelp_view_scroll(&self->help_view, delta_lines, 28);
+}
+void MainLoop_close_help(MainLoop *self) {
+    winhelp_view_close(&self->help_view);
+}
+bool MainLoop_help_open(const MainLoop *self) {
+    return self->help_view.topic != NULL;
+}
+bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb) {
+    if (!fb || !MainLoop_help_open(self)) return false;
+    /* Reconstructed chrome: white page, title bar, one bar per
+     * visible text line scaled by line length.  Exact text is
+     * in help_view lines (main prints it for --help-topic). */
+    Framebuffer_fill_rect(fb, 40, 30, 560, 420, 15);
+    Framebuffer_fill_rect(fb, 40, 30, 560, 18, 1);
+    const size_t total = winhelp_view_line_count(&self->help_view);
+    for (size_t i = 0; i < 28; ++i) {
+        const size_t line = self->help_view.scroll_line + i;
+        if (line >= total) break;
+        const char *text = winhelp_view_line(&self->help_view, line);
+        int w = (int)strlen(text) * 7;
+        if (w > 540) w = 540;
+        if (w > 0)
+            Framebuffer_fill_rect(fb, 50, 56 + (int)i * 14, w, 6, 0);
+    }
+    /* Session 18: topic picture pixels (MRB decode).  First
+     * picture of the topic, nearest-neighbour into the page
+     * foot; palette indices are the standard VGA 16, matching
+     * the framebuffer palette.  Inline placement in the text
+     * flow is not modelled (reconstructed chrome). */
+    const WinHelpTopic *topic = self->help_view.topic;
+    if (topic && topic->pictures.size > 0 && self->help_loaded) {
+        const WinHelpPicture *pic = &topic->pictures.data[0];
+        const WinHelpEntry *entry =
+            pic->internal_name.data
+                ? winhelp_find(&self->help_doc.file,
+                               pic->internal_name.data)
+                : NULL;
+        if (entry) {
+            WinHelpBitmap bmp;
+            WinHelpBitmap_init(&bmp);
+            if (winhelp_bitmap_decode(
+                    winhelp_entry_data(&self->help_doc.file, entry),
+                    &bmp)) {
+                const int box_w = 260, box_h = 150;
+                const int scale_w = bmp.width > box_w
+                                        ? (bmp.width + box_w - 1) /
+                                              box_w
+                                        : 1;
+                const int scale_h = bmp.height > box_h
+                                        ? (bmp.height + box_h - 1) /
+                                              box_h
+                                        : 1;
+                const int scale =
+                    scale_w > scale_h ? scale_w : scale_h;
+                for (int y = 0; y < bmp.height / scale; ++y)
+                    for (int x = 0; x < bmp.width / scale; ++x)
+                        Framebuffer_fill_rect(
+                            fb, 50 + x, 290 + y, 1, 1,
+                            bmp.pixels.data[(size_t)(y * scale) *
+                                                bmp.width +
+                                            x * scale]);
+            }
+            WinHelpBitmap_free(&bmp);
+        }
+    }
+    return true;
+}
+
+/* Census click dispatch (session 12): translate the _DoEvent
+ * click into a CensusProcEvent and run the lifted _Proc* body
+ * for the foreground census panel (_DoEvent switches on
+ * win_id>>8 to the nine census procs [V]).  Navigation in the
+ * result opens the target panel; caller hooks observe. */
+static bool main_loop_census_click(MainLoop *self, MainPanel panel,
+                                   const UiEvent *ev, int click_x,
+                                   int click_y) {
+    CensusWindowKind kind;
+    if (!MainPanel_census_kind(panel, &kind)) return false;
+    if (!self->panel.census_state.sim)
+        self->panel.census_state.sim = self->sim;
+    CensusProcEvent proc_ev;
+    CensusProcEvent_init(&proc_ev);
+    proc_ev.object_id = ev->object_id;
+    proc_ev.x = click_x;
+    proc_ev.y = click_y;
+    proc_ev.double_click =
+        (ev->event_word & kEventLeftDblClk) != 0;
+    /* modifier_word: shift bits 0-1 (value 3), ctrl bit 2
+     * (value 4) -- _ms_CheckKeyState(0x10/0x11) in the bodies. */
+    proc_ev.shift_down = (ev->modifier_word & 3) != 0;
+    proc_ev.ctrl_down = (ev->modifier_word & 4) != 0;
+    RectI rect;
+    RectI_init(&rect);
+    if (main_loop_panel_object_rect(self, panel, ev->object_id,
+                                    &rect)) {
+        proc_ev.object_rect = rect;
+        proc_ev.has_object_rect = true;
+    }
+    ++self->panel.census_dispatches;
+    CensusProcResult r;
+    CensusPopupState *popup = &self->panel.census_state.popup;
+    if (popup->open && !popup->finished) {
+        /* Session 13: press completes the deferred popup, then
+         * resume runs the original proc continuation. */
+        if (popup->kind == CensusPopup_Species)
+            census_popup_release_species(
+                popup, click_x, click_y,
+                self->panel.census_state.zoo_present,
+                self->panel.census_state.leaf_present);
+        else
+            census_popup_choose(
+                popup, census_popup_menu_hit(popup, click_x,
+                                             click_y));
+        r = census_popup_resume(&self->panel.census_state,
+                                &self->panel.census_hooks);
+    } else {
+        /* Species-popup geometry for a popup this click may
+         * begin: window-18 grids are modelled by census_graph
+         * defaults; surface size bounds the clamp. */
+        /* Hunt 4: real surface size, not hardcoded 640x480
+         * (popup cells landed off the 512x256 framebuffer). */
+        self->panel.census_state.popup_screen_w =
+            self->panel.surface_w > 0 ? self->panel.surface_w : 640;
+        self->panel.census_state.popup_screen_h =
+            self->panel.surface_h > 0 ? self->panel.surface_h : 480;
+        r = census_proc_handle(kind, &self->panel.census_state,
+                               &proc_ev, &self->panel.census_hooks);
+    }
+    self->panel.last_census_result = r;
+    bool changed = r.handled;
+    bool census_nav = false;
+    /* Navigation: census menu / prev-next buttons. */
+    CensusWindowKind target_kind;
+    if (r.open_menu_index != 0 &&
+        census_kind_for_menu_index(r.open_menu_index, &target_kind)) {
+        census_nav = true;
+        changed = MainLoop_open_panel(
+                      self, MainPanel_from_census_kind(target_kind)) ||
+                  changed;
+    } else if (r.open_attractor) {
+        census_nav = true;
+        changed = MainLoop_open_panel(self,
+                                      MainPanel_CensusAttractor) ||
+                  changed;
+    } else if (r.open_foodweb) {
+        census_nav = true;
+        changed = MainLoop_open_panel(self, MainPanel_CensusFoodWeb) ||
+                  changed;
+    }
+    else if (r.open_species_lab) {
+        self->panel.bio.plant_mode = !r.lab_animal;
+        if (r.lab_species >= 0 && r.lab_species < 32)
+            self->panel.bio.species_index = r.lab_species;
+        changed = MainLoop_open_panel(self, MainPanel_SpeciesLab) ||
+                  changed;
+    } else if (r.close_current)
+        MainLoop_close_panel(self);
+    /* _OpenCensusWindow [V]: with Shift held the other census
+     * windows stay open.  The port draws one foreground panel,
+     * but keep the previous census window in open_windows so a
+     * later click on it foregrounds it (see
+     * MainLoop_on_panel_event) instead of being dropped. */
+    if (census_nav && proc_ev.shift_down &&
+        self->panel.active != panel &&
+        self->panel.active != MainPanel_None)
+        main_loop_open_window(self, MainPanel_window_id(panel));
+    if (r.redraw)
+        main_loop_panel_redraw_flag(self, self->panel.active, 1);
+    return changed;
+}
+
+/* Hunt 7: _ProcRibbonEvent 5:0x4a62 window-open / toggle subset
+ * with its _TutorResponse producers.  Object ids from the jump
+ * tables at 5:0x4aa6 (0x302..0x308), 5:0x4ad2 (0x320..0x336)
+ * and 5:0x4b14 (0x402..0x42f), verified against seg05
+ * disassembly; producer messages/delays from the decompiled
+ * bodies at the handler addresses.  Only the surfaces the port
+ * has are acted on; populate/world-design dialogs are unlifted,
+ * so their producer messages fire and nothing else is faked.
+ * Census ribbon opens the census menu in the original
+ * (_ChooseCensusMenu); the port opens the graph panel, matching
+ * MenuAction_CensusWindow [reconstructed].  Returns true when
+ * the event was a ribbon press this table owns. */
+
+/* --- Session 18 dialog panels ------------------------------------
+ * _DoPopulateDialog (win 6), _ShowWorldDesignDLOG (win 2),
+ * _ProcPhysicsDlg (win 16), _ProcAnimalGenome/_ProcPlantGenome
+ * (win 14/15).  Object switches and _TutorResponse producers
+ * transcribed from the decompiled bodies; closing a dialog
+ * while the tutor message is in that dialog's range asks the
+ * general-dialog 0x3f0 confirm and _BagTheTutorial on Yes
+ * (populate ranges 0x510-0x515/0x51b-0x51f/0x521-0x522, world
+ * 0x4f3-0x4fa, physics 0x547-0x54c, genome 0x4dd-0x4e0).
+ * World effects (place/kill/build) go through the
+ * dialog_action hook; the dialog state itself is exact. */
+static bool main_loop_dialog_close(MainLoop *self, int lo, int hi,
+                                   int lo2, int hi2) {
+    const int msg = self->tutor.state.curr_msg;
+    const bool in_range =
+        msg != 0 && ((msg >= lo && msg <= hi) ||
+                     (lo2 >= 0 && msg >= lo2 && msg <= hi2));
+    if (in_range && self->tutor.state.menu_installed) {
+        /* Confirm first; panel closes on dismiss either way
+         * (pending handler), bagging only on Yes. */
+        return MainLoop_show_general_dialog(
+            self, 0x3f0, MainModalPending_BagTutorial);
+    }
+    MainLoop_close_panel(self);
+    return true;
+}
+static void main_loop_dialog_action(MainLoop *self, int action,
+                                    int a, int b) {
+    ++self->panel.dialog_actions;
+    if (self->hooks.dialog_action.fn)
+        self->hooks.dialog_action.fn(self->hooks.dialog_action.ctx,
+                                     action, a, b);
+}
+static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
+                                   const UiEvent *ev) {
+    const int id = ev->object_id;
+    MainPanelState *p = &self->panel;
+    switch (panel) {
+        case MainPanel_Populate:
+            switch (id) {
+                case 0x602: /* place mode A: producer 0x51c */
+                    p->populate_mode = 9;
+                    MainLoop_tutor_response(self, 0x51c, 0x96);
+                    return true;
+                case 0x603: /* place mode B */
+                    p->populate_mode = 10;
+                    MainLoop_tutor_response(self, 0x512, 0x96);
+                    return true;
+                case 0x604: /* kill mode */
+                    p->populate_mode = 11;
+                    return true;
+                case 0x605:
+                    MainLoop_tutor_response(self, 0x513, 0x96);
+                    MainLoop_tutor_response(self, 0x51f, 0x96);
+                    return true;
+                case 0x606:
+                    MainLoop_tutor_response(self, 0x522, 0x96);
+                    return true;
+                case 0x607:
+                    return true;
+                case 0x60c: /* species select popup */
+                    p->populate_species =
+                        (p->populate_species + 1) & 31;
+                    MainLoop_tutor_response(
+                        self, p->populate_plant ? 0x51d : 0x514,
+                        400);
+                    return true;
+                case 0x60d: /* count +1, Ctrl(Option) +10 */
+                    /* _DoPopulateDialog 9:0x0000 case 0x60d:
+                     * modifier word bit 2 (Ctrl/Option, not
+                     * Shift as an earlier comment claimed)
+                     * selects +10; result clamped to 400
+                     * (395+10 -> 400, not 405).  The original
+                     * first re-reads the count edit control;
+                     * the port has no text field, so the state
+                     * count is the value (documented gap). */
+                    MainLoop_tutor_response(self, 0x515, 400);
+                    p->populate_count +=
+                        (ev->modifier_word & 4) ? 10 : 1;
+                    if (p->populate_count > 400)
+                        p->populate_count = 400;
+                    self->sim->gPopulatePlaceNumber =
+                        (int16_t)p->populate_count;
+                    return true;
+                case 0x60e: /* count -1, Ctrl -10, floor 1 */
+                    p->populate_count -=
+                        (ev->modifier_word & 4) ? 10 : 1;
+                    if (p->populate_count < 1)
+                        p->populate_count = 1;
+                    self->sim->gPopulatePlaceNumber =
+                        (int16_t)p->populate_count;
+                    return true;
+                case 0x60f: /* help text 0x46f: producer 0x511
+                             * (+ _DoHelpText's 0x549) */
+                    MainLoop_tutor_response(self, 0x549, 0x96);
+                    MainLoop_tutor_response(self, 0x511, 0x96);
+                    return true;
+                case 0x609: /* close/OK: place or kill, then
+                             * producers 0x520/0x523/0x516 */
+                    if (p->populate_mode == 11)
+                        main_loop_dialog_action(
+                            self, 2, p->populate_count,
+                            p->populate_species |
+                                (p->populate_plant ? 0x100 : 0));
+                    else {
+                        MainLoop_tutor_response(self, 0x520, 0x96);
+                        MainLoop_tutor_response(self, 0x523, 0x96);
+                        MainLoop_tutor_response(self, 0x516, 0x96);
+                        main_loop_dialog_action(
+                            self, 1, p->populate_count,
+                            p->populate_species |
+                                (p->populate_plant ? 0x100 : 0));
+                    }
+                    return main_loop_dialog_close(self, 0x510,
+                                                  0x515, 0x51b,
+                                                  0x51f);
+                default:
+                    return false;
+            }
+        case MainPanel_WorldDesign:
+            switch (id) {
+                case 0x20d: p->world_size_code = 0; return true;
+                case 0x20e: p->world_size_code = 1; return true;
+                case 0x20f: p->world_size_code = 4; return true;
+                case 0x210: p->world_size_code = 0x10; return true;
+                case 0x211: /* cancel */
+                    return main_loop_dialog_close(self, 0x4f3,
+                                                  0x4fa, -1, -1);
+                case 0x212: /* OK: build + producer 0x4fb */
+                    MainLoop_tutor_response(self, 0x4fb, 0x96);
+                    main_loop_dialog_action(self, 3,
+                                            p->world_size_code,
+                                            (int)p->world_options);
+                    return main_loop_dialog_close(self, 0x4f3,
+                                                  0x4fa, -1, -1);
+                case 0x21f:
+                    MainLoop_tutor_response(self, 0x4f7, 0x96);
+                    return true;
+                case 0x220:
+                    MainLoop_tutor_response(self, 0x4f6, 0x96);
+                    return true;
+                case 0x223:
+                    MainLoop_tutor_response(self, 0x4f9, 0x96);
+                    return true;
+                case 0x224:
+                    MainLoop_tutor_response(self, 0x4f8, 0x96);
+                    return true;
+                case 0x225: case 0x227: case 0x228:
+                    /* _DoHelpText producer 0x549 */
+                    MainLoop_tutor_response(self, 0x549, 0x96);
+                    return true;
+                default:
+                    if (id >= 0x213 && id <= 0x21e) {
+                        p->world_options ^= 1u << (id - 0x213);
+                        return true;
+                    }
+                    return false;
+            }
+        case MainPanel_Physics:
+            if (id == 0x104f || id == 0x4f) {
+                /* Reset defaults: _InitializeLawsOfPhysics +
+                 * _MakePhysicsConsistent, producer 0x54a. */
+                initialize_laws_of_physics(self->sim);
+                make_physics_consistent(self->sim, NULL);
+                MainLoop_tutor_response(self, 0x54a, 0x96);
+                return true;
+            }
+            if (id == 0xfa0d || id == 0x1000) {
+                /* Close: producer 0x54d, bag range 547-54c. */
+                MainLoop_tutor_response(self, 0x54d, 0x96);
+                return main_loop_dialog_close(self, 0x547, 0x54c,
+                                              -1, -1);
+            }
+            return id >= 0x1000 && id < 0x1100;
+        case MainPanel_AnimalGenome:
+        case MainPanel_PlantGenome:
+            if (id == 0xfa0d) {
+                /* OK close: producer 0x4e1 (animal; plant
+                 * shares the range check 0x4dd-0x4e0). */
+                MainLoop_tutor_response(self, 0x4e1, 0x96);
+                return main_loop_dialog_close(self, 0x4dd, 0x4e0,
+                                              -1, -1);
+            }
+            if (id == 0xfa1b)
+                return main_loop_dialog_close(self, 0x4dd, 0x4e0,
+                                              -1, -1);
+            if (id == 0xe0e) {
+                /* Gender gene case: producer 0x4e0. */
+                MainLoop_tutor_response(self, 0x4e0, 0x96);
+                return true;
+            }
+            return (id & 0xff00) ==
+                   (panel == MainPanel_AnimalGenome ? 0xe00
+                                                    : 0xf00);
+        default:
+            return false;
+    }
+}
+
+static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev) {
+    if (!ev || self->modal.open) return false;
+    if ((ev->event_word & (kEventLeftDown | kEventLeftDblClk)) == 0)
+        return false;
+    /* Session 18: object mapping corrected against the seg05
+     * jump tables (5:0x4aa6 map ribbon 0x302..0x308, 5:0x4ad2
+     * tools 0x320..0x336, 5:0x4b14 edit ribbon 0x403..0x42f).
+     * The hunt-7 mapping was off by one from 0x303: 0x303 is
+     * world-design (0x4f3), edit is 0x304/0x40a, map
+     * 0x305/0x40b, BioLab 0x306/0x40c, Climate 0x307/0x40d,
+     * census 0x308/0x40e; animal toggle 0x321/0x41f (5:0x5156),
+     * plant 0x320/0x420 (5:0x511a). */
+    switch (ev->object_id) {
+        case 0x302: case 0x402: /* _DoPopulateDialog */
+            MainLoop_tutor_response(self, 0x510, 0x96);
+            MainLoop_tutor_response(self, 0x51b, 0x96);
+            MainLoop_tutor_response(self, 0x521, 0x96);
+            self->sim->gPopulateDialogOpen = 1;
+            MainLoop_open_panel(self, MainPanel_Populate);
+            return true;
+        case 0x303: case 0x403: /* _ShowWorldDesignDLOG */
+            MainLoop_tutor_response(self, 0x4f3, 0x96);
+            self->sim->gBuildWorldDialogOpen = 1;
+            MainLoop_open_panel(self, MainPanel_WorldDesign);
+            return true;
+        case 0x304: case 0x40a: /* _OpenEditWindow */
+            MainLoop_tutor_response(self, 0x4d0, 0x96);
+            MainLoop_tutor_response(self, 0x4bf, 0x96);
+            MainLoop_tutor_response(self, 0x508, 0x96);
+            MainLoop_tutor_response(self, 0x525, 0x96);
+            MainLoop_close_panel(self);
+            main_loop_open_window(self, window_id(UiWindowKind_Edit));
+            return true;
+        case 0x305: case 0x40b: /* _OpenMapWindow */
+            MainLoop_tutor_response(self, 0x4ba, 0x96);
+            MainLoop_tutor_response(self, 0x50e, 0x96);
+            MainLoop_tutor_response(self, 0x53e, 0x96);
+            MainLoop_tutor_response(self, 0x54e, 0x96);
+            MainLoop_tutor_response(self, 0x4f2, 0x96);
+            MainLoop_close_panel(self);
+            main_loop_open_window(self, window_id(UiWindowKind_Map));
+            return true;
+        case 0x306: case 0x40c: /* _OpenBiologyLab */
+            MainLoop_tutor_response(self, 0x4e6, 0x96);
+            MainLoop_open_panel(self, MainPanel_BioLab);
+            return true;
+        case 0x307: case 0x40d: /* _OpenClimateLab */
+            MainLoop_tutor_response(self, 0x4e5, 0x96);
+            MainLoop_open_panel(self, MainPanel_ClimateLab);
+            return true;
+        case 0x308: case 0x40e: /* census menu -> graph panel */
+            MainLoop_open_panel(self, MainPanel_CensusGraph);
+            return true;
+        case 0x320: case 0x420:
+            /* Animal/plant toggle, plant side (5:0x511a):
+             * _gBlabAnimals=0, producer for message 0x4b5. */
+            MainLoop_tutor_response(self, 0x4b5, 0x96);
+            self->panel.bio.plant_mode = true;
+            return true;
+        case 0x321: case 0x41f:
+            /* Animal side (5:0x5156): _gBlabAnimals=1. */
+            MainLoop_tutor_response(self, 0x4c0, 0x96);
+            self->panel.bio.plant_mode = false;
+            return true;
+        case 0x31f: case 0x426:
+            /* Species-select popup (5:0x4fb6): producers
+             * 0x518/0x519, plus 0x4b6/0x4c1/0x4c9 on selection
+             * (5:0x517a species cycler).  The popup surface is
+             * the census species popup machinery; selection
+             * state is the BioLab species index. */
+            MainLoop_tutor_response(self, 0x518, 0x96);
+            MainLoop_tutor_response(self, 0x519, 0x96);
+            MainLoop_tutor_response(self, 0x4c1, 0x96);
+            MainLoop_tutor_response(self, 0x4c9, 0x96);
+            return true;
+        default:
+            break;
+    }
+    /* Tool/layer/pause producers by handler (seg05 disasm
+     * push/call 0x26a sites): fire and fall through so tool
+     * selection in the input handler still runs. */
+    switch (ev->object_id) {
+        case 0x324: case 0x428: /* species cycler (5:0x517a):
+                                 * 0x4b6 when the species is
+                                 * empty, else 0x4c1/0x4c9 */
+            MainLoop_tutor_response(self, 0x4b6, 400);
+            MainLoop_tutor_response(self, 0x4c1, 0x96);
+            break;
+        case 0x325: case 0x404: /* pause (5:0x5672) */
+            MainLoop_tutor_response(self, 0x4d1, 0x96);
+            MainLoop_tutor_response(self, 0x4d4, 400);
+            break;
+        case 0x326: case 0x429: /* 5:0x5708 */
+            MainLoop_tutor_response(self, 0x4b4, 400);
+            break;
+        case 0x327: /* layer toggle (5:0x5734) */
+            MainLoop_tutor_response(self, 0x4bc, 400);
+            MainLoop_tutor_response(self, 0x500, 0x96);
+            break;
+        case 0x32c: /* 5:0x583c */
+            MainLoop_tutor_response(self, 0x502, 0x96);
+            break;
+        case 0x32d: case 0x42a: /* 5:0x5908 / 5:0x63c6 */
+            MainLoop_tutor_response(self, 0x4bd, 0x96);
+            MainLoop_tutor_response(self, 0x504, 0x96);
+            break;
+        case 0x32e: case 0x42e: /* 5:0x59e8 / 5:0x63da */
+            MainLoop_tutor_response(self, 0x4be, 0x96);
+            MainLoop_tutor_response(self, 0x505, 0x96);
+            break;
+        case 0x32f: case 0x42f: /* 5:0x5ac8 / 5:0x6458 */
+            MainLoop_tutor_response(self, 0x506, 0x96);
+            break;
+        case 0x331: /* 5:0x5bb6 */
+            MainLoop_tutor_response(self, 0x4fe, 0x96);
+            MainLoop_tutor_response(self, 0x507, 0x96);
+            break;
+        case 0x413: /* temp tool (5:0x5ec0) */
+            MainLoop_tutor_response(self, 0x50a, 0x96);
+            break;
+        case 0x414: /* moist tool (5:0x5f38) */
+            MainLoop_tutor_response(self, 0x50c, 0x96);
+            break;
+        case 0x415: /* bio-select tool (5:0x5fca); submode
+                      * producers by acd6 (5:0x60e6) */
+            MainLoop_tutor_response(self, 0x4b8, 0x96);
+            MainLoop_tutor_response(self, 0x4d2, 0x96);
+            MainLoop_tutor_response(self, 0x4ca, 0x96);
+            MainLoop_tutor_response(self, 0x4e2, 0x96);
+            MainLoop_tutor_response(self, 0x4db, 0x96);
+            break;
+        case 0x416: /* water tool (5:0x6146) */
+            MainLoop_tutor_response(self, 0x4c7, 400);
+            break;
+        case 0x417: /* 5:0x61d6 */
+            MainLoop_tutor_response(self, 0x4c5, 400);
+            break;
+        case 0x418: /* 5:0x625a */
+            MainLoop_tutor_response(self, 0x4c3, 400);
+            break;
+        default:
+            break;
+    }
+    return false;
+}
+
+bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
+    if (!ev) return false;
+    const bool press =
+        (ev->event_word & (kEventLeftDown | kEventLeftDblClk)) != 0;
+    if (!press) return false;
+    if (self->modal.open) {
+        /* Modal box owns input; panel clicks are blocked.  The
+         * dismissal click path is MainLoop_on_modal_click in
+         * surface coords (main.c intercepts platform clicks). */
+        ++self->modal.blocked_inputs;
+        return false;
+    }
+    const MainPanel panel = self->panel.active;
+    if (panel == MainPanel_None) return false;
+    const MainPanel ev_panel = MainPanel_from_window_kind(ev->kind);
+    if (ev_panel == MainPanel_None) return false;
+    if (ev_panel != panel) {
+        /* Foreground [H]: a press on an open but non-foreground
+         * census window brings it forward and is consumed;
+         * the proc does not also receive the click.  (The
+         * original hit-tests the topmost window object in
+         * _win_FindObject; the port models one foreground
+         * panel, and input_handlers already prefers the active
+         * kind when hit-testing.) */
+        CensusWindowKind kind;
+        if (MainPanel_census_kind(ev_panel, &kind) &&
+            MainLoop_is_window_open(self,
+                                    MainPanel_window_id(ev_panel))) {
+            ++self->panel.clicks;
+            ++self->panel.click_actions;
+            return MainLoop_open_panel(self, ev_panel);
+        }
+        return false;
+    }
+    ++self->panel.clicks;
+    bool changed = false;
+    PanelAction action = PanelAction_None;
+    /* ev->x/y are input-handler client coords (objects are
+     * registered at client_rect, origin 0); object rects below
+     * are framebuffer coords (origin + client_rect).  Translate
+     * the click by the drawn origin so both sides agree
+     * (session 11; origin was always 0 before auto-layout). */
+    const int click_x = ev->x + self->panel.origin_x;
+    const int click_y = ev->y + self->panel.origin_y;
+    switch (panel) {
+        case MainPanel_BioLab:
+            if (ev->object_id == 0xc0c) {
+                RectI grid;
+                if (main_loop_panel_object_rect(self, panel, 0xc0c,
+                                                &grid)) {
+                    action = biolab_handle_click(
+                        &self->panel.bio, grid.left, grid.top, click_x,
+                        click_y);
+                    changed = action != PanelAction_None;
+                    /* _ProcBiologyLab 0xc0c tail: double-click
+                     * (event byte & 0x20) closes BioLab and
+                     * opens SpeciesLab for the selection. */
+                    if (changed &&
+                        (ev->event_word & kEventLeftDblClk) != 0) {
+                        /* _ProcBiologyLab dblclick: plant mode
+                         * producer 0x4e7 (8:0x5b93). */
+                        if (self->panel.bio.plant_mode)
+                            MainLoop_tutor_response(self, 0x4e7,
+                                                    0x96);
+                        changed = MainLoop_open_panel(
+                            self, MainPanel_SpeciesLab);
+                    }
+                }
+            } else if (ev->object_id == 0xc09) {
+                /* _ProcBiologyLab case 0xc09: SpeciesLab button
+                 * (valid selection; the invalid path shows
+                 * general dialog 0x3ec).  Session 15 replaces
+                 * the reconstructed 0xc0f main-tile navigation. */
+                if (self->panel.bio.species_index >= 0 &&
+                    self->panel.bio.species_present
+                        [self->panel.bio.species_index])
+                    changed = MainLoop_open_panel(
+                        self, MainPanel_SpeciesLab);
+                else
+                    changed = MainLoop_show_general_dialog(
+                        self, 0x3ec, MainModalPending_None);
+            }
+            break;
+        case MainPanel_SpeciesLab: {
+            const int object_id = ev->object_id;
+            int part, delta, max_value;
+            RectI rect;
+            RectI_init(&rect);
+            if (main_loop_lab_cycler(self, object_id, &part, &delta,
+                                     &max_value)) {
+                int value = self->panel.lab_picture[part] + delta;
+                if (value > max_value) value = 0;
+                if (value < 0) value = max_value;
+                self->panel.lab_picture[part] = value;
+                self->panel.lab_picture_dirty[part] = true;
+                /* _ProcSpeciesLab cycler cases: 0x4e8/400. */
+                MainLoop_tutor_response(self, 0x4e8, 400);
+                action = PanelAction_PictureCycled;
+                changed = true;
+            } else if (object_id == 0xd18) {
+                uint8_t *proto, *inner;
+                if (main_loop_lab_resolve(self, &proto, &inner)) {
+                    for (int p = 0; p < 3; ++p) {
+                        self->panel.lab_picture[p] =
+                            proto[0x3f0 + p];
+                        self->panel.lab_picture_dirty[p] = false;
+                    }
+                    action = PanelAction_PictureReset;
+                    changed = true;
+                }
+            } else if (object_id == 0xd1b) {
+                /* proto->pop (case 0x18): producer 0x4ec. */
+                MainLoop_tutor_response(self, 0x4ec, 0x96);
+                self->panel.lab_proto_mode = false;
+                ++self->panel.lab_popup_actions;
+                changed = true;
+            } else if (object_id == 0xd19) {
+                /* _ProcSpeciesLab case 0x16: producer 0x4ea. */
+                MainLoop_tutor_response(self, 0x4ea, 0x96);
+                /* Apply: confirm 0x3f0 when messages are on
+                 * (deferred through the modal), immediate
+                 * otherwise, exactly the _ProcSpeciesLab
+                 * case 0x16 gate. */
+                bool any_dirty = false;
+                for (int p = 0; p < 3; ++p)
+                    any_dirty = any_dirty ||
+                                self->panel.lab_picture_dirty[p];
+                if (any_dirty && self->sim->gMessagesOn != 0) {
+                    changed = MainLoop_show_general_dialog(
+                        self, 0x3f0,
+                        MainModalPending_SpeciesLabPictureApply);
+                    if (changed)
+                        action = PanelAction_PictureApplied;
+                } else if (any_dirty) {
+                    changed = main_loop_lab_apply_picture(self);
+                    if (changed)
+                        action = PanelAction_PictureApplied;
+                }
+            } else if (object_id == 0xd1d) {
+                /* Close -> BioLab (gauges saved by open_panel);
+                 * _ProcSpeciesLab case 0x1a producer 0x4ed. */
+                MainLoop_tutor_response(self, 0x4ed, 0x96);
+                changed =
+                    MainLoop_open_panel(self, MainPanel_BioLab);
+                if (changed) action = PanelAction_LabClosed;
+            } else if (object_id >= 0xd24 && object_id <= 0xd27) {
+                const int want = object_id - 0xd24;
+                if (self->panel.lab_editor_loaded) {
+                    if (species_lab_editor_select_part(
+                            &self->panel.lab_editor, want)) {
+                        self->panel.bio.selected_part = want;
+                        action = PanelAction_PartSelected;
+                        changed = true;
+                    } else {
+                        ++self->panel.lab_ignored_clicks;
+                    }
+                } else if (self->panel.bio.plant_mode || want <= 1) {
+                    self->panel.bio.selected_part = want;
+                    action = PanelAction_PartSelected;
+                    changed = true;
+                } else {
+                    /* Animal objects 2/3 are not selectable
+                     * (_ProcSpeciesLab cases 0x23/0x24). */
+                    ++self->panel.lab_ignored_clicks;
+                }
+            } else if (object_id == 0xd2e &&
+                       main_loop_panel_object_rect(
+                           self, panel, 0xd2e, &rect)) {
+                const int color =
+                    species_color_grid_hit(rect, click_x, click_y);
+                if (color >= 0) {
+                    self->panel.bio.selected_color = color;
+                    if (self->panel.lab_editor_loaded)
+                        species_lab_editor_select_color(
+                            &self->panel.lab_editor, color);
+                    action = PanelAction_ColorSelected;
+                    changed = true;
+                }
+            } else if (object_id == 0xd2f &&
+                       self->panel.lab_icon_popup_open) {
+                /* Icon grid pick: cell = icon index. */
+                if (main_loop_panel_object_rect(self, panel,
+                                                0xd2f, &rect)) {
+                    int cx, cy;
+                    if (species_lab_canvas_hit(rect, click_x,
+                                               click_y, &cx, &cy))
+                        self->panel.lab_icon_choice =
+                            cy * 16 + cx;
+                }
+                self->panel.lab_icon_popup_open = false;
+                ++self->panel.lab_popup_actions;
+                changed = true;
+            } else if (object_id == 0xd2f &&
+                       main_loop_panel_object_rect(
+                           self, panel, 0xd2f, &rect)) {
+                int cx, cy;
+                if (self->panel.lab_editor_loaded &&
+                    species_lab_canvas_hit(rect, click_x, click_y,
+                                           &cx, &cy)) {
+                    species_lab_editor_begin_stroke(
+                        &self->panel.lab_editor);
+                    if (species_lab_editor_paint(
+                            &self->panel.lab_editor, cx, cy) &&
+                        main_loop_lab_commit(self)) {
+                        ++self->panel.lab_paints;
+                        action = PanelAction_IconPainted;
+                        changed = true;
+                    }
+                } else {
+                    ++self->panel.lab_ignored_clicks;
+                }
+            } else if (object_id == 0xd31) {
+                if (self->panel.lab_editor_loaded &&
+                    species_lab_editor_undo(
+                        &self->panel.lab_editor,
+                        self->panel.lab_hooks.tiles)) {
+                    ++self->panel.lab_commits;
+                    main_loop_lab_edited(self);
+                    action = PanelAction_LabUndo;
+                    changed = true;
+                }
+            } else if (object_id == 0xd32) {
+                if (self->panel.lab_editor_loaded) {
+                    species_lab_editor_clear(
+                        &self->panel.lab_editor);
+                    if (main_loop_lab_commit(self)) {
+                        action = PanelAction_LabClear;
+                        changed = true;
+                    }
+                }
+            } else if (object_id >= 0xd35 && object_id <= 0xd37 &&
+                       main_loop_panel_object_rect(
+                           self, panel, object_id, &rect)) {
+                const int value =
+                    main_loop_lab_gauge_value(rect, click_x, click_y);
+                if (object_id == 0xd35)
+                    self->panel.lab_gauges.radiation =
+                        (uint8_t)value;
+                else if (object_id == 0xd36)
+                    self->panel.lab_gauges.speciation =
+                        (uint8_t)value;
+                else
+                    self->panel.lab_gauges.ga = (uint8_t)value;
+                self->panel.lab_gauges_loaded = true;
+                action = PanelAction_GaugeSet;
+                changed = true;
+            } else if (object_id == 0xd1a) {
+                /* pop->proto (_DoPopulation2Protoype, case
+                 * 0x17): mode toggle; genome copy rides the
+                 * existing commit path. */
+                self->panel.lab_proto_mode = true;
+                ++self->panel.lab_popup_actions;
+                changed = true;
+            } else if (object_id == 0xd1e) {
+                /* Genome editor (case 0x1b): _OpenAnimalGenome
+                 * / _OpenPlantGenome by mode. */
+                ++self->panel.lab_popup_actions;
+                changed = MainLoop_open_panel(
+                    self, self->panel.bio.plant_mode
+                              ? MainPanel_PlantGenome
+                              : MainPanel_AnimalGenome);
+            } else if (object_id == 0xd30) {
+                /* Icon-select popup (case 0x2d): press opens
+                 * the icon grid, release over an icon copies
+                 * its tile set into the editor.  Port: toggle
+                 * open; next canvas/part click picks. */
+                self->panel.lab_icon_popup_open =
+                    !self->panel.lab_icon_popup_open;
+                ++self->panel.lab_popup_actions;
+                changed = true;
+            } else if (object_id >= 0xd21 &&
+                       object_id <= 0xd23) {
+                /* Help buttons cases 0x1e..0x20:
+                 * _DoHelpText(0x45a..0x45c). */
+                MainLoop_tutor_response(
+                    self, 0x45a + (object_id - 0xd21), 0x96);
+                changed = true;
+            } else if (object_id >= 0xd28 &&
+                       object_id <= 0xd2d) {
+                /* Help buttons cases 0x25..0x2a:
+                 * _DoHelpText(0x461,0x462,0x45d..0x460). */
+                static const int kHelpIds[6] = {0x461, 0x462,
+                                                0x45d, 0x45e,
+                                                0x45f, 0x460};
+                MainLoop_tutor_response(
+                    self, kHelpIds[object_id - 0xd28], 0x96);
+                changed = true;
+            } else if (object_id == 0xd34) {
+                /* Rename (case 0x31): NE dialog 400 seeded
+                 * with proto name; OK copies back.  Port text
+                 * entry via MainLoop_on_char. */
+                self->panel.lab_rename_active = true;
+                snprintf(self->panel.lab_rename_text,
+                         sizeof(self->panel.lab_rename_text),
+                         "%s", self->panel.lab_species_name);
+                ++self->panel.lab_popup_actions;
+                changed = true;
+            } else {
+                /* Geometry fallback (synthetic events without a
+                 * proc object id): part rects / colour grid. */
+                RectI parts[4];
+                RectI color;
+                bool have_parts = true;
+                for (int p = 0; p < 4; ++p) {
+                    RectI_init(&parts[p]);
+                    if (!main_loop_panel_object_rect(
+                            self, panel, 0xd24 + p, &parts[p]))
+                        have_parts = false;
+                }
+                RectI_init(&color);
+                const bool have_color = main_loop_panel_object_rect(
+                    self, panel, 0xd2e, &color);
+                if (have_parts || have_color) {
+                    action = species_lab_handle_click(
+                        &self->panel.bio,
+                        have_parts ? parts : NULL, color, click_x,
+                        click_y);
+                    if (action == PanelAction_PartSelected &&
+                        !self->panel.bio.plant_mode &&
+                        self->panel.bio.selected_part > 1) {
+                        self->panel.bio.selected_part =
+                            self->panel.lab_editor_loaded
+                                ? self->panel.lab_editor
+                                      .selected_part
+                                : 0;
+                        action = PanelAction_None;
+                        ++self->panel.lab_ignored_clicks;
+                    }
+                    if (action == PanelAction_PartSelected &&
+                        self->panel.lab_editor_loaded)
+                        species_lab_editor_select_part(
+                            &self->panel.lab_editor,
+                            self->panel.bio.selected_part);
+                    if (action == PanelAction_ColorSelected &&
+                        self->panel.lab_editor_loaded)
+                        species_lab_editor_select_color(
+                            &self->panel.lab_editor,
+                            self->panel.bio.selected_color);
+                    changed = action != PanelAction_None;
+                }
+            }
+            break;
+        }
+        case MainPanel_CensusGraph:
+        case MainPanel_CensusDiversity:
+        case MainPanel_CensusEvaluation:
+        case MainPanel_CensusGenePool:
+        case MainPanel_CensusAttractor:
+        case MainPanel_CensusMortality:
+        case MainPanel_CensusPopulation:
+        case MainPanel_CensusFoodWeb:
+        case MainPanel_CensusHistory:
+            changed = main_loop_census_click(self, panel, ev, click_x,
+                                             click_y);
+            break;
+        case MainPanel_ClimateLab:
+            /* Gauge interaction (_ProcClimateLab) unlifted:
+             * clicks are counted above, nothing else claimed. */
+            break;
+        case MainPanel_Populate:
+        case MainPanel_WorldDesign:
+        case MainPanel_Physics:
+        case MainPanel_AnimalGenome:
+        case MainPanel_PlantGenome:
+            changed = main_loop_dialog_click(self, panel, ev);
+            break;
+        case MainPanel_None:
+            break;
+    }
+    self->panel.last_click_action = action;
+    if (changed) {
+        ++self->panel.click_actions;
+        main_loop_panel_redraw_flag(self, self->panel.active, 1);
+    }
+    return changed;
+}
+
+static void main_loop_on_menu_event(MainLoop *self, const MenuEvent *ev) {
+    ++self->stats.menu_events;
+    if (self->modal.open) { /* owner window disabled by modal */
+        ++self->modal.blocked_inputs;
+        return;
+    }
+    if (self->hooks.menu_action.fn)
+        self->hooks.menu_action.fn(self->hooks.menu_action.ctx, ev);
+    switch (ev->action) {
+        case MenuAction_TutorMenu:
+            /* _TutorMenu 11:0x0bb8 (gates on menu_installed). */
+            Tutor_tutor_menu(&self->tutor, (char)ev->menu_byte,
+                             MainLoop_now_ticks(self));
+            break;
+        case MenuAction_Evaluation:
+            /* _ProcMenu case 0x43 producer 0x4cd, then
+             * _OpenEvaluation. */
+            MainLoop_tutor_response(self, 0x4cd, 0x96);
+            MainLoop_open_panel(self, MainPanel_CensusEvaluation);
+            break;
+        case MenuAction_ShowPhenotype:
+            /* _ProcMenu case 0x42 producer 0x4d6; phenotype
+             * hilites an orgot (engine dialog branch keys on
+             * it). */
+            self->sim->gHiliteOrgot = 1;
+            MainLoop_tutor_response(self, 0x4d6, 0x96);
+            break;
+        case MenuAction_PauseToggle:
+        case MenuAction_Speed1:
+        case MenuAction_Speed2:
+        case MenuAction_Speed3:
+        case MenuAction_Speed4:
+            MainLoop_refresh_menu_marks(self);
+            break;
+        case MenuAction_SaveGame:
+            if (self->hooks.save_game.fn)
+                self->hooks.save_game.fn(self->hooks.save_game.ctx,
+                                         ev->save_as);
+            break;
+        case MenuAction_DoCommand:
+        case MenuAction_SubmenuCommand:
+            if (ev->do_command_id >= 0) {
+                MainLoop_do_command(self, ev->do_command_id);
+            } else {
+                /* -1: no _DoCommand route; -2: world-building
+                 * dialog (unlifted). */
+                ++self->stats.do_commands_unrouted;
+                if (self->hooks.do_command_unrouted.fn)
+                    self->hooks.do_command_unrouted.fn(
+                        self->hooks.do_command_unrouted.ctx,
+                        ev->do_command_id);
+            }
+            break;
+        case MenuAction_EditWindow:
+            /* _OpenEditWindow producers 0x508/0x525. */
+            MainLoop_tutor_response(self, 0x508, 0x96);
+            MainLoop_tutor_response(self, 0x525, 0x96);
+            MainLoop_close_panel(self);
+            if (self->input)
+                GameInputHandler_set_active_kind(
+                    self->input, UiWindowKind_Edit, true);
+            main_loop_open_window(self, window_id(UiWindowKind_Edit));
+            break;
+        case MenuAction_MapWindow:
+            /* _OpenMapWindow producers. */
+            MainLoop_tutor_response(self, 0x50e, 0x96);
+            MainLoop_tutor_response(self, 0x53e, 0x96);
+            MainLoop_tutor_response(self, 0x54e, 0x96);
+            MainLoop_tutor_response(self, 0x4f2, 0x96);
+            MainLoop_close_panel(self);
+            if (self->input)
+                GameInputHandler_set_active_kind(
+                    self->input, UiWindowKind_Map, true);
+            main_loop_open_window(self, window_id(UiWindowKind_Map));
+            break;
+        case MenuAction_ClimateLab:
+            MainLoop_open_panel(self, MainPanel_ClimateLab);
+            break;
+        case MenuAction_BiologyLab:
+            MainLoop_open_panel(self, MainPanel_BioLab);
+            break;
+        case MenuAction_CensusWindow: {
+            /* _ProcMenu case 0x49: _OpenCensusWindow(submenu, 0)
+             * -- the popup index selects the census window
+             * (1 Diversity .. 7 Population).  submenu 0 (direct
+             * byte / ribbon) keeps the graph fallback. */
+            CensusWindowKind kind;
+            if (census_kind_for_menu_index(ev->submenu, &kind))
+                MainLoop_open_panel(
+                    self, MainPanel_from_census_kind(kind));
+            else
+                MainLoop_open_panel(self, MainPanel_CensusGraph);
+            break;
+        }
+        case MenuAction_Cleanup:
+            /* _ProcMenu case 8 (File > Quit / Ctrl+Q):
+             * _CheckSaveGame(0x7d7) at 6:0x4193, _CleanUp
+             * only on a nonzero result (sweep 2). */
+            MainLoop_show_save_prompt(
+                self, MainModalPending_SavePromptQuit);
+            break;
+        case MenuAction_NewScenario:
+            /* _ProcMenu case 3: _CheckSaveGame(0x7d8) at
+             * 6:0x4117, _SelectScenarioDialog on nonzero. */
+            MainLoop_show_save_prompt(
+                self, MainModalPending_SavePromptNewScenario);
+            break;
+        case MenuAction_SpeciesLabUndo:
+        case MenuAction_SpeciesLabCut:
+        case MenuAction_SpeciesLabCopy:
+        case MenuAction_SpeciesLabPaste:
+        case MenuAction_SpeciesLabClear: {
+            /* _ProcMenu cases 0x11/0x13..0x16: act only with
+             * SpeciesLab in front (_win_IsWinInFront 0xd00);
+             * cut is copy+clear.  Session 15 performs the
+             * editor bodies instead of merely opening the
+             * panel (the session-10 behaviour). */
+            if (self->panel.active != MainPanel_SpeciesLab ||
+                !self->panel.lab_editor_loaded) {
+                ++self->panel.lab_ignored_clicks;
+                break;
+            }
+            SpeciesLabEditor *editor = &self->panel.lab_editor;
+            bool done = false;
+            PanelAction action = PanelAction_None;
+            switch (ev->action) {
+                case MenuAction_SpeciesLabUndo:
+                    done = species_lab_editor_undo(
+                        editor, self->panel.lab_hooks.tiles);
+                    if (done) {
+                        ++self->panel.lab_commits;
+                        main_loop_lab_edited(self);
+                    }
+                    action = PanelAction_LabUndo;
+                    break;
+                case MenuAction_SpeciesLabCopy:
+                    species_lab_editor_copy(editor);
+                    done = true;
+                    action = PanelAction_LabCopy;
+                    break;
+                case MenuAction_SpeciesLabCut:
+                    species_lab_editor_copy(editor);
+                    species_lab_editor_clear(editor);
+                    done = main_loop_lab_commit(self);
+                    action = PanelAction_LabCut;
+                    break;
+                case MenuAction_SpeciesLabPaste:
+                    done = species_lab_editor_paste(editor) &&
+                           main_loop_lab_commit(self);
+                    action = PanelAction_LabPaste;
+                    break;
+                default: /* Clear */
+                    species_lab_editor_clear(editor);
+                    done = main_loop_lab_commit(self);
+                    action = PanelAction_LabClear;
+                    break;
+            }
+            if (done) {
+                ++self->panel.lab_menu_edits;
+                self->panel.last_click_action = action;
+                main_loop_panel_redraw_flag(self, self->panel.active,
+                                            1);
+            }
+            break;
+        }
+        case MenuAction_ShowVariables:
+            main_loop_open_window(self,
+                                  window_id(UiWindowKind_ShowVariables));
+            break;
+        default:
+            break; /* observer hook above is the route */
+    }
+}

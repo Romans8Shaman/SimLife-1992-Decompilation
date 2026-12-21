@@ -1,0 +1,4008 @@
+// See world.h and notes/world_loading.md (evidence vs hypothesis).
+#include "world.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+
+#include "daily.h"
+#include "genome.h"  // genome_store_icon_common_color (sweep 2)
+#include "engine.h"
+#include "engine_loops.h"
+#include "sim_init.h"
+#include "sim_one.h"  // get_the_real_weight (soil/climate)
+#include "sim_two.h"  // change_season (_ChangeSeason 3:0x2338)
+
+/* ---- lifecycle ---- */
+void WingalfSummary_init(WingalfSummary *self) {
+    memset(self, 0, sizeof *self);
+}
+void WingalfSummary_free(WingalfSummary *self) {
+    WingalfSummary_init(self);
+}
+void WorldSummary_init(WorldSummary *self) {
+    memset(self, 0, sizeof *self);
+    sl_string_init(&self->world_name);
+    sl_string_init(&self->source_path);
+}
+void WorldSummary_free(WorldSummary *self) {
+    sl_string_free(&self->world_name);
+    sl_string_free(&self->source_path);
+    WorldSummary_init(self);
+}
+void WorldSummary_copy(WorldSummary *dst, const WorldSummary *src) {
+    WorldSummary tmp;
+    WorldSummary_init(&tmp);
+    tmp = *src;
+    sl_string_init(&tmp.world_name);
+    sl_string_assign_n(&tmp.world_name, sl_string_cstr(&src->world_name),
+                       src->world_name.size);
+    sl_string_init(&tmp.source_path);
+    sl_string_assign_n(&tmp.source_path, sl_string_cstr(&src->source_path),
+                       src->source_path.size);
+    WorldSummary_free(dst);
+    *dst = tmp;
+}
+void LoadOptions_init(LoadOptions *self) {
+    memset(self, 0, sizeof *self);
+    self->load_wingalf = true;
+}
+void LoadOptions_free(LoadOptions *self) { LoadOptions_init(self); }
+
+static void species_vec_clear_free(SpeciesRecordVec *v) {
+    size_t i;
+    for (i = 0; i < v->size; ++i) SpeciesRecord_free(&v->data[i]);
+    free(v->data);
+    SL_VEC_INIT(*v);
+}
+static void member_vec_clear_free(MemberRecordVec *v) {
+    size_t i;
+    for (i = 0; i < v->size; ++i) MemberRecord_free(&v->data[i]);
+    free(v->data);
+    SL_VEC_INIT(*v);
+}
+static void species_vec_copy(SpeciesRecordVec *dst,
+                             const SpeciesRecordVec *src) {
+    size_t i;
+    species_vec_clear_free(dst);
+    SL_VEC_RESERVE(*dst, src->size);
+    for (i = 0; i < src->size; ++i) {
+        SpeciesRecord tmp;
+        SpeciesRecord_init(&tmp);
+        SpeciesRecord_copy(&tmp, &src->data[i]);
+        SL_VEC_PUSH(*dst, tmp);
+    }
+}
+static void member_vec_copy(MemberRecordVec *dst,
+                            const MemberRecordVec *src) {
+    size_t i;
+    member_vec_clear_free(dst);
+    SL_VEC_RESERVE(*dst, src->size);
+    for (i = 0; i < src->size; ++i) {
+        MemberRecord tmp;
+        MemberRecord_init(&tmp);
+        MemberRecord_copy(&tmp, &src->data[i]);
+        SL_VEC_PUSH(*dst, tmp);
+    }
+}
+
+void World_init(World *self) {
+    int i;
+    memset(self, 0, sizeof *self);
+    SimState_init(&self->state);
+    SimRng_init(&self->rng);
+    for (i = 0; i < kLayerCount; ++i) sl_bytes_init(&self->layers[i]);
+    sl_string_init(&self->world_name);
+    sl_string_init(&self->source_path);
+    sl_bytes_init(&self->bio_raw);
+    BioGameState_init(&self->bio);
+    LifFile_init(&self->lif_base);
+    WingalfSummary_init(&self->wingalf.value);
+    WeatherFactors_init(&self->weather);
+    EngineLoopState_init(&self->loop_state);
+    sl_bytes_init(&self->leaf_proto_inner);
+    sl_bytes_init(&self->zoo_proto_inner);
+    sl_bytes_init(&self->plant_member_model);
+    sl_bytes_init(&self->animal_member_model);
+    sl_bytes_init(&self->animal_inner_model);
+    sl_bytes_init(&self->plant_pollen);
+    sl_bytes_init(&self->animal_pollen);
+    sl_bytes_init(&self->animal_fathers);
+    sl_bytes_init(&self->species_tile_bank);
+    DailyPresentationLog_init(&self->presentation);
+    self->last_animal_start_species = -1;
+}
+void World_free(World *self) {
+    int i;
+    for (i = 0; i < kLayerCount; ++i) sl_bytes_free(&self->layers[i]);
+    species_vec_clear_free(&self->plant_records);
+    species_vec_clear_free(&self->animal_records);
+    member_vec_clear_free(&self->plant_members);
+    member_vec_clear_free(&self->animal_members);
+    sl_string_free(&self->world_name);
+    sl_string_free(&self->source_path);
+    sl_bytes_free(&self->bio_raw);
+    LifFile_free(&self->lif_base);
+    SL_VEC_FREE(self->leaf_protos);
+    SL_VEC_FREE(self->zoo_protos);
+    sl_bytes_free(&self->leaf_proto_inner);
+    sl_bytes_free(&self->zoo_proto_inner);
+    sl_bytes_free(&self->plant_member_model);
+    sl_bytes_free(&self->animal_member_model);
+    sl_bytes_free(&self->animal_inner_model);
+    SL_VEC_FREE(self->plant_member_species);
+    SL_VEC_FREE(self->plant_member_cell);
+    SL_VEC_FREE(self->animal_member_species);
+    sl_bytes_free(&self->plant_pollen);
+    sl_bytes_free(&self->animal_pollen);
+    sl_bytes_free(&self->animal_fathers);
+    SL_VEC_FREE(self->plant_has_pollen);
+    SL_VEC_FREE(self->animal_has_pollen);
+    SL_VEC_FREE(self->animal_has_fathers);
+    SL_VEC_FREE(self->animal_cell_index);
+    CensusBufferRegistry_free(&self->census_buffers);
+    sl_bytes_free(&self->species_tile_bank);
+    /* data_log_file is borrowed: never closed here; the
+     * World_init below clears the pointer. */
+    /* state/rng/bio/weather/loop_state/wingalf are plain structs
+     * with init only in the converted headers; re-init below. */
+    World_init(self);
+}
+void World_copy(World *dst, const World *src) {
+    World tmp;
+    int i;
+    World_init(&tmp);
+    tmp = *src;
+    for (i = 0; i < kLayerCount; ++i) {
+        sl_bytes_init(&tmp.layers[i]);
+        sl_bytes_assign(&tmp.layers[i], &src->layers[i]);
+    }
+    SL_VEC_INIT(tmp.plant_records);
+    species_vec_copy(&tmp.plant_records, &src->plant_records);
+    SL_VEC_INIT(tmp.animal_records);
+    species_vec_copy(&tmp.animal_records, &src->animal_records);
+    SL_VEC_INIT(tmp.plant_members);
+    member_vec_copy(&tmp.plant_members, &src->plant_members);
+    SL_VEC_INIT(tmp.animal_members);
+    member_vec_copy(&tmp.animal_members, &src->animal_members);
+    sl_string_init(&tmp.world_name);
+    sl_string_assign_n(&tmp.world_name, sl_string_cstr(&src->world_name),
+                       src->world_name.size);
+    sl_string_init(&tmp.source_path);
+    sl_string_assign_n(&tmp.source_path, sl_string_cstr(&src->source_path),
+                       src->source_path.size);
+    sl_bytes_init(&tmp.bio_raw);
+    sl_bytes_assign(&tmp.bio_raw, &src->bio_raw);
+    LifFile_init(&tmp.lif_base);
+    LifFile_copy(&tmp.lif_base, &src->lif_base);
+    SL_VEC_INIT(tmp.leaf_protos);
+    SL_VEC_ASSIGN(tmp.leaf_protos, src->leaf_protos);
+    SL_VEC_INIT(tmp.zoo_protos);
+    SL_VEC_ASSIGN(tmp.zoo_protos, src->zoo_protos);
+    sl_bytes_init(&tmp.leaf_proto_inner);
+    sl_bytes_assign(&tmp.leaf_proto_inner, &src->leaf_proto_inner);
+    sl_bytes_init(&tmp.zoo_proto_inner);
+    sl_bytes_assign(&tmp.zoo_proto_inner, &src->zoo_proto_inner);
+    sl_bytes_init(&tmp.plant_member_model);
+    sl_bytes_assign(&tmp.plant_member_model, &src->plant_member_model);
+    sl_bytes_init(&tmp.animal_member_model);
+    sl_bytes_assign(&tmp.animal_member_model, &src->animal_member_model);
+    sl_bytes_init(&tmp.animal_inner_model);
+    sl_bytes_assign(&tmp.animal_inner_model, &src->animal_inner_model);
+    SL_VEC_INIT(tmp.plant_member_species);
+    SL_VEC_ASSIGN(tmp.plant_member_species, src->plant_member_species);
+    SL_VEC_INIT(tmp.plant_member_cell);
+    SL_VEC_ASSIGN(tmp.plant_member_cell, src->plant_member_cell);
+    SL_VEC_INIT(tmp.animal_member_species);
+    SL_VEC_ASSIGN(tmp.animal_member_species, src->animal_member_species);
+    sl_bytes_init(&tmp.plant_pollen);
+    sl_bytes_assign(&tmp.plant_pollen, &src->plant_pollen);
+    sl_bytes_init(&tmp.animal_pollen);
+    sl_bytes_assign(&tmp.animal_pollen, &src->animal_pollen);
+    sl_bytes_init(&tmp.animal_fathers);
+    sl_bytes_assign(&tmp.animal_fathers, &src->animal_fathers);
+    SL_VEC_INIT(tmp.plant_has_pollen);
+    SL_VEC_ASSIGN(tmp.plant_has_pollen, src->plant_has_pollen);
+    SL_VEC_INIT(tmp.animal_has_pollen);
+    SL_VEC_ASSIGN(tmp.animal_has_pollen, src->animal_has_pollen);
+    SL_VEC_INIT(tmp.animal_has_fathers);
+    SL_VEC_ASSIGN(tmp.animal_has_fathers, src->animal_has_fathers);
+    SL_VEC_INIT(tmp.animal_cell_index);
+    SL_VEC_ASSIGN(tmp.animal_cell_index, src->animal_cell_index);
+    sl_bytes_init(&tmp.species_tile_bank);
+    sl_bytes_assign(&tmp.species_tile_bank, &src->species_tile_bank);
+    /* presentation/counters/diversity/evaluation/data-log fields
+     * are plain values (data_log_file borrowed, shared) and rode
+     * along in tmp = *src above. */
+    CensusBufferRegistry_init(&tmp.census_buffers);
+    for (i = 0; i < 32; ++i) {
+        if (src->census_buffers.zoo[i]) {
+            tmp.census_buffers.zoo[i] =
+                (CensusStatsBuffer *)sl_calloc(
+                    1, sizeof(CensusStatsBuffer));
+            *tmp.census_buffers.zoo[i] = *src->census_buffers.zoo[i];
+            tmp.census_buffers.zoo_proto[i] =
+                i < (int)tmp.zoo_protos.size
+                    ? tmp.zoo_protos.data[i].bytes : NULL;
+        }
+        if (src->census_buffers.leaf[i]) {
+            tmp.census_buffers.leaf[i] =
+                (CensusStatsBuffer *)sl_calloc(
+                    1, sizeof(CensusStatsBuffer));
+            *tmp.census_buffers.leaf[i] =
+                *src->census_buffers.leaf[i];
+            tmp.census_buffers.leaf_proto[i] =
+                i < (int)tmp.leaf_protos.size
+                    ? tmp.leaf_protos.data[i].bytes : NULL;
+        }
+    }
+    World_free(dst);
+    *dst = tmp;
+}
+void World_move(World *dst, World *src) {
+    World_free(dst);
+    *dst = *src;
+    World_init(src);
+}
+SlBytes *World_layer(World *self, Layer l) {
+    return &self->layers[(size_t)l];
+}
+const SlBytes *World_layer_const(const World *self, Layer l) {
+    return &self->layers[(size_t)l];
+}
+int32_t World_num_cells(const World *self) {
+    const int64_t n = (int64_t)self->rows * self->cols;
+    return n > 2147483647LL ? 2147483647 : (int32_t)n;
+}
+
+/* ---- small helpers ---- */
+static bool fail(SlString *error, const char *msg) {
+    if (error) sl_string_assign(error, msg);
+    return false;
+}
+static bool fail_cat(SlString *error, const char *a, const char *b,
+                     const char *c) {
+    if (error) {
+        sl_string_assign(error, a);
+        if (b) sl_string_append(error, b);
+        if (c) sl_string_append(error, c);
+    }
+    return false;
+}
+static void bytes_assign_fill(SlBytes *b, size_t n, uint8_t v) {
+    sl_bytes_clear(b);
+    sl_bytes_resize(b, n);
+    if (n) memset(b->data, v, n);
+}
+
+static bool path_is_regular_file(const char *path);
+static bool read_file_bytes(const char *path, SlBytes *out,
+                            SlString *error) {
+    /* Hunt 5: shipped data is regular files only (a directory
+     * or special file must not become a giant resize);
+     * sl_read_file caps the read and routes virtual disc-image
+     * paths (sliso:) to the ISO9660 reader. */
+    if (!path_is_regular_file(path))
+        return fail_cat(error, "not a regular file: ", path, NULL);
+    if (!sl_read_file(path, out))
+        return fail_cat(error, "cannot read file: ", path, NULL);
+    return true;
+}
+
+static uint16_t le16(const uint8_t *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+static uint32_t le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t be16_at(const SlBytes *raw, size_t off) {
+    if (off + 1 >= raw->size) return 0;
+    return (uint16_t)((raw->data[off] << 8) | raw->data[off + 1]);
+}
+static uint8_t byte_at(const SlBytes *raw, size_t off) {
+    return off < raw->size ? raw->data[off] : 0;
+}
+static void put_word(uint8_t *p, size_t off, uint16_t v) {
+    p[off] = (uint8_t)v;
+    p[off + 1] = (uint8_t)(v >> 8);
+}
+static void put_dword(uint8_t *p, size_t off, uint32_t v) {
+    put_word(p, off, (uint16_t)v);
+    put_word(p, off + 2, (uint16_t)(v >> 16));
+}
+static long world_animal_index(const World *w, const uint8_t *member) {
+    const uint8_t *base = w->animal_member_model.data;
+    if (!member || w->animal_member_model.size == 0 || member < base ||
+        member >= base + w->animal_member_model.size)
+        return -1;
+    return (long)((size_t)(member - base) / 0x26u);
+}
+static long world_plant_index(const World *w, const uint8_t *member) {
+    const uint8_t *base = w->plant_member_model.data;
+    if (!member || w->plant_member_model.size == 0 || member < base ||
+        member >= base + w->plant_member_model.size)
+        return -1;
+    return (long)((size_t)(member - base) / 0x26u);
+}
+static void noop_void(void *ctx) { (void)ctx; }
+static void noop_member(void *ctx, uint8_t *m) { (void)ctx; (void)m; }
+static void noop_frame_dirty(void *ctx, int32_t col, int32_t row) {
+    (void)ctx; (void)col; (void)row;
+}
+/* Session 13 presentation adoption: engine song/SFX/dialog
+ * hooks record into World.presentation in the daily code
+ * spaces (song index+1, SFX id-10006 -- birth -5, kill -4,
+ * plague-spread 0) for main's consumer; no sim/RNG effect.
+ * ctx is the World.  Hilite-death dialog has no code in the
+ * hook signature: last_disaster_dialog -2 sentinel. */
+static void pres_engine_begin_song(void *ctx, int16_t song_index,
+                                   int16_t volume) {
+    World *w = (World *)ctx;
+    (void)volume; /* dead arg in the original */
+    if (!w) return;
+    w->presentation.songs_begun++;
+    w->presentation.last_song = (int16_t)(song_index + 1);
+}
+static void pres_engine_play_sound(void *ctx, LoopSound sound) {
+    World *w = (World *)ctx;
+    if (!w) return;
+    w->presentation.sounds_played++;
+    w->presentation.last_sound = (int16_t)((int)sound - 10006);
+}
+static void pres_engine_dialog(void *ctx) {
+    World *w = (World *)ctx;
+    if (!w) return;
+    w->presentation.disaster_dialogs++;
+    w->presentation.last_disaster_dialog = -2;
+}
+static void pres_engine_service_song(void *ctx) {
+    World *w = (World *)ctx;
+    if (w) w->presentation.service_songs++;
+}
+static void noop_dump(void *ctx, uint8_t *species, uint8_t *member) {
+    (void)ctx; (void)species; (void)member;
+}
+
+// SIMINIT order (evidence in notes/world_loading.md):
+//   1. zeroed SimState (seg-14 BSS semantics),
+//   2. _InitGlobals (which internally runs the table builders,
+//      _InitSomeCommonStuff, inlined _InitSim/laws-of-physics,
+//      _SetDifficulty, _MakePhysicsConsistent with no seasonal hooks),
+//   3. deterministic re-seed (the original seeds from time in
+//      _InitGlobals, then _gLoadGameFile re-seeds from the .LIF),
+//   4. overlay grid/species/population counts from the loaded data,
+//   5. _MakePhysicsConsistent again, now with gNumCells set and the
+//      seasonal hooks wired to the lifted helpers (step 2 ran with
+//      gNumCells == 0 and no hooks, so derived maxima/factors were 0).
+// The BioGameRec physics/time fields are NOT decoded yet
+// (_gCvtBioGameRecToGameState is not lifted), so step 4 does not
+// restore saved physics exponents, day, or season: SIMINIT defaults
+// stand.  That is the main fidelity gap of this backbone.
+// --- Engine model construction (session 5) ---------------------------
+// Member file-record decoding verified against _gLoadOnePlant /
+// _gLoadOneAnimal and validated on all six shipped worlds (every
+// plant/animal member matches its cell-layer presence and species at
+// the decoded x/y).  Animal y is file byte +7 (the low byte of the
+// byte-swapped BE u16 at +6), correcting the earlier record_layouts
+// wording; see notes/engine_wiring.md.
+
+// Common member body: file +4..+27 -> member words, +28..37 gene
+// head -> member +0x1c.  Returns the alive/stage byte.
+static uint8_t decode_member_common(const MemberRecord *m,
+                                    uint8_t *member) {
+    int i;
+    put_word(member, 0x0a, be16_at(&m->raw, 14));
+    put_word(member, 0x0c, be16_at(&m->raw, 16));
+    put_word(member, 0x0e, be16_at(&m->raw, 18));
+    put_word(member, 0x10, be16_at(&m->raw, 20));
+    put_word(member, 0x12, be16_at(&m->raw, 22));
+    put_word(member, 0x14, be16_at(&m->raw, 24));
+    put_word(member, 0x16, be16_at(&m->raw, 26));
+    put_dword(member, 4,
+              ((uint32_t)be16_at(&m->raw, 8) << 16) |
+                  be16_at(&m->raw, 10));
+    member[8] = byte_at(&m->raw, 12);
+    member[9] = byte_at(&m->raw, 13);
+    for (i = 0; i < 10; ++i)
+        member[0x1c + i] = byte_at(&m->raw, 28 + (size_t)i);
+    return member[8];
+}
+
+static void build_proto(const SpeciesRecord *rec, size_t index,
+                        Proto1012 *proto, uint8_t color_flag) {
+    uint8_t *p = proto->bytes;
+    size_t name_len, i;
+    memset(p, 0, 1012);
+    for (i = 0; i < 10; ++i) p[0x44 + i] = byte_at(&rec->raw, i);
+    p[0x3f3] = byte_at(&rec->raw, 9);
+    // Pascal name at +10 -> C string at proto+0x0c.
+    name_len = byte_at(&rec->raw, 10);
+    if (name_len > 15) name_len = 15;  /* 7:0x202c: no 14 cap */
+    for (i = 0; i < name_len; ++i)
+        p[0x0c + i] = byte_at(&rec->raw, 11 + i);
+    put_word(p, 0x146, be16_at(&rec->raw, 26));
+    put_word(p, 0x3e6, be16_at(&rec->raw, 28));
+    put_word(p, 0x3e4, be16_at(&rec->raw, 30));
+    // Derived bytes (notes/record_layouts.md): record +32..39 do
+    // NOT map linearly; +33 (127) is the GA threshold at +0x3ec and
+    // +35 (mode 31) the genome-distance threshold at +0x3ed.
+    p[0x3e9] = byte_at(&rec->raw, 32);
+    p[0x3ec] = byte_at(&rec->raw, 33);
+    /* Colour bytes: _gCopySpeciesFileRec2Species (7:0x20d2)
+     * remaps record +34/+36 through the seg14:0x200 table when
+     * the MacBinary colour flag (header +74, copied to a global
+     * by the loader) is 0, copies verbatim otherwise.  The port
+     * copied verbatim unconditionally until session 11, so each
+     * save (which applies the inverse-ish seg14:0x1f0 save table
+     * in update_species_record_from_proto) shifted species
+     * colours one step per save->reload cycle.  Table bytes read
+     * from seg14 initial data (notes/record_layouts.md,
+     * session10_tiles.md); save[load[x]] == x except x=4 -> 0
+     * and x=14 -> 13 (lossy duplicates in both tables, original
+     * behaviour).  Note session10_tiles.md associates record
+     * colours with _convertColorTable 14:0x302 (index 0 = 15);
+     * the 7:0x2103 disassembly reads offset 0x200, whose index 0
+     * is 13, and 13 is what makes the pair near-inverse. */
+    if (color_flag == 0) {
+        static const uint8_t kLoadPalette[16] = {
+            13, 11, 9, 1, 13, 5, 4, 12, 10, 2, 3, 6, 8, 7, 7, 0};
+        uint8_t pair = byte_at(&rec->raw, 36);
+        p[0x3ea] = kLoadPalette[byte_at(&rec->raw, 34) & 0x0f];
+        p[0x3eb] = (uint8_t)(
+            (kLoadPalette[(pair >> 4) & 0x0f] << 4) |
+            kLoadPalette[pair & 0x0f]);
+    } else {
+        p[0x3ea] = byte_at(&rec->raw, 34);
+        p[0x3eb] = byte_at(&rec->raw, 36);
+    }
+    p[0x3ed] = byte_at(&rec->raw, 35);
+    p[0x3f0] = byte_at(&rec->raw, 37);
+    p[0x3f1] = byte_at(&rec->raw, 38);
+    p[0x3f2] = byte_at(&rec->raw, 39);
+    p[0x3e8] = (uint8_t)index;
+}
+
+static void note_member(I32Vec *slots, I32Vec *next_id, size_t sp,
+                        const uint8_t *member) {
+    (void)member;
+    if (sp >= slots->size) return;
+    slots->data[sp] += 1;
+    /* Sweep 2 (trajectory-changing): loaded next-ID is the
+     * loaded member count, not max-ID+1.  _gCopySpeciesFileRec
+     * 2Species zeroes proto+0x1c (7:0x206b), then _gLoadOnePlant
+     * (7:0x4d82) / _gLoadOneAnimal (7:0x50b3) increment it once
+     * per loaded member (wrap 0xffffffff -> 1, unreachable from
+     * a count).  Member IDs in the file are preserved as-is, so
+     * the first post-load birth can duplicate an existing ID --
+     * original behaviour, preserved.  ID is not used for
+     * identity anywhere in the port (hash/save/dump only), so
+     * no uniqueness invariant is load-bearing. */
+    next_id->data[sp] = slots->data[sp];
+}
+
+/* Stable merge sort of animal order by species_index (was
+ * std::stable_sort with a capturing comparator). */
+static void stable_sort_order(size_t *order, size_t *tmp, size_t lo,
+                              size_t hi, const MemberRecordVec *members) {
+    size_t mid, i, j, k;
+    if (hi - lo < 2) return;
+    mid = lo + (hi - lo) / 2;
+    stable_sort_order(order, tmp, lo, mid, members);
+    stable_sort_order(order, tmp, mid, hi, members);
+    i = lo; j = mid; k = lo;
+    while (i < mid && j < hi) {
+        if (members->data[order[j]].species_index <
+            members->data[order[i]].species_index)
+            tmp[k++] = order[j++];
+        else
+            tmp[k++] = order[i++];
+    }
+    while (i < mid) tmp[k++] = order[i++];
+    while (j < hi) tmp[k++] = order[j++];
+    for (i = lo; i < hi; ++i) order[i] = tmp[i];
+}
+
+static void build_engine_model(World *w) {
+    const size_t np = w->plant_members.size;
+    const size_t na = w->animal_members.size;
+    I32Vec plant_slots, plant_next_id, animal_slots, animal_next_id;
+    size_t i, slot;
+    int g;
+    SL_VEC_RESIZE(w->leaf_protos, w->plant_records.size);
+    SL_VEC_RESIZE(w->zoo_protos, w->animal_records.size);
+    /* No .LIF base (synthetic world): no Mac file, so no remap. */
+    const uint8_t color_flag =
+        w->has_lif_base ? w->lif_base.header.color_flag : 1;
+    for (i = 0; i < w->plant_records.size; ++i)
+        build_proto(&w->plant_records.data[i], i,
+                    &w->leaf_protos.data[i], color_flag);
+    for (i = 0; i < w->animal_records.size; ++i)
+        build_proto(&w->animal_records.data[i], i,
+                    &w->zoo_protos.data[i], color_flag);
+
+    bytes_assign_fill(&w->leaf_proto_inner, w->plant_records.size * 58, 0);
+    bytes_assign_fill(&w->zoo_proto_inner, w->animal_records.size * 58, 0);
+    for (i = 0; i < w->animal_records.size; ++i)
+        for (g = 0; g < 24; ++g)
+            w->zoo_proto_inner.data[i * 58 + 0x1e + (size_t)g] =
+                byte_at(&w->animal_records.data[i].raw, 40 + (size_t)g);
+    // Proto capacity (+0) and next-ID counter (+0x1c) are not in
+    // the file records; capacity = slot count per species,
+    // next-ID = loaded member count (sweep 2, see note_member).
+    SL_VEC_INIT(plant_slots);
+    SL_VEC_RESIZE(plant_slots, w->plant_records.size);
+    SL_VEC_INIT(plant_next_id);
+    SL_VEC_RESIZE(plant_next_id, w->plant_records.size);
+    /* next-ID starts 0 (7:0x206b); note_member counts up. */
+    SL_VEC_INIT(animal_slots);
+    SL_VEC_RESIZE(animal_slots, w->animal_records.size);
+    SL_VEC_INIT(animal_next_id);
+    SL_VEC_RESIZE(animal_next_id, w->animal_records.size);
+    
+
+    bytes_assign_fill(&w->plant_member_model, np * 0x26, 0);
+    SL_VEC_RESIZE(w->plant_member_species, np);
+    SL_VEC_RESIZE(w->plant_member_cell, np);
+    bytes_assign_fill(&w->plant_pollen, np * 10, 0);
+    SL_VEC_CLEAR(w->plant_has_pollen);
+    SL_VEC_RESIZE(w->plant_has_pollen, np);
+    for (i = 0; i < np; ++i) {
+        const MemberRecord *m = &w->plant_members.data[i];
+        uint8_t *member = w->plant_member_model.data + i * 0x26;
+        uint8_t alive = decode_member_common(m, member);
+        int32_t x = be16_at(&m->raw, 4);
+        int32_t y = be16_at(&m->raw, 6);
+        note_member(&plant_slots, &plant_next_id, m->species_index, member);
+        w->plant_member_species.data[i] = m->species_index;
+        w->plant_member_cell.data[i] = y * w->cols + x;
+        if ((m->flags & 1) && m->pollen_offset + 10 <= m->raw.size) {
+            memcpy(w->plant_pollen.data + i * 10,
+                   m->raw.data + m->pollen_offset, 10);
+            w->plant_has_pollen.data[i] = 1;
+            put_dword(member, 0x18, 1);  // pollen marker
+        }
+        if (m->species_index < w->leaf_protos.size) {
+            uint8_t *proto = w->leaf_protos.data[m->species_index].bytes;
+            put_dword(proto, 4, species_population(proto) + 1);
+            if (alive & 0x10) {
+                uint32_t seeds = (uint32_t)proto[8] |
+                                 ((uint32_t)proto[9] << 8) |
+                                 ((uint32_t)proto[10] << 16) |
+                                 ((uint32_t)proto[11] << 24);
+                put_dword(proto, 8, seeds + 1);
+            }
+        }
+    }
+
+    // Animals grouped by species, stable within species (one
+    // MemberListNode per species in the original load).
+    {
+        size_t *order = (size_t *)sl_malloc(na * sizeof *order);
+        size_t *tmp = (size_t *)sl_malloc(na * sizeof *tmp);
+        for (i = 0; i < na; ++i) order[i] = i;
+        stable_sort_order(order, tmp, 0, na, &w->animal_members);
+        free(tmp);
+        bytes_assign_fill(&w->animal_member_model, na * 0x26, 0);
+        bytes_assign_fill(&w->animal_inner_model, na * 58, 0);
+        SL_VEC_RESIZE(w->animal_member_species, na);
+        bytes_assign_fill(&w->animal_pollen, na * 10, 0);
+        bytes_assign_fill(&w->animal_fathers, na * 34, 0);
+        SL_VEC_CLEAR(w->animal_has_pollen);
+        SL_VEC_RESIZE(w->animal_has_pollen, na);
+        SL_VEC_CLEAR(w->animal_has_fathers);
+        SL_VEC_RESIZE(w->animal_has_fathers, na);
+        for (slot = 0; slot < na; ++slot) {
+            const MemberRecord *m = &w->animal_members.data[order[slot]];
+            uint8_t *member = w->animal_member_model.data + slot * 0x26;
+            uint8_t *inner = w->animal_inner_model.data + slot * 58;
+            decode_member_common(m, member);
+            put_dword(member, 0, 1);  // inner-record marker
+            put_word(inner, 0, be16_at(&m->raw, 4));   // x
+            inner[2] = byte_at(&m->raw, 7);            // y (verified)
+            inner[3] = byte_at(&m->raw, 3);
+            for (g = 0; g < 24; ++g)
+                inner[0x1e + g] = byte_at(&m->raw, 38 + (size_t)g);
+            for (g = 0; g < 11; ++g)
+                put_word(inner, 4 + 2 * (size_t)g,
+                         be16_at(&m->raw, 62 + 2 * (size_t)g));
+            // inner+0x16 is one i32 (_ComputeGestGrowEnergy store), so
+            // in the file it is a BE i32 at +80, not two BE words:
+            // word-decoding swaps its halves (adult cost 646 became
+            // 646<<16, aborting every gestation).  Re-decode as i32.
+            put_dword(inner, 0x16,
+                      ((uint32_t)be16_at(&m->raw, 80) << 16) |
+                          be16_at(&m->raw, 82));
+            inner[0x36] = byte_at(&m->raw, 84);
+            inner[0x37] = byte_at(&m->raw, 85);
+            inner[0x38] = byte_at(&m->raw, 86);
+            inner[0x39] = byte_at(&m->raw, 87);
+            note_member(&animal_slots, &animal_next_id, m->species_index,
+                        member);
+            w->animal_member_species.data[slot] = m->species_index;
+            if ((m->flags & 2) && m->fathers_offset + 34 <= m->raw.size) {
+                memcpy(w->animal_fathers.data + slot * 34,
+                       m->raw.data + m->fathers_offset, 34);
+                w->animal_has_fathers.data[slot] = 1;
+                put_dword(inner, 0x1a, 1);  // fathers marker
+            }
+            if ((m->flags & 1) && m->pollen_offset + 10 <= m->raw.size) {
+                memcpy(w->animal_pollen.data + slot * 10,
+                       m->raw.data + m->pollen_offset, 10);
+                w->animal_has_pollen.data[slot] = 1;
+                put_dword(member, 0x18, 1);  // pollen marker
+            }
+            if (m->species_index < w->zoo_protos.size) {
+                uint8_t *proto = w->zoo_protos.data[m->species_index].bytes;
+                put_dword(proto, 4, species_population(proto) + 1);
+            }
+        }
+        free(order);
+    }
+    for (i = 0; i < w->leaf_protos.size; ++i) {
+        put_dword(w->leaf_protos.data[i].bytes, 0,
+                  (uint32_t)plant_slots.data[i]);
+        put_dword(w->leaf_protos.data[i].bytes, 0x1c,
+                  (uint32_t)plant_next_id.data[i]);
+    }
+    for (i = 0; i < w->zoo_protos.size; ++i) {
+        put_dword(w->zoo_protos.data[i].bytes, 0,
+                  (uint32_t)animal_slots.data[i]);
+        put_dword(w->zoo_protos.data[i].bytes, 0x1c,
+                  (uint32_t)animal_next_id.data[i]);
+    }
+    SL_VEC_FREE(plant_slots);
+    SL_VEC_FREE(plant_next_id);
+    SL_VEC_FREE(animal_slots);
+    SL_VEC_FREE(animal_next_id);
+    EngineLoopState_init(&w->loop_state);
+    w->loop_state.plant_population = (int32_t)np;
+    w->loop_state.animal_population = (int32_t)na;
+    w->loop_state.world_population = (int32_t)(np + na);
+}
+
+/* PhysicsHooks lambdas captured SimState by reference; ctx is the
+ * SimState pointer, alive for the make_physics_consistent call. */
+static int16_t physics_daylight(void *ctx) {
+    return get_percent_daylight_state((const SimState *)ctx);
+}
+static int16_t physics_rain_temp(void *ctx, int16_t var, int16_t peak) {
+    return get_rain_temp_factor_state((const SimState *)ctx, var, peak);
+}
+
+static void initialise(World *w, int32_t seed, const BioGameState *bio) {
+    SimState *s;
+    PhysicsHooks hooks;
+    SimState_init(&w->state);
+    init_globals(&w->state, &w->rng, NULL, NULL, NULL);
+    if (bio) apply_bio_game_state(bio, &w->state);
+
+    s = &w->state;
+    s->gNumCells = World_num_cells(w);
+    s->gNumPlantSpecies = (int16_t)w->plant_records.size;
+    s->gNumAnimalSpecies = (int16_t)w->animal_records.size;
+    // Population globals: member counts from the file (hypothesis --
+    // the original sums proto+4 live populations during load).
+    s->gPlantPopulation = (int32_t)w->plant_members.size;
+    s->gAnimalPopulation = (int32_t)w->animal_members.size;
+    s->gWorldPopulation = s->gPlantPopulation + s->gAnimalPopulation;
+
+    PhysicsHooks_init(&hooks);
+    hooks.get_percent_daylight.fn = physics_daylight;
+    hooks.get_percent_daylight.ctx = s;
+    hooks.get_rain_temp_factor.fn = physics_rain_temp;
+    hooks.get_rain_temp_factor.ctx = s;
+    make_physics_consistent(s, &hooks);
+    if (bio) do_day_calculation(s);
+    // Original seeds last (_SetQRandSeed after _gPostLoadRefresh).
+    SimRng_set_qrand_seed(&w->rng, seed);
+    SimRng_set_srand_seed(&w->rng, SimRng_get_qrand_seed(&w->rng));
+    build_engine_model(w);
+    // Weather factors at load; daily refresh in the Dawdle daily
+    // block.  No RNG is consumed unless a disaster is in progress.
+    get_new_weather(s, &w->rng, &w->weather);
+}
+
+/* ---- path helpers (was std::filesystem) ---- */
+/* UTF-8-safe via c_util wrappers (RC1: ANSI Win32/CRT calls
+ * mangled non-ASCII paths). */
+static bool path_is_regular_file(const char *path) {
+    return sl_path_is_regular_file(path);
+}
+static bool path_is_directory(const char *path) {
+    return sl_path_is_dir(path);
+}
+static void path_join_str(SlString *out, const char *dir, const char *name) {
+    size_t dl = strlen(dir);
+    sl_string_assign(out, dir);
+    if (dl > 0 && dir[dl - 1] != '/' && dir[dl - 1] != '\\')
+        sl_string_push(out, '/');
+    sl_string_append(out, name);
+}
+/* Extension (including dot) of the final component, or "" -- the
+ * std::filesystem::path::extension rules for our inputs. */
+static const char *path_extension(const char *path) {
+    const char *base = path;
+    const char *p;
+    const char *dot = NULL;
+    for (p = path; *p; ++p)
+        if (*p == '/' || *p == '\\') base = p + 1;
+    for (p = base; *p; ++p)
+        if (*p == '.') dot = p;
+    if (!dot || dot == base) return "";
+    return dot;
+}
+static bool has_lif_extension(const char *name) {
+    const char *e = path_extension(name);
+    const char *want = ".LIF";
+    size_t i;
+    if (strlen(e) != 4) return false;
+    for (i = 0; i < 4; ++i)
+        if (toupper((unsigned char)e[i]) != want[i]) return false;
+    return true;
+}
+typedef struct {
+    SlString *data;
+    size_t size, cap;
+} SlStringVec;
+static int cmp_slstring(const void *a, const void *b) {
+    return strcmp(sl_string_cstr((const SlString *)a),
+                  sl_string_cstr((const SlString *)b));
+}
+typedef struct {
+    SlStringVec *found;
+} LifListCtx;
+static void lif_list_cb(const char *name, bool is_dir, void *ctx_) {
+    LifListCtx *ctx = (LifListCtx *)ctx_;
+    SlString entry;
+    if (is_dir || !has_lif_extension(name)) return;
+    sl_string_init(&entry);
+    sl_string_assign(&entry, name);
+    SL_VEC_PUSH(*ctx->found, entry);
+}
+/* First .LIF filename (sorted by filename) in dir, appended to
+ * out_path; false if none / dir unreadable. */
+static bool find_first_lif(const char *dir, SlString *out_path) {
+    SlStringVec found;
+    size_t i;
+    bool ok = false;
+    SL_VEC_INIT(found);
+    if (sl_iso_is_virtual(dir)) {
+        LifListCtx ctx;
+        ctx.found = &found;
+        sl_iso_list(dir, lif_list_cb, &ctx);
+    } else
+#ifdef _WIN32
+    {
+        SlString pattern;
+        WIN32_FIND_DATAW fd = {0};
+        HANDLE h;
+        wchar_t *wpattern;
+        sl_string_init(&pattern);
+        path_join_str(&pattern, dir, "*");
+        wpattern = sl_utf8_to_wide(sl_string_cstr(&pattern));
+        sl_string_free(&pattern);
+        h = wpattern ? FindFirstFileW(wpattern, &fd)
+                     : INVALID_HANDLE_VALUE;
+        free(wpattern);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                SlString name;
+                sl_string_init(&name);
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                    sl_wide_to_utf8(fd.cFileName, &name) &&
+                    has_lif_extension(sl_string_cstr(&name))) {
+                    SL_VEC_PUSH(found, name);
+                } else {
+                    sl_string_free(&name);
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+#else
+    {
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *entry;
+            while ((entry = readdir(d)) != NULL) {
+                SlString full;
+                if (!has_lif_extension(entry->d_name)) continue;
+                sl_string_init(&full);
+                path_join_str(&full, dir, entry->d_name);
+                if (path_is_regular_file(sl_string_cstr(&full))) {
+                    SlString name;
+                    sl_string_init(&name);
+                    sl_string_assign(&name, entry->d_name);
+                    SL_VEC_PUSH(found, name);
+                }
+                sl_string_free(&full);
+            }
+            closedir(d);
+        }
+    }
+#endif
+    if (found.size > 0) {
+        qsort(found.data, found.size, sizeof *found.data, cmp_slstring);
+        path_join_str(out_path, dir, sl_string_cstr(&found.data[0]));
+        ok = true;
+    }
+    for (i = 0; i < found.size; ++i) sl_string_free(&found.data[i]);
+    SL_VEC_FREE(found);
+    return ok;
+}
+/* Parent directory of path into out ("" if none), mirroring
+ * std::filesystem::path::parent_path for our inputs. */
+static void path_parent(SlString *out, const char *path) {
+    size_t len = strlen(path);
+    size_t i;
+    while (len > 1 && (path[len - 1] == '/' || path[len - 1] == '\\'))
+        --len;
+    for (i = len; i > 0; --i) {
+        if (path[i - 1] == '/' || path[i - 1] == '\\') {
+            sl_string_assign_n(out, path, i - 1);
+            return;
+        }
+    }
+    sl_string_clear(out);
+}
+
+bool make_empty_world(int32_t rows, int32_t cols, World *out,
+                      SlString *error, const LoadOptions *options) {
+    World w;
+    int i;
+    if (rows <= 0 || cols <= 0)
+        return fail(error, "world dimensions must be positive");
+    if ((int64_t)rows * cols > (1 << 20))
+        return fail(error, "world dimensions unreasonably large");
+    World_init(&w);
+    w.rows = rows;
+    w.cols = cols;
+    for (i = 0; i < kLayerCount; ++i)
+        bytes_assign_fill(&w.layers[i], (size_t)rows * (size_t)cols, 0);
+    initialise(&w, (options && options->seed.has) ? options->seed.value : 1,
+               NULL);
+    World_move(out, &w);
+    World_free(&w);
+    return true;
+}
+
+bool load_world_from_lif_bytes(const SlBytes *data, World *out,
+                               SlString *error,
+                               const LoadOptions *options) {
+    LifFile lif;
+    SlString parse_error;
+    World w;
+    size_t i;
+    bool has_bio;
+    LifFile_init(&lif);
+    sl_string_init(&parse_error);
+    if (!parse_lif_file(data, &lif, &parse_error)) {
+        bool r = fail_cat(error, "invalid .LIF file: ",
+                          sl_string_cstr(&parse_error), NULL);
+        sl_string_free(&parse_error);
+        LifFile_free(&lif);
+        return r;
+    }
+    sl_string_free(&parse_error);
+    if (lif.rows == 0 || lif.cols == 0) {
+        LifFile_free(&lif);
+        return fail(error, "invalid .LIF file: zero grid dimensions");
+    }
+    if ((int64_t)lif.rows * lif.cols > (1 << 20)) {
+        LifFile_free(&lif);
+        return fail(error, "invalid .LIF file: grid too large");
+    }
+    if (lif.plant_species > 32 || lif.animal_species > 32) {
+        LifFile_free(&lif);
+        return fail(error, "invalid .LIF file: species count > 32");
+    }
+    /* Session 19 hunt 2: member species must name a loaded
+     * species record, not merely be < 32, and member coordinates
+     * must lie inside the grid (plant x/y BE16 at +4/+6, animal
+     * x BE16 at +4 and y byte at +7, as decode_member_common /
+     * build_engine_model read them).  Corrupt saves violating
+     * either loaded and ticked with members attached to no proto
+     * / outside every layer; no valid save can contain them
+     * (the saver writes alive members grouped by live proto
+     * index at their grid cell). */
+    for (i = 0; i < lif.plant_member_records.size; ++i) {
+        const MemberRecord *m = &lif.plant_member_records.data[i];
+        if (m->species_index >= lif.plant_species) {
+            LifFile_free(&lif);
+            return fail(error,
+                        "invalid .LIF file: plant member species "
+                        ">= plant species count");
+        }
+        if (be16_at(&m->raw, 4) >= lif.cols ||
+            be16_at(&m->raw, 6) >= lif.rows) {
+            LifFile_free(&lif);
+            return fail(error,
+                        "invalid .LIF file: plant member outside grid");
+        }
+    }
+    for (i = 0; i < lif.animal_member_records.size; ++i) {
+        const MemberRecord *m = &lif.animal_member_records.data[i];
+        if (m->species_index >= lif.animal_species) {
+            LifFile_free(&lif);
+            return fail(error,
+                        "invalid .LIF file: animal member species "
+                        ">= animal species count");
+        }
+        if (be16_at(&m->raw, 4) >= lif.cols ||
+            byte_at(&m->raw, 7) >= lif.rows) {
+            LifFile_free(&lif);
+            return fail(error,
+                        "invalid .LIF file: animal member outside grid");
+        }
+    }
+
+    World_init(&w);
+    w.rows = lif.rows;
+    w.cols = lif.cols;
+    LifFile_copy(&w.lif_base, &lif);  // save base, before the moves below
+    w.has_lif_base = true;
+    for (i = 0; i < 5; ++i) {
+        sl_bytes_free(&w.layers[i]);
+        w.layers[i] = lif.layers[i];
+        sl_bytes_init(&lif.layers[i]);
+    }
+    species_vec_clear_free(&w.plant_records);
+    w.plant_records = lif.plant_records;
+    SL_VEC_INIT(lif.plant_records);
+    species_vec_clear_free(&w.animal_records);
+    w.animal_records = lif.animal_records;
+    SL_VEC_INIT(lif.animal_records);
+    member_vec_clear_free(&w.plant_members);
+    w.plant_members = lif.plant_member_records;
+    SL_VEC_INIT(lif.plant_member_records);
+    member_vec_clear_free(&w.animal_members);
+    w.animal_members = lif.animal_member_records;
+    SL_VEC_INIT(lif.animal_member_records);
+    sl_string_assign_n(&w.world_name, sl_string_cstr(&lif.world_name),
+                       lif.world_name.size);
+    w.lif_flags = lif.flags;
+    sl_bytes_free(&w.bio_raw);
+    w.bio_raw = lif.bio_raw;
+    sl_bytes_init(&lif.bio_raw);
+    has_bio = decode_bio_game_rec(w.bio_raw.data, w.bio_raw.size, &w.bio);
+    w.has_bio = has_bio;
+    initialise(&w,
+               (options && options->seed.has) ? options->seed.value
+                                              : (int32_t)lif.rng_seed,
+               has_bio ? &w.bio : NULL);
+    /* Session 19 hunt 2: mutant counters live in World fields,
+     * not SimState, so the bio converters never moved them and
+     * they reset to 0 across save/load.  The BioGameRec carries
+     * them (0x120/0x124); restore here, write back in
+     * World_save_lif. */
+    if (has_bio) {
+        w.leaf_mutant_num = w.bio.gLeafMutantNum;
+        w.meat_mutant_num = w.bio.gMeatMutantNum;
+    }
+    LifFile_free(&lif);
+    World_move(out, &w);
+    World_free(&w);
+    return true;
+}
+
+bool load_species_file(const char *path, SpeciesFile *out,
+                       SlString *error) {
+    SlBytes data;
+    SlString parse_error;
+    bool ok;
+    sl_bytes_init(&data);
+    if (!read_file_bytes(path, &data, error)) {
+        sl_bytes_free(&data);
+        return false;
+    }
+    sl_string_init(&parse_error);
+    ok = parse_species_file(&data, out, &parse_error);
+    if (!ok)
+        fail_cat(error, "invalid species file ", path, ": ");
+    if (!ok && error) sl_string_append(error, sl_string_cstr(&parse_error));
+    sl_string_free(&parse_error);
+    sl_bytes_free(&data);
+    return ok;
+}
+
+bool load_wingalf_summary(const char *dat_path, const char *ndx_path,
+                          WingalfSummary *out, SlString *error) {
+    SlBytes dat, ndx;
+    WingalfSummary sum;
+    uint32_t prev_key = 0;
+    uint32_t i;
+    static const uint32_t kMagic = 0x12345678u;
+    sl_bytes_init(&dat);
+    sl_bytes_init(&ndx);
+    if (!read_file_bytes(dat_path, &dat, error)) goto fail_out;
+    if (!read_file_bytes(ndx_path, &ndx, error)) goto fail_out;
+    if (dat.size < 14) {
+        fail_cat(error, "WINGALF.DAT shorter than 14-byte header: ",
+                 dat_path, NULL);
+        goto fail_out;
+    }
+    if (le32(dat.data) != kMagic) {
+        fail_cat(error, "WINGALF.DAT bad magic: ", dat_path, NULL);
+        goto fail_out;
+    }
+    WingalfSummary_init(&sum);
+    sum.record_count = le16(dat.data + 4);
+    sum.payload_bytes = le32(dat.data + 6);
+    if (le32(dat.data + 10) != 0) {
+        fail_cat(error, "WINGALF.DAT header tail nonzero: ", dat_path, NULL);
+        goto fail_out;
+    }
+    if (sum.payload_bytes != dat.size - 14) {
+        fail_cat(error, "WINGALF.DAT payload size != file size - 14: ",
+                 dat_path, NULL);
+        goto fail_out;
+    }
+    if (ndx.size < 20) {
+        fail_cat(error, "WINGALF.NDX shorter than 20-byte header: ",
+                 ndx_path, NULL);
+        goto fail_out;
+    }
+    if (le32(ndx.data) != sum.record_count) {
+        fail_cat(error, "WINGALF.NDX count != DAT count: ", ndx_path, NULL);
+        goto fail_out;
+    }
+    if (ndx.size != 20 + 8ull * sum.record_count) {
+        fail_cat(error, "WINGALF.NDX size != 20 + 8*count: ", ndx_path,
+                 NULL);
+        goto fail_out;
+    }
+
+    for (i = 0; i < sum.record_count; ++i) {
+        const uint8_t *e = ndx.data + 20 + 8ull * i;
+        const uint32_t offset = le32(e);
+        const uint16_t index = le16(e + 4);
+        const uint8_t type = e[6];
+        const uint8_t flags = e[7];
+        const uint32_t key = ((uint32_t)type << 16) | index;
+        const size_t pos = 14ull + offset;
+        uint16_t size;
+        char numbuf[32];
+        if (i > 0 && key < prev_key) {
+            snprintf(numbuf, sizeof numbuf, "%u", i);
+            fail_cat(error,
+                     "WINGALF.NDX not sorted by (type,index) at entry ",
+                     numbuf, NULL);
+            goto fail_out;
+        }
+        prev_key = key;
+        if (pos + 10 > dat.size || le32(dat.data + pos) != kMagic ||
+            le16(dat.data + pos + 4) != 0 ||
+            le16(dat.data + pos + 8) != 0) {
+            snprintf(numbuf, sizeof numbuf, "%u", i);
+            fail_cat(error, "WINGALF.DAT bad record header at entry ",
+                     numbuf, NULL);
+            goto fail_out;
+        }
+        size = le16(dat.data + pos + 6);
+        if (pos + 10 + size > dat.size) {
+            snprintf(numbuf, sizeof numbuf, "%u", i);
+            fail_cat(error, "WINGALF.DAT record overruns file at entry ",
+                     numbuf, NULL);
+            goto fail_out;
+        }
+        sum.by_type[type]++;
+        if (flags & 1) sum.packed_records++;
+    }
+    *out = sum;
+    sl_bytes_free(&dat);
+    sl_bytes_free(&ndx);
+    return true;
+fail_out:
+    sl_bytes_free(&dat);
+    sl_bytes_free(&ndx);
+    return false;
+}
+
+bool load_world(const char *path, World *out, SlString *error,
+                const LoadOptions *options) {
+    SlBytes data;
+    SlString lif_path;
+    bool load_wingalf = !options || options->load_wingalf;
+    if (path_is_regular_file(path)) {
+        sl_bytes_init(&data);
+        if (!read_file_bytes(path, &data, error)) {
+            sl_bytes_free(&data);
+            return false;
+        }
+        if (!load_world_from_lif_bytes(&data, out, error, options)) {
+            sl_bytes_free(&data);
+            return false;
+        }
+        sl_bytes_free(&data);
+        sl_string_assign(&out->source_path, path);
+        return true;
+    }
+    if (!path_is_directory(path))
+        return fail_cat(
+            error, "path is neither a .LIF file nor a data directory: ",
+            path, NULL);
+
+    // Find the first .LIF (sorted by filename) in the documented spots.
+    sl_string_init(&lif_path);
+    {
+        SlString dir;
+        int di;
+        sl_string_init(&dir);
+        for (di = 0; di < 3 && lif_path.size == 0; ++di) {
+            if (di == 0) {
+                sl_string_assign(&dir, path);
+            } else if (di == 1) {
+                sl_join_ci(path, "GAMES", &dir);
+            } else {
+                SlString simlife_dir;
+                sl_string_init(&simlife_dir);
+                sl_join_ci(path, "SIMLIFE", &simlife_dir);
+                sl_join_ci(sl_string_cstr(&simlife_dir), "GAMES",
+                           &dir);
+                sl_string_free(&simlife_dir);
+            }
+            if (!path_is_directory(sl_string_cstr(&dir))) continue;
+            find_first_lif(sl_string_cstr(&dir), &lif_path);
+        }
+        sl_string_free(&dir);
+    }
+    if (lif_path.size == 0) {
+        sl_string_free(&lif_path);
+        return fail_cat(error, "no .LIF file found under data directory: ",
+                        path, NULL);
+    }
+
+    sl_bytes_init(&data);
+    if (!read_file_bytes(sl_string_cstr(&lif_path), &data, error)) {
+        sl_bytes_free(&data);
+        sl_string_free(&lif_path);
+        return false;
+    }
+    if (!load_world_from_lif_bytes(&data, out, error, options)) {
+        sl_bytes_free(&data);
+        sl_string_free(&lif_path);
+        return false;
+    }
+    sl_bytes_free(&data);
+    sl_string_assign(&out->source_path, sl_string_cstr(&lif_path));
+
+    if (load_wingalf) {
+        SlString dir, dat, ndx, parent, grandparent;
+        int di;
+        sl_string_init(&dir);
+        sl_string_init(&dat);
+        sl_string_init(&ndx);
+        sl_string_init(&parent);
+        sl_string_init(&grandparent);
+        path_parent(&parent, sl_string_cstr(&lif_path));
+        path_parent(&grandparent, sl_string_cstr(&parent));
+        for (di = 0; di < 3; ++di) {
+            WingalfSummary sum;
+            bool dat_found, ndx_found;
+            if (di == 0) {
+                sl_string_assign(&dir, path);
+            } else if (di == 1) {
+                sl_join_ci(path, "SIMLIFE", &dir);
+            } else {
+                sl_string_assign(&dir, sl_string_cstr(&grandparent));
+            }
+            dat_found = sl_join_ci(sl_string_cstr(&dir),
+                                   "WINGALF.DAT", &dat) &&
+                        path_is_regular_file(
+                            sl_string_cstr(&dat));
+            ndx_found = sl_join_ci(sl_string_cstr(&dir),
+                                   "WINGALF.NDX", &ndx) &&
+                        path_is_regular_file(
+                            sl_string_cstr(&ndx));
+            if (!dat_found && !ndx_found) continue;
+            if (!dat_found || !ndx_found) {
+                fail_cat(error, "incomplete WINGALF pair in ",
+                         sl_string_cstr(&dir), " (need both .DAT and .NDX)");
+                sl_string_free(&dir);
+                sl_string_free(&dat);
+                sl_string_free(&ndx);
+                sl_string_free(&parent);
+                sl_string_free(&grandparent);
+                sl_string_free(&lif_path);
+                return false;
+            }
+            WingalfSummary_init(&sum);
+            if (!load_wingalf_summary(sl_string_cstr(&dat),
+                                      sl_string_cstr(&ndx), &sum, error)) {
+                sl_string_free(&dir);
+                sl_string_free(&dat);
+                sl_string_free(&ndx);
+                sl_string_free(&parent);
+                sl_string_free(&grandparent);
+                sl_string_free(&lif_path);
+                return false;
+            }
+            out->wingalf.has = true;
+            out->wingalf.value = sum;
+            break;
+        }
+        sl_string_free(&dir);
+        sl_string_free(&dat);
+        sl_string_free(&ndx);
+        sl_string_free(&parent);
+        sl_string_free(&grandparent);
+    }
+    sl_string_free(&lif_path);
+    return true;
+}
+
+size_t World_plant_alive(const World *self) {
+    size_t n = 0;
+    size_t i;
+    for (i = 0; i + 8 < self->plant_member_model.size; i += 0x26)
+        if (self->plant_member_model.data[i + 8] & 1) ++n;
+    return n;
+}
+size_t World_animal_alive(const World *self) {
+    size_t n = 0;
+    size_t i;
+    for (i = 0; i + 8 < self->animal_member_model.size; i += 0x26)
+        if (self->animal_member_model.data[i + 8] & 1) ++n;
+    return n;
+}
+
+// Session 8: _RecordHistory + _MakeSpeciesConsistent wiring,
+// shared by the daily kill hooks and the engine hooks.  History
+// gate byte DGROUP 0xb88 is set by _LoadGame after a successful
+// load (cleared during load), so recording is on iff has_bio.
+// Lambda captures become ctx = World* (alive for every call).
+static void history_record(void *ctx, uint8_t species, int16_t kind,
+                           int16_t event) {
+    World *w = (World *)ctx;
+    if (w->has_bio)
+        record_history(&w->bio, &w->state, true, species, kind, event,
+                       NULL);
+}
+static void history_make_consistent(void *ctx, uint8_t *species) {
+    World *w = (World *)ctx;
+    size_t i;
+    for (i = 0; i < w->zoo_protos.size; ++i)
+        if (w->zoo_protos.data[i].bytes == species) {
+            make_species_consistent(species,
+                                    w->zoo_proto_inner.data + i * 58);
+            return;
+        }
+    make_species_consistent(species, NULL);  // plant
+}
+static void wire_history_and_consistency(World *w, EngineLoopHooks *hooks) {
+    hooks->record_history.fn = history_record;
+    hooks->record_history.ctx = w;
+    hooks->make_species_consistent.fn = history_make_consistent;
+    hooks->make_species_consistent.ctx = w;
+}
+
+// Session 7: DailyWorldIO owner wiring the lifted daily/disaster/
+// soil/climate/autospeciate bodies (src/daily.c) to the World
+// model.  Non-movable: io callbacks take this owner as ctx; the
+// owner lives on the caller's stack for the whole daily/engine
+// call and callbacks are never retained past it.
+typedef struct {
+    World *w;
+    uint8_t **plant_ptrs;
+    size_t plant_ptrs_size;
+    DailyWorldIO io;
+} DailyIoOwner;
+
+static void DailyIoOwner_refresh_protos(DailyIoOwner *owner) {
+    World *w = owner->w;
+    size_t i;
+    memset(owner->io.zoo, 0, sizeof owner->io.zoo);
+    memset(owner->io.leaf, 0, sizeof owner->io.leaf);
+    for (i = 0; i < w->zoo_protos.size && i < 32; ++i)
+        owner->io.zoo[i] = w->zoo_protos.data[i].bytes;
+    for (i = 0; i < w->leaf_protos.size && i < 32; ++i)
+        owner->io.leaf[i] = w->leaf_protos.data[i].bytes;
+}
+static void DailyIoOwner_layers(DailyIoOwner *owner, CellLayers *out) {
+    World *w = owner->w;
+    int32_t n = World_num_cells(w);
+    CellLayers_init(out);
+    out->pres.p = World_layer(w, kCellHi1)->data;
+    out->pres.n = sl_min_sz(World_layer(w, kCellHi1)->size, (size_t)n);
+    out->cell_lo.p = World_layer(w, kCellLo)->data;
+    out->cell_lo.n = sl_min_sz(World_layer(w, kCellLo)->size, (size_t)n);
+    out->plant_cell.p = World_layer(w, kPlantCell)->data;
+    out->plant_cell.n =
+        sl_min_sz(World_layer(w, kPlantCell)->size, (size_t)n);
+    out->animal_cell.p = World_layer(w, kAnimalCell)->data;
+    out->animal_cell.n =
+        sl_min_sz(World_layer(w, kAnimalCell)->size, (size_t)n);
+    out->trail.p = World_layer(w, kTrailCell)->data;
+    out->trail.n = sl_min_sz(World_layer(w, kTrailCell)->size, (size_t)n);
+}
+static void DailyIoOwner_sync_populations(DailyIoOwner *owner) {
+    World *w = owner->w;
+    w->state.gPlantPopulation = w->loop_state.plant_population;
+    w->state.gAnimalPopulation = w->loop_state.animal_population;
+    w->state.gWorldPopulation = w->loop_state.world_population;
+}
+
+/* kill_hooks callbacks: ctx = DailyIoOwner*. */
+static void owner_forget_pollen(void *ctx, uint8_t *member) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    long pi = world_plant_index(w, member);
+    long ai;
+    if (pi >= 0) {
+        w->plant_has_pollen.data[(size_t)pi] = 0;
+        memset(member + 0x18, 0, 4);
+        return;
+    }
+    ai = world_animal_index(w, member);
+    if (ai >= 0) {
+        w->animal_has_pollen.data[(size_t)ai] = 0;
+        memset(member + 0x18, 0, 4);
+    }
+}
+static void owner_forget_fathers_member(void *ctx, uint8_t *member) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    long ai = world_animal_index(w, member);
+    if (ai < 0) return;
+    w->animal_has_fathers.data[(size_t)ai] = 0;
+    memset(w->animal_inner_model.data + (size_t)ai * 58 + 0x1a, 0, 4);
+}
+static uint8_t *owner_inner_of(void *ctx, uint8_t *member) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    long ai = world_animal_index(w, member);
+    return ai < 0 ? NULL : w->animal_inner_model.data + (size_t)ai * 58;
+}
+static void DailyIoOwner_kill_hooks(DailyIoOwner *owner,
+                                    EngineLoopHooks *hooks) {
+    EngineLoopHooks_init(hooks);
+    hooks->forget_pollen.fn = owner_forget_pollen;
+    hooks->forget_pollen.ctx = owner;
+    hooks->forget_fathers_member.fn = owner_forget_fathers_member;
+    hooks->forget_fathers_member.ctx = owner;
+    hooks->inner_of.fn = owner_inner_of;
+    hooks->inner_of.ctx = owner;
+    hooks->frame_dirty.fn = noop_frame_dirty;
+    hooks->frame_dirty.ctx = NULL;
+    wire_history_and_consistency(owner->w, hooks);
+    hooks->begin_song.fn = pres_engine_begin_song;
+    hooks->begin_song.ctx = owner->w;
+    hooks->pop_verification.fn = noop_void;
+    hooks->pop_verification.ctx = NULL;
+    hooks->forget_animal_stuff.fn = noop_member;
+    hooks->forget_animal_stuff.ctx = NULL;
+    hooks->unhilite_orgot.fn = noop_void;
+    hooks->unhilite_orgot.ctx = NULL;
+    hooks->play_sound.fn = pres_engine_play_sound;
+    hooks->play_sound.ctx = owner->w;
+}
+
+/* DailyWorldIO callbacks: ctx = DailyIoOwner*. */
+static uint8_t *owner_find_animal(void *ctx, int32_t cell) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    int32_t i;
+    uint8_t *m;
+    if (cell < 0 || (size_t)cell >= w->animal_cell_index.size) return NULL;
+    i = w->animal_cell_index.data[(size_t)cell];
+    if (i < 0) return NULL;
+    m = w->animal_member_model.data + (size_t)i * 0x26;
+    return (m[8] & 1) ? m : NULL;
+}
+static uint8_t *owner_find_plant(void *ctx, int32_t cell) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    if (cell < 0 || (size_t)cell >= owner->plant_ptrs_size) return NULL;
+    return owner->plant_ptrs[(size_t)cell];
+}
+static uint8_t *owner_proto_inner_of(void *ctx, uint8_t *proto) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    size_t i;
+    for (i = 0; i < w->zoo_protos.size; ++i)
+        if (w->zoo_protos.data[i].bytes == proto)
+            return w->zoo_proto_inner.data + i * 58;
+    for (i = 0; i < w->leaf_protos.size; ++i)
+        if (w->leaf_protos.data[i].bytes == proto)
+            return w->leaf_proto_inner.data + i * 58;
+    return NULL;
+}
+static void owner_kill_orgot(void *ctx, bool is_animal, int16_t species,
+                             int32_t cell) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    uint8_t *proto =
+        is_animal ? (species >= 0 && (size_t)species < w->zoo_protos.size
+                         ? w->zoo_protos.data[species].bytes
+                         : NULL)
+                  : (species >= 0 && (size_t)species < w->leaf_protos.size
+                         ? w->leaf_protos.data[species].bytes
+                         : NULL);
+    uint8_t *member = is_animal ? owner_find_animal(owner, cell)
+                                : owner_find_plant(owner, cell);
+    CellLayers lay;
+    EngineLoopHooks hooks;
+    if (!member) return;
+    ++w->kills;
+    if (is_animal || (World_layer(w, kPlantCell)->data[cell] & 0x60)) {
+        ++w->deaths_by_cause[5];
+        death_in_species(proto, 5, 0);
+    }
+    DailyIoOwner_layers(owner, &lay);
+    DailyIoOwner_kill_hooks(owner, &hooks);
+    kill_off_orgot_with_cell_stuff(&w->loop_state, proto, member, cell,
+                                   !is_animal, &lay, owner->plant_ptrs,
+                                   owner->plant_ptrs_size, &hooks, true,
+                                   true);
+    if (is_animal && cell >= 0 && (size_t)cell < w->animal_cell_index.size)
+        w->animal_cell_index.data[(size_t)cell] = -1;
+    DailyIoOwner_sync_populations(owner);
+}
+static int32_t owner_plant_weight(void *ctx, int32_t cell) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    uint8_t byte = World_layer(w, kPlantCell)->data[cell];
+    uint8_t *member;
+    if (!(byte & 0x80) || !(byte & 0x60)) return 0;
+    member = owner_find_plant(owner, cell);
+    return member ? get_the_real_weight(member, false) : 0;
+}
+static void owner_move_plant_cell(void *ctx, int32_t from, int32_t to) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    uint8_t *member = owner->plant_ptrs[(size_t)from];
+    long pi;
+    owner->plant_ptrs[(size_t)to] = member;
+    owner->plant_ptrs[(size_t)from] = NULL;
+    pi = world_plant_index(w, member);
+    if (pi >= 0) w->plant_member_cell.data[(size_t)pi] = to;
+}
+static void owner_move_animal_cell(void *ctx, uint8_t *member,
+                                   int32_t from, int32_t to) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    long ai = world_animal_index(w, member);
+    uint8_t *inner;
+    if (ai < 0) return;
+    inner = w->animal_inner_model.data + (size_t)ai * 58;
+    inner[0] = (uint8_t)(to % w->cols);
+    inner[1] = (uint8_t)((to % w->cols) >> 8);
+    inner[2] = (uint8_t)(to / w->cols);
+    if (from >= 0 && (size_t)from < w->animal_cell_index.size &&
+        w->animal_cell_index.data[(size_t)from] == ai)
+        w->animal_cell_index.data[(size_t)from] = -1;
+    w->animal_cell_index.data[(size_t)to] = (int32_t)ai;
+}
+static int32_t owner_member_cell(void *ctx, uint8_t *member) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    long ai = world_animal_index(w, member);
+    long pi;
+    if (ai >= 0) {
+        const uint8_t *inner = w->animal_inner_model.data + (size_t)ai * 58;
+        return inner[2] * w->cols + (inner[0] | (inner[1] << 8));
+    }
+    pi = world_plant_index(w, member);
+    if (pi >= 0) return w->plant_member_cell.data[(size_t)pi];
+    return -1;
+}
+static void owner_for_each_member(void *ctx, bool is_animal,
+                                  int16_t species,
+                                  ForEachMemberMemberFn member_fn) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    U16Vec *species_of =
+        is_animal ? &w->animal_member_species : &w->plant_member_species;
+    SlBytes *model =
+        is_animal ? &w->animal_member_model : &w->plant_member_model;
+    size_t *slots;
+    size_t count = 0, i;
+    slots = (size_t *)sl_malloc(species_of->size * sizeof *slots);
+    for (i = 0; i < species_of->size; ++i)
+        if (species_of->data[i] == (uint16_t)species) slots[count++] = i;
+    for (i = 0; i < count; ++i)
+        if (member_fn.fn)
+            member_fn.fn(member_fn.ctx, model->data + slots[i] * 0x26);
+    free(slots);
+}
+static int16_t owner_copy_species(void *ctx, bool is_animal, int16_t src) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    Proto1012Vec *protos = is_animal ? &w->zoo_protos : &w->leaf_protos;
+    SlBytes *inners =
+        is_animal ? &w->zoo_proto_inner : &w->leaf_proto_inner;
+    SpeciesRecordVec *records =
+        is_animal ? &w->animal_records : &w->plant_records;
+    size_t dst;
+    uint8_t *proto;
+    uint8_t *inner;
+    Proto1012 src_proto;
+    uint8_t src_inner[58];
+    char src_name[32];
+    if (src < 0 || (size_t)src >= protos->size || protos->size >= 32)
+        return -1;
+    /* Sweep 2 (trajectory-changing): _CopyASpecies 4:0x54c6
+     * does NOT clone the proto.  It _InitializeSpecies-es the
+     * new slot (4:0x5515/0x56bc: plant picture QRand draws,
+     * _InitializeOrgotGenome QRandom draws, next-ID = 1 at
+     * 4:0x4958, generation = 1, threshold bytes), copies
+     * proto+0x3ec/0x3ed/0x31 from the source, _CopyOrgotGenome
+     * (2:0xe062) the genome, _MakeSpeciesConsistent, sets
+     * generation = source + 1, copies icon tiles, bumps the
+     * species count, and stores the icon common colour.
+     * Name remainder: the original name is a blab-string
+     * template + index (4:0x54f4, string not extracted); the
+     * port keeps the source name (autospeciate overwrites it
+     * with the source name anyway, daily.c). */
+    src_proto = protos->data[(size_t)src];
+    memset(src_inner, 0, sizeof src_inner);
+    if (inners->size >= ((size_t)src + 1) * 58)
+        memcpy(src_inner, inners->data + (size_t)src * 58, 58);
+    memset(src_name, 0, sizeof src_name);
+    memcpy(src_name, src_proto.bytes + 0xc, 31);
+    {
+        Proto1012 blank;
+        memset(&blank, 0, sizeof blank);
+        SL_VEC_PUSH(*protos, blank);
+    }
+    dst = protos->size - 1;
+    proto = protos->data[dst].bytes;
+    sl_bytes_resize(inners, (dst + 1) * 58);
+    inner = inners->data + dst * 58;
+    memset(inner, 0, 58);
+    DailyIoOwner_refresh_protos(owner);
+    initialize_species_core(&owner->io, proto, inner, is_animal,
+                            (int16_t)dst, src_name);
+    proto[0x3ec] = src_proto.bytes[0x3ec];
+    proto[0x3ed] = src_proto.bytes[0x3ed];
+    proto[0x31] = src_proto.bytes[0x31];
+    copy_orgot_genome(proto + 0x28, src_proto.bytes + 0x28,
+                      is_animal ? inner : NULL,
+                      is_animal ? src_inner : NULL);
+    make_species_consistent(proto, is_animal ? inner : NULL);
+    put_word(proto, 0x3e4,
+             (uint16_t)((src_proto.bytes[0x3e4] |
+                         (src_proto.bytes[0x3e5] << 8)) +
+                        1));
+    // Append the raw species record too (session 8): the new
+    // species' save record starts as a copy of the source
+    // record (icons included) and is then updated from the
+    // proto + proto inner at save time.  Guarded: synthetic
+    // worlds may have protos without records.
+    if ((size_t)src < records->size && records->size == dst) {
+        SpeciesRecord tmp;
+        SpeciesRecord_init(&tmp);
+        SpeciesRecord_copy(&tmp, &records->data[(size_t)src]);
+        SL_VEC_PUSH(*records, tmp);
+    }
+    if (is_animal)
+        ++w->state.gNumAnimalSpecies;
+    else
+        ++w->state.gNumPlantSpecies;
+    /* Tile-bank slot copy (_CopyASpecies copies the icon
+     * tiles), then icon common colour from the copied tiles
+     * (4:0x563a/0x57de), and a fresh census buffer for the
+     * new slot when stats are on. */
+    if (w->species_tile_bank.data) {
+        int src_base = ((int)src + (is_animal ? 0x40 : 0xc0)) * 4;
+        int dst_base = ((int)dst + (is_animal ? 0x40 : 0xc0)) * 4;
+        if (dst_base + 4 <= w->species_tile_bank_tiles &&
+            src_base + 4 <= w->species_tile_bank_tiles) {
+            memcpy(w->species_tile_bank.data + (size_t)dst_base * 128,
+                   w->species_tile_bank.data + (size_t)src_base * 128,
+                   4 * 128);
+            genome_store_icon_common_color(
+                w->species_tile_bank.data,
+                w->species_tile_bank_tiles, is_animal, (int)dst,
+                proto);
+        }
+    }
+    census_buffer_free_one(&w->census_buffers, is_animal,
+                           (int16_t)dst);
+    if (w->state.gAllStatsOn != 0 &&
+        !census_buffer_alloc(&w->census_buffers, is_animal,
+                             (int16_t)dst, proto)) {
+        w->state.gAllStatsOn = 0;
+        census_buffer_clear_all(&w->census_buffers);
+    }
+    DailyIoOwner_refresh_protos(owner);
+    return (int16_t)dst;
+}
+static void owner_delete_species(void *ctx, bool is_animal, int16_t index) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    Proto1012Vec *protos = is_animal ? &w->zoo_protos : &w->leaf_protos;
+    SlBytes *inners =
+        is_animal ? &w->zoo_proto_inner : &w->leaf_proto_inner;
+    SpeciesRecordVec *records =
+        is_animal ? &w->animal_records : &w->plant_records;
+    U16Vec *species_of =
+        is_animal ? &w->animal_member_species : &w->plant_member_species;
+    SlBytes *cell_layer =
+        World_layer(w, is_animal ? kAnimalCell : kPlantCell);
+    size_t i;
+    size_t old_size;
+    if (index < 0 || (size_t)index >= protos->size) return;
+    old_size = protos->size;
+    /* Capacity (proto+0) counts retained flat member slots in
+     * this model.  The deleted species' slots keep index
+     * `index`, i.e. they are reattributed to the successor
+     * species, so their capacity moves with them (session 19
+     * soak: capacity must equal slots per species).  Deleting
+     * the last species leaves its dead slots dangling past the
+     * end; they are never reused or counted again. */
+    {
+        int32_t orphan_slots = 0;
+        for (i = 0; i < species_of->size; ++i)
+            if (species_of->data[i] == (uint16_t)index)
+                ++orphan_slots;
+        if (orphan_slots > 0 && (size_t)index + 1 < protos->size) {
+            uint8_t *successor = protos->data[index + 1].bytes;
+            put_dword(successor, 0,
+                      (uint32_t)(le32(successor) + orphan_slots));
+        }
+    }
+    SL_VEC_ERASE(*protos, (size_t)index);
+    if (inners->size >= (size_t)(index + 1) * 58) {
+        memmove(inners->data + (size_t)index * 58,
+                inners->data + (size_t)(index + 1) * 58,
+                inners->size - (size_t)(index + 1) * 58);
+        inners->size -= 58;
+    }
+    if ((size_t)index < records->size &&
+        records->size == protos->size + 1) {
+        SpeciesRecord_free(&records->data[(size_t)index]);
+        SL_VEC_ERASE(*records, (size_t)index);
+    }
+    for (i = 0; i < species_of->size; ++i)
+        if (species_of->data[i] > index) --species_of->data[i];
+    for (i = 0; i < cell_layer->size; ++i) {
+        uint8_t byte = cell_layer->data[i];
+        if ((byte & 0x80) && (byte & 0x1f) > index)
+            cell_layer->data[i] = (uint8_t)(byte - 1);
+    }
+    for (i = 0; i < protos->size; ++i) {
+        protos->data[i].bytes[0x3e8] = (uint8_t)i;
+        /* Icon tile slot follows the shifted index. */
+        put_word(protos->data[i].bytes, 0x3e6,
+                 (uint16_t)((i + (is_animal ? 0x40 : 0xc0)) * 4));
+    }
+    /* Session 12: census buffers and tile-bank slots shift with
+     * the species slots; the deleted slot's buffer is freed and
+     * the vacated last tile slot cleared to magenta (0xdd). */
+    {
+        CensusStatsBuffer **buffers =
+            is_animal ? w->census_buffers.zoo : w->census_buffers.leaf;
+        uint8_t **buffer_protos = is_animal
+                                      ? w->census_buffers.zoo_proto
+                                      : w->census_buffers.leaf_proto;
+        census_buffer_free_one(&w->census_buffers, is_animal, index);
+        for (i = (size_t)index; i + 1 < old_size && i + 1 < 32; ++i) {
+            buffers[i] = buffers[i + 1];
+            buffer_protos[i] =
+                i < protos->size ? protos->data[i].bytes : NULL;
+        }
+        if (old_size > 0 && old_size - 1 < 32) {
+            buffers[old_size - 1] = NULL;
+            buffer_protos[old_size - 1] = NULL;
+        }
+        if (w->species_tile_bank.data && old_size > 0) {
+            int first = ((int)index + (is_animal ? 0x40 : 0xc0)) * 4;
+            int last =
+                ((int)old_size - 1 + (is_animal ? 0x40 : 0xc0)) * 4;
+            if (last + 4 <= w->species_tile_bank_tiles) {
+                if (last > first)
+                    memmove(w->species_tile_bank.data +
+                                (size_t)first * 128,
+                            w->species_tile_bank.data +
+                                (size_t)(first + 4) * 128,
+                            (size_t)(last - first) * 128);
+                memset(w->species_tile_bank.data + (size_t)last * 128,
+                       0xdd, 4 * 128);
+            }
+        }
+    }
+    if (is_animal)
+        --w->state.gNumAnimalSpecies;
+    else
+        --w->state.gNumPlantSpecies;
+    DailyIoOwner_refresh_protos(owner);
+}
+static void adjust_proto_dword(uint8_t *proto, size_t off, int32_t d) {
+    int32_t v = (int32_t)(proto[off] | (proto[off + 1] << 8) |
+                          (proto[off + 2] << 16) |
+                          ((uint32_t)proto[off + 3] << 24)) +
+                d;
+    put_dword(proto, off, (uint32_t)v);
+}
+static void owner_change_species(void *ctx, bool is_animal,
+                                 uint8_t *member, int32_t cell,
+                                 int16_t from, int16_t to) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    Proto1012Vec *protos = is_animal ? &w->zoo_protos : &w->leaf_protos;
+    uint8_t *to_proto;
+    if (from < 0 || to < 0 || (size_t)from >= protos->size ||
+        (size_t)to >= protos->size || !member)
+        return;
+    to_proto = protos->data[to].bytes;
+    /* Sweep 2: _ChangeTheSpecies 4:0x6fe2 is kill-old +
+     * _AddOrgotWithStorage-new + genome/state copy-back, not
+     * pure reattribution.  Modelled here: population/capacity
+     * move (net of kill+add), a fresh member ID from the
+     * destination proto+0x1c (_BringOrgotToLife 3:0x850a),
+     * animal census increments (3:0x85e4), and the plant
+     * sprouted-stage fixups (census, history 0x30,
+     * _CheckPlantMutation).  Remainder documented in
+     * notes/session21_sweep2.md: member slot identity,
+     * pollen/fathers clearing, and kill-side extinction
+     * history/song for the source species. */
+    adjust_proto_dword(protos->data[from].bytes, 4, -1);
+    adjust_proto_dword(to_proto, 4, 1);
+    adjust_proto_dword(protos->data[from].bytes, 0, -1);
+    adjust_proto_dword(to_proto, 0, 1);
+    {
+        int32_t id = (int32_t)(to_proto[0x1c] |
+                               (to_proto[0x1d] << 8) |
+                               (to_proto[0x1e] << 16) |
+                               ((uint32_t)to_proto[0x1f] << 24));
+        put_dword(member, 4, (uint32_t)id);
+        put_dword(to_proto, 0x1c,
+                  id == -1 ? 1u : (uint32_t)id + 1u);
+    }
+    if (is_animal) {
+        long ai = world_animal_index(w, member);
+        uint8_t *byte;
+        size_t c1 = 0x318 + (size_t)to_proto[0x3e1] * 2;
+        size_t c2 = 0x1ec + (size_t)to_proto[0x3e0] * 2;
+        if (c1 + 2 <= 1012)
+            put_word(to_proto, c1,
+                     (uint16_t)((to_proto[c1] |
+                                 (to_proto[c1 + 1] << 8)) + 1));
+        if (c2 + 2 <= 1012)
+            put_word(to_proto, c2,
+                     (uint16_t)((to_proto[c2] |
+                                 (to_proto[c2 + 1] << 8)) + 1));
+        if (ai >= 0) w->animal_member_species.data[(size_t)ai] = (uint16_t)to;
+        byte = &World_layer(w, kAnimalCell)->data[cell];
+        *byte = (uint8_t)((*byte & 0xe0) | (to & 0x1f));
+    } else {
+        long pi = world_plant_index(w, member);
+        uint8_t *byte = &World_layer(w, kPlantCell)->data[cell];
+        uint8_t stage = (uint8_t)(*byte & 0x60);
+        if (pi >= 0) w->plant_member_species.data[(size_t)pi] = (uint16_t)to;
+        if (stage == 0) {
+            // Seed counts move with the member.
+            adjust_proto_dword(protos->data[from].bytes, 8, -1);
+            adjust_proto_dword(to_proto, 8, 1);
+        }
+        *byte = (uint8_t)((*byte & 0xe0) | (to & 0x1f));
+        if (stage != 0) {
+            /* Sprouted-plant fixups: seed net-zero (above),
+             * member seed bit cleared, census increments,
+             * first-sprout history, mutation check. */
+            EngineLoopHooks hooks;
+            size_t c1 = 0x318 + (size_t)to_proto[0x3e1] * 2;
+            size_t c2 = 0x1ec + (size_t)to_proto[0x3e0] * 2;
+            member[8] = (uint8_t)(member[8] & 0xef);
+            if (c1 + 2 <= 1012)
+                put_word(to_proto, c1,
+                         (uint16_t)((to_proto[c1] |
+                                     (to_proto[c1 + 1] << 8)) +
+                                    1));
+            if (c2 + 2 <= 1012)
+                put_word(to_proto, c2,
+                         (uint16_t)((to_proto[c2] |
+                                     (to_proto[c2 + 1] << 8)) +
+                                    1));
+            DailyIoOwner_kill_hooks(owner, &hooks);
+            if (le32(to_proto + 4) - le32(to_proto + 8) == 1 &&
+                hooks.record_history.fn)
+                hooks.record_history.fn(hooks.record_history.ctx,
+                                        to_proto[0x3e8], 1, 0x30);
+            check_plant_mutation(member, to_proto, &hooks);
+        }
+    }
+}
+static void bump_proto_dword(uint8_t *p, size_t off) {
+    int32_t v = p[off] | (p[off + 1] << 8) | (p[off + 2] << 16) |
+                ((int32_t)p[off + 3] << 24);
+    put_dword(p, off, (uint32_t)(v + 1));
+}
+static uint8_t *owner_add_one(void *ctx, bool is_animal, int16_t species,
+                              int32_t cell, int32_t x, int32_t y) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    Proto1012Vec *protos = is_animal ? &w->zoo_protos : &w->leaf_protos;
+    uint8_t *proto;
+    uint8_t *member = NULL;
+    size_t slot = 0;
+    size_t i;
+    EngineLoopState *ls;
+    int16_t saved_mutation;
+    SlBytes *cell_layer;
+    CellLayers lay;
+    EngineLoopHooks hooks;
+    int32_t id;
+    uint8_t *lo;
+    if (species < 0 || (size_t)species >= protos->size) return NULL;
+    proto = protos->data[species].bytes;
+    // Alloc slot (reuse dead of same species, else append;
+    // capacity in proto+0 grows on append).
+    if (is_animal) {
+        for (i = 0; i < w->animal_member_species.size; ++i) {
+            uint8_t *m = w->animal_member_model.data + i * 0x26;
+            if (w->animal_member_species.data[i] == (uint16_t)species &&
+                !(m[8] & 1)) {
+                slot = i;
+                member = m;
+                break;
+            }
+        }
+        if (!member) {
+            slot = w->animal_member_species.size;
+            sl_bytes_resize(&w->animal_member_model, (slot + 1) * 0x26);
+            sl_bytes_resize(&w->animal_inner_model, (slot + 1) * 58);
+            sl_bytes_resize(&w->animal_pollen, (slot + 1) * 10);
+            sl_bytes_resize(&w->animal_fathers, (slot + 1) * 34);
+            SL_VEC_PUSH(w->animal_has_pollen, 0);
+            SL_VEC_PUSH(w->animal_has_fathers, 0);
+            SL_VEC_PUSH(w->animal_member_species, (uint16_t)species);
+            bump_proto_dword(proto, 0);
+            member = w->animal_member_model.data + slot * 0x26;
+        }
+        memset(member, 0, 0x26);
+        {
+            uint8_t *inner = w->animal_inner_model.data + slot * 58;
+            memset(inner, 0, 58);
+            memcpy(inner, w->zoo_proto_inner.data + (size_t)species * 58,
+                   58);
+            put_dword(member, 0, 1);
+            inner[0] = (uint8_t)x;
+            inner[1] = (uint8_t)(x >> 8);
+            inner[2] = (uint8_t)y;
+        }
+        w->animal_cell_index.data[(size_t)cell] = (int32_t)slot;
+    } else {
+        for (i = 0; i < w->plant_member_species.size; ++i) {
+            uint8_t *m = w->plant_member_model.data + i * 0x26;
+            if (w->plant_member_species.data[i] == (uint16_t)species &&
+                !(m[8] & 1)) {
+                slot = i;
+                member = m;
+                break;
+            }
+        }
+        if (!member) {
+            slot = w->plant_member_species.size;
+            sl_bytes_resize(&w->plant_member_model, (slot + 1) * 0x26);
+            sl_bytes_resize(&w->plant_pollen, (slot + 1) * 10);
+            SL_VEC_PUSH(w->plant_has_pollen, 0);
+            SL_VEC_PUSH(w->plant_member_species, (uint16_t)species);
+            SL_VEC_PUSH(w->plant_member_cell, cell);
+            bump_proto_dword(proto, 0);
+            member = w->plant_member_model.data + slot * 0x26;
+        }
+        memset(member, 0, 0x26);
+        w->plant_member_cell.data[slot] = cell;
+        owner->plant_ptrs[(size_t)cell] = member;
+    }
+    // Genome from proto with asexual mutation at
+    // gMutationExp=6 (_AddOneToPopulation), then state.
+    memcpy(member + 0x1c, proto + 0x44, 10);
+    ls = &w->loop_state;
+    saved_mutation = ls->mutation_exp;
+    ls->mutation_exp = 6;
+    /* Species may have been appended (scramble/autospeciate)
+     * since the owner synced loop state. */
+    ls->num_plant_species = w->state.gNumPlantSpecies;
+    ls->num_animal_species = w->state.gNumAnimalSpecies;
+    {
+        /* Animal mutation takes the 34-byte genes-only struct
+         * (10-byte head + 24 inner genes); session 12 ASan
+         * caught the previous 10-byte buffer overflowing in
+         * _MutateAnimalGenome on the scramble populate path
+         * (autospeciate populate had the same latent bug). */
+        uint8_t genes[34];
+        memset(genes, 0, sizeof genes);
+        memcpy(genes, member + 0x1c, 10);
+        if (is_animal) {
+            uint8_t *inner =
+                w->animal_inner_model.data + slot * 58;
+            memcpy(genes + 10, inner + 0x1e, 24);
+            mutate_animal_genome(ls, genes, member[9], &w->rng);
+            memcpy(inner + 0x1e, genes + 10, 24);
+        } else {
+            mutate_plant_genome(ls, genes, member[9], &w->rng);
+        }
+        memcpy(member + 0x1c, genes, 10);
+    }
+    ls->mutation_exp = saved_mutation;
+    if (is_animal) {
+        /* _AsexualAnimalGenetics 2:0xbb2e tail: scenario-5
+         * touch-up + _CheckAnimalMutation (sweep 2; was
+         * omitted).  Plant asexual genetics (3:0x0a92) has
+         * neither. */
+        uint8_t *inner = w->animal_inner_model.data + slot * 58;
+        if (w->state.gTheSelectedScenario == 5) {
+            DisasterState ds;
+            DisasterState_init(&ds);
+            ds.create_immortal = w->state.gCreateImmortalMutants;
+            ds.create_filter = w->state.gCreateFilterMutants;
+            ds.create_carnivore =
+                w->state.gCreateCarnivoreMutants;
+            ds.use_alternate_ga = w->state.gUseAlternateGA;
+            ds.selected_scenario = w->state.gTheSelectedScenario;
+            ds.num_animal_species = w->state.gNumAnimalSpecies;
+            ds.num_plant_species = w->state.gNumPlantSpecies;
+            touch_up_mutant_genes(member, inner, &ds, &w->rng);
+        }
+        DailyIoOwner_kill_hooks(owner, &hooks);
+        check_animal_mutation(member, inner, proto, &hooks);
+    }
+    member[8] = is_animal ? 1 : 0x11;
+    id = proto[0x1c] | (proto[0x1d] << 8) | (proto[0x1e] << 16) |
+         ((int32_t)proto[0x1f] << 24);
+    put_dword(member, 4, (uint32_t)id);
+    put_dword(proto, 0x1c,
+              id == -1 ? 1u : (uint32_t)id + 1u);
+    // _PlaceOneOrgot: cell byte, proto pop (+seed), cellLo.
+    cell_layer = World_layer(w, is_animal ? kAnimalCell : kPlantCell);
+    cell_layer->data[cell] = (uint8_t)(species | 0x80);
+    bump_proto_dword(proto, 4);
+    if (!is_animal) bump_proto_dword(proto, 8);
+    lo = &World_layer(w, kCellLo)->data[cell];
+    *lo = (uint8_t)((*lo & 0xfc) | 4);
+    if (is_animal) {
+        ++ls->animal_population;
+        /* _BringOrgotToLife census increments (3:0x85e4):
+         * proto+0x318[proto[0x3e1]] and proto+0x1ec[proto
+         * [0x3e0]] (sweep 2; was omitted).  Animal only. */
+        {
+            size_t c1 = 0x318 + (size_t)proto[0x3e1] * 2;
+            size_t c2 = 0x1ec + (size_t)proto[0x3e0] * 2;
+            if (c1 + 2 <= 1012)
+                put_word(proto, c1,
+                         (uint16_t)((proto[c1] |
+                                     (proto[c1 + 1] << 8)) +
+                                    1));
+            if (c2 + 2 <= 1012)
+                put_word(proto, c2,
+                         (uint16_t)((proto[c2] |
+                                     (proto[c2 + 1] << 8)) +
+                                    1));
+        }
+    } else {
+        ++ls->plant_population;
+    }
+    ++ls->world_population;
+    DailyIoOwner_layers(owner, &lay);
+    /* _SetRandomState (9:0x1927), not _SetCommonState alone
+     * (sweep 2, trajectory-changing on populate/scramble/
+     * autospeciate paths): random age/energy/gender draws
+     * from the shared stream, in original order after the
+     * asexual genetics above. */
+    set_random_state_member(
+        &owner->io, member,
+        is_animal ? owner_inner_of(owner, member) : NULL,
+        is_animal, cell, &lay);
+    if (!is_animal) {
+        put_word(member, 0xe, 1); /* 9:0x1934, after SRS */
+    } else if (!(member[8] & 0x0c)) {
+        /* 9:0x195a: juvenile animals get the 0x40 stage bit
+         * on the animal cell (add, not or; cell byte was
+         * species|0x80 from _PlaceOneOrgot). */
+        cell_layer->data[cell] =
+            (uint8_t)(cell_layer->data[cell] + 0x40);
+    }
+    DailyIoOwner_sync_populations(owner);
+    return member;
+}
+
+/* ---- Session 12: World-backed species storage ------------------
+ * Default initialize/free/icon hooks on World arrays (see
+ * world.h).  Invariants maintained here and by copy/delete:
+ * protos, proto inners (58 B each) and SpeciesRecords are
+ * index-aligned; census registry slots follow the same index;
+ * member flat slots are never erased (dead slots are reused),
+ * so member pointers held by the tick/daily paths stay valid
+ * across initialize/free (capacities are reserved up front). */
+static void world_reserve_species_storage(World *w) {
+    const size_t extra = 16384;  /* as in World_run_tick */
+    SL_VEC_RESERVE(w->zoo_protos, 32);
+    SL_VEC_RESERVE(w->leaf_protos, 32);
+    SL_VEC_RESERVE(w->animal_records, 32);
+    SL_VEC_RESERVE(w->plant_records, 32);
+    SL_VEC_RESERVE(w->zoo_proto_inner, 32 * 58);
+    SL_VEC_RESERVE(w->leaf_proto_inner, 32 * 58);
+    /* Member-model headroom so populate/birth appends during a
+     * scramble cannot reallocate under plant_ptrs/member
+     * pointers (capacity only; not hashed, no state change). */
+    if (w->plant_member_model.cap <
+        w->plant_member_model.size + extra * 0x26) {
+        SL_VEC_RESERVE(w->plant_member_model,
+                       (w->plant_member_species.size + extra) * 0x26);
+        SL_VEC_RESERVE(w->plant_pollen,
+                       (w->plant_member_species.size + extra) * 10);
+        SL_VEC_RESERVE(w->plant_member_species,
+                       w->plant_member_species.size + extra);
+        SL_VEC_RESERVE(w->plant_member_cell,
+                       w->plant_member_cell.size + extra);
+        SL_VEC_RESERVE(w->plant_has_pollen,
+                       w->plant_has_pollen.size + extra);
+    }
+    if (w->animal_member_model.cap <
+        w->animal_member_model.size + extra * 0x26) {
+        SL_VEC_RESERVE(w->animal_member_model,
+                       (w->animal_member_species.size + extra) * 0x26);
+        SL_VEC_RESERVE(w->animal_inner_model,
+                       (w->animal_member_species.size + extra) * 58);
+        SL_VEC_RESERVE(w->animal_pollen,
+                       (w->animal_member_species.size + extra) * 10);
+        SL_VEC_RESERVE(w->animal_fathers,
+                       (w->animal_member_species.size + extra) * 34);
+        SL_VEC_RESERVE(w->animal_member_species,
+                       w->animal_member_species.size + extra);
+        SL_VEC_RESERVE(w->animal_has_pollen,
+                       w->animal_has_pollen.size + extra);
+        SL_VEC_RESERVE(w->animal_has_fathers,
+                       w->animal_has_fathers.size + extra);
+    }
+}
+static uint8_t world_color_flag(const World *w) {
+    return w->has_lif_base ? w->lif_base.header.color_flag : 1;
+}
+static void world_blank_species_record(SpeciesRecord *r,
+                                       bool is_animal) {
+    SpeciesRecord_free(r);  /* re-inits */
+    r->is_animal = is_animal;
+    sl_bytes_resize(&r->raw, is_animal ? 384 : 680);
+    memset(r->raw.data, 0, r->raw.size);
+    refresh_species_record(r);
+}
+/* Encode the species' tile-bank slot icons into its save record
+ * (animal parts 0,2; plant parts 0..3), with the file row
+ * reversal + save palette remap of tile_set.c's
+ * tile_icon_encode_file (core cannot link tile_set; tables are
+ * DGROUP 0x1e0, duplicated here as in build_proto) and the
+ * colour->mono derivation.  No bank / short bank: record icons
+ * are left as they are (blank for a fresh slot).  This is the
+ * World-side half of the unlifted _gCvtTileIcon2FileIconData. */
+static void world_sync_record_icons(World *w, bool is_animal,
+                                    int16_t index) {
+    static const uint8_t kSaveRemap[16] = {
+        15, 3, 9, 10, 6, 5, 11, 13, 12, 2, 8, 1, 7, 0, 7, 12};
+    SpeciesRecordVec *records =
+        is_animal ? &w->animal_records : &w->plant_records;
+    SpeciesRecord *r;
+    const int base = (index + (is_animal ? 0x40 : 0xc0)) * 4;
+    const int icons = is_animal ? 2 : 4;
+    const size_t mono_off = is_animal ? 64 : 40;
+    const size_t color_off = is_animal ? 128 : 168;
+    int icon, row, i;
+    if (!w->species_tile_bank.data || index < 0 ||
+        (size_t)index >= records->size)
+        return;
+    r = &records->data[index];
+    if (r->raw.size != (is_animal ? 384u : 680u)) return;
+    for (icon = 0; icon < icons; ++icon) {
+        const int tile = base + (is_animal ? icon * 2 : icon);
+        const uint8_t *src;
+        uint8_t *dst;
+        uint8_t *mono;
+        if (tile < 0 || tile >= w->species_tile_bank_tiles)
+            continue;
+        src = w->species_tile_bank.data + (size_t)tile * 128;
+        dst = r->raw.data + color_off + (size_t)icon * 128;
+        for (row = 0; row < 16; ++row) {
+            const uint8_t *src_row = src + row * 8;
+            uint8_t *dst_row = dst + (15 - row) * 8;
+            for (i = 0; i < 8; ++i) {
+                uint8_t hi = (uint8_t)(src_row[i] >> 4);
+                uint8_t lo = (uint8_t)(src_row[i] & 0x0f);
+                if (world_color_flag(w) == 0) {
+                    hi = kSaveRemap[hi];
+                    lo = kSaveRemap[lo];
+                }
+                dst_row[i] = (uint8_t)((hi << 4) | lo);
+            }
+        }
+        mono = r->raw.data + mono_off + (size_t)icon * 32;
+        memset(mono, 0, 32);
+        for (i = 0; i < 128; ++i) {
+            if (dst[i] & 0xf0)
+                mono[i / 4] =
+                    (uint8_t)(mono[i / 4] | (0x80 >> (2 * (i % 4))));
+            if (dst[i] & 0x0f)
+                mono[i / 4] =
+                    (uint8_t)(mono[i / 4] | (0x40 >> (2 * (i % 4))));
+        }
+    }
+    refresh_species_record(r);
+}
+/* Rewrite the save record's non-icon fields from the live proto
+ * (+ animal inner genome), then sync icons from the tile bank. */
+static void world_sync_species_record(World *w, bool is_animal,
+                                      int16_t index) {
+    Proto1012Vec *protos = is_animal ? &w->zoo_protos : &w->leaf_protos;
+    SpeciesRecordVec *records =
+        is_animal ? &w->animal_records : &w->plant_records;
+    if (index < 0 || (size_t)index >= protos->size ||
+        (size_t)index >= records->size)
+        return;
+    update_species_record_from_proto(
+        &records->data[index], protos->data[index].bytes,
+        is_animal ? w->zoo_proto_inner.data + (size_t)index * 58
+                  : NULL,
+        world_color_flag(w));
+    world_sync_record_icons(w, is_animal, index);
+}
+/* Clear side records (pollen/fathers) and cell indexes for every
+ * member slot of one species; dead slots stay for reuse. */
+static void world_clear_species_member_side_records(
+    DailyIoOwner *owner, bool is_animal, int16_t index) {
+    World *w = owner->w;
+    size_t i;
+    if (is_animal) {
+        for (i = 0; i < w->animal_member_species.size; ++i) {
+            uint8_t *member;
+            if (w->animal_member_species.data[i] != (uint16_t)index)
+                continue;
+            member = w->animal_member_model.data + i * 0x26;
+            w->animal_has_pollen.data[i] = 0;
+            w->animal_has_fathers.data[i] = 0;
+            memset(w->animal_pollen.data + i * 10, 0, 10);
+            memset(w->animal_fathers.data + i * 34, 0, 34);
+            memset(member + 0x18, 0, 4);
+            memset(w->animal_inner_model.data + i * 58 + 0x1a, 0, 4);
+        }
+        for (i = 0; i < w->animal_cell_index.size; ++i) {
+            int32_t slot = w->animal_cell_index.data[i];
+            if (slot >= 0 &&
+                (size_t)slot < w->animal_member_species.size &&
+                w->animal_member_species.data[slot] == (uint16_t)index &&
+                !(w->animal_member_model.data[(size_t)slot * 0x26 + 8] &
+                  1))
+                w->animal_cell_index.data[i] = -1;
+        }
+    } else {
+        for (i = 0; i < w->plant_member_species.size; ++i) {
+            uint8_t *member;
+            int32_t cell;
+            if (w->plant_member_species.data[i] != (uint16_t)index)
+                continue;
+            member = w->plant_member_model.data + i * 0x26;
+            w->plant_has_pollen.data[i] = 0;
+            memset(w->plant_pollen.data + i * 10, 0, 10);
+            memset(member + 0x18, 0, 4);
+            cell = w->plant_member_cell.data[i];
+            if (!(member[8] & 1) && cell >= 0 &&
+                (size_t)cell < owner->plant_ptrs_size &&
+                owner->plant_ptrs[cell] == member)
+                owner->plant_ptrs[cell] = NULL;
+        }
+    }
+}
+/* Kill every live member of a species through the owner kill
+ * path (death recording, cell stuff, population counters).
+ * Cells are collected first; kills do not append members. */
+static int32_t world_kill_species_members(DailyIoOwner *owner,
+                                          bool is_animal,
+                                          int16_t index) {
+    World *w = owner->w;
+    U16Vec *species_of =
+        is_animal ? &w->animal_member_species : &w->plant_member_species;
+    SlBytes *model =
+        is_animal ? &w->animal_member_model : &w->plant_member_model;
+    int32_t *cells;
+    size_t count = 0, i;
+    int32_t killed = 0;
+    cells = (int32_t *)sl_malloc(
+        (species_of->size ? species_of->size : 1) * sizeof *cells);
+    for (i = 0; i < species_of->size; ++i) {
+        uint8_t *member = model->data + i * 0x26;
+        if (species_of->data[i] != (uint16_t)index ||
+            !(member[8] & 1))
+            continue;
+        cells[count++] = owner_member_cell(owner, member);
+    }
+    for (i = 0; i < count; ++i) {
+        if (cells[i] < 0) continue;
+        owner_kill_orgot(owner, is_animal, index, cells[i]);
+        ++killed;
+    }
+    free(cells);
+    return killed;
+}
+static uint8_t *owner_initialize_species(void *ctx, bool is_animal,
+                                         int16_t index,
+                                         const char *name) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    World *w = owner->w;
+    Proto1012Vec *protos = is_animal ? &w->zoo_protos : &w->leaf_protos;
+    SlBytes *inners =
+        is_animal ? &w->zoo_proto_inner : &w->leaf_proto_inner;
+    SpeciesRecordVec *records =
+        is_animal ? &w->animal_records : &w->plant_records;
+    uint8_t *proto;
+    uint8_t *inner;
+    SlBytes *cell_layer;
+    size_t i;
+    if (index < 0 || index >= 32 || (size_t)index > protos->size)
+        return NULL;  /* gap index: see world.h */
+    world_reserve_species_storage(w);
+    if ((size_t)index < protos->size) {
+        /* Reuse: _FreeOneSpecies member kill + dynamic-stats
+         * free, then zero.  Unlike the daily owned-storage
+         * default, live members are killed even when the
+         * population dword is already 0 (storage consistency;
+         * only reachable on an inconsistent/extinct-with-seeds
+         * slot, where the original member blocks are freed
+         * regardless). */
+        world_kill_species_members(owner, is_animal, index);
+        world_clear_species_member_side_records(owner, is_animal,
+                                                index);
+        cell_layer =
+            World_layer(w, is_animal ? kAnimalCell : kPlantCell);
+        for (i = 0; i < cell_layer->size; ++i) {
+            uint8_t byte = cell_layer->data[i];
+            /* _FreeOneSpecies plant scan (4:0x58bc) tests
+             * only (byte & 0x1f) == index, no 0x80 presence
+             * bit (sweep 2).  Animal clear is port storage
+             * consistency (original has no animal scan). */
+            if (is_animal ? ((byte & 0x80) &&
+                             (byte & 0x1f) == index)
+                          : ((byte & 0x1f) == index))
+                cell_layer->data[i] = 0;
+        }
+    } else {
+        Proto1012 blank;
+        memset(&blank, 0, sizeof blank);
+        SL_VEC_PUSH(*protos, blank);
+        sl_bytes_resize(inners, protos->size * 58);
+    }
+    /* Records stay index-aligned (pad blanks if a caller left
+     * them short; reset the reused slot's record). */
+    while (records->size <= (size_t)index) {
+        SpeciesRecord blank;
+        SpeciesRecord_init(&blank);
+        SL_VEC_PUSH(*records, blank);
+    }
+    world_blank_species_record(&records->data[index], is_animal);
+    if (inners->size < protos->size * 58)
+        sl_bytes_resize(inners, protos->size * 58);
+    census_buffer_free_one(&w->census_buffers, is_animal, index);
+    proto = protos->data[index].bytes;
+    inner = inners->data + (size_t)index * 58;
+    memset(proto, 0, 1012);  /* _QClearMem(proto, 0x3f4) */
+    memset(inner, 0, 58);
+    DailyIoOwner_refresh_protos(owner);
+    initialize_species_core(&owner->io, proto, inner, is_animal,
+                            index, name);
+    /* Capacity (proto+0) = retained flat slots for this index:
+     * a reused slot keeps its dead member slots for populate/
+     * birth reuse, so the memset above must not zero the count
+     * (session 19 soak invariant).  A fresh slot has none. */
+    {
+        const U16Vec *species_of = is_animal
+                                       ? &w->animal_member_species
+                                       : &w->plant_member_species;
+        int32_t slots = 0;
+        for (i = 0; i < species_of->size; ++i)
+            if (species_of->data[i] == (uint16_t)index) ++slots;
+        put_dword(proto, 0, (uint32_t)slots);
+    }
+    /* Core may have allocated the census buffer (gAllStatsOn);
+     * its registry proto pointer is the World proto.  Refresh
+     * again in case a caller reads io.zoo/io.leaf immediately. */
+    DailyIoOwner_refresh_protos(owner);
+    world_sync_species_record(w, is_animal, index);
+    DailyIoOwner_sync_populations(owner);
+    return proto;
+}
+static int32_t owner_free_one_species_impl(DailyIoOwner *owner,
+                                           bool is_animal,
+                                           int16_t index,
+                                           uint8_t *proto) {
+    World *w = owner->w;
+    Proto1012Vec *protos = is_animal ? &w->zoo_protos : &w->leaf_protos;
+    int32_t killed;
+    size_t i;
+    if (index < 0 || index >= 32 || (size_t)index >= protos->size ||
+        !proto || proto != protos->data[index].bytes)
+        return -1;
+    if (le32(proto + 4) == 0)
+        return daily_owner_free_one_species(&owner->io, is_animal,
+                                            index, proto);
+    killed = daily_owner_free_one_species(&owner->io, is_animal,
+                                          index, proto);
+    /* World cleanup the owned-storage default cannot do: animal
+     * cell bytes (its plant scan already ran), cell indexes and
+     * member side records.  Slot/record/count retained. */
+    if (is_animal) {
+        SlBytes *cell_layer = World_layer(w, kAnimalCell);
+        for (i = 0; i < cell_layer->size; ++i) {
+            uint8_t byte = cell_layer->data[i];
+            if ((byte & 0x80) && (byte & 0x1f) == index)
+                cell_layer->data[i] = 0;
+        }
+    }
+    world_clear_species_member_side_records(owner, is_animal, index);
+    DailyIoOwner_sync_populations(owner);
+    return killed;
+}
+static void owner_free_one_species(void *ctx, bool is_animal,
+                                   int16_t index, uint8_t *proto) {
+    (void)owner_free_one_species_impl((DailyIoOwner *)ctx, is_animal,
+                                      index, proto);
+}
+static void owner_species_icon(void *ctx, bool is_animal,
+                               int16_t index, uint8_t *proto) {
+    DailyIoOwner *owner = (DailyIoOwner *)ctx;
+    /* Library install into the World tile bank + common colour
+     * (daily default), then encode the slot icons into the save
+     * record so a later save carries the new icon. */
+    daily_owner_species_icon(&owner->io, is_animal, index, proto);
+    world_sync_species_record(owner->w, is_animal, index);
+}
+
+static void DailyIoOwner_wire_callbacks(DailyIoOwner *owner) {
+    DailyWorldIO *io = &owner->io;
+    io->find_animal.fn = owner_find_animal;
+    io->find_animal.ctx = owner;
+    io->find_plant.fn = owner_find_plant;
+    io->find_plant.ctx = owner;
+    io->inner_of.fn = owner_inner_of;
+    io->inner_of.ctx = owner;
+    io->proto_inner_of.fn = owner_proto_inner_of;
+    io->proto_inner_of.ctx = owner;
+    io->kill_orgot.fn = owner_kill_orgot;
+    io->kill_orgot.ctx = owner;
+    io->plant_weight.fn = owner_plant_weight;
+    io->plant_weight.ctx = owner;
+    io->move_plant_cell.fn = owner_move_plant_cell;
+    io->move_plant_cell.ctx = owner;
+    io->move_animal_cell.fn = owner_move_animal_cell;
+    io->move_animal_cell.ctx = owner;
+    io->member_cell.fn = owner_member_cell;
+    io->member_cell.ctx = owner;
+    io->for_each_member.fn = owner_for_each_member;
+    io->for_each_member.ctx = owner;
+    io->copy_species.fn = owner_copy_species;
+    io->copy_species.ctx = owner;
+    io->delete_species.fn = owner_delete_species;
+    io->delete_species.ctx = owner;
+    io->change_species.fn = owner_change_species;
+    io->change_species.ctx = owner;
+    io->add_one.fn = owner_add_one;
+    io->add_one.ctx = owner;
+    /* Session 12: World-backed owner hooks.  Mutate/combine/
+     * dump stay null so daily.c's faithful internal defaults
+     * run (the combine hook cannot see the species proto);
+     * presentation defaults record into io.presentation, which
+     * the owner syncs back to World on free. */
+    io->initialize_species.fn = owner_initialize_species;
+    io->initialize_species.ctx = owner;
+    io->free_one_species.fn = owner_free_one_species;
+    io->free_one_species.ctx = owner;
+    io->species_icon.fn = owner_species_icon;
+    io->species_icon.ctx = owner;
+    daily_install_default_presentation_hooks(io);
+}
+
+static void DailyIoOwner_init(DailyIoOwner *owner, World *world) {
+    World *w = world;
+    const int32_t n = World_num_cells(w);
+    EngineLoopState *ls;
+    size_t i;
+    /* Reserve species/member storage BEFORE taking any pointers
+     * into it (plant_ptrs below, io.zoo/io.leaf, census proto
+     * pointers).  owner_initialize_species also reserves, but by
+     * then the owner's plant_ptrs already point into the member
+     * model: the reserve realloc moved it and the initialize
+     * kill path wrote member[8]=0 into freed heap, leaving the
+     * live plant members alive with cleared grid bytes and
+     * decremented counters (session 19 soak init/scramble
+     * probe, BREMSBIZ plant species 0).  World_run_tick already
+     * reserves before its plant_ptrs for the same reason. */
+    world_reserve_species_storage(w);
+    for (i = 0; i < 32; ++i) {
+        if (w->census_buffers.zoo[i])
+            w->census_buffers.zoo_proto[i] =
+                i < w->zoo_protos.size ? w->zoo_protos.data[i].bytes
+                                       : NULL;
+        if (w->census_buffers.leaf[i])
+            w->census_buffers.leaf_proto[i] =
+                i < w->leaf_protos.size
+                    ? w->leaf_protos.data[i].bytes
+                    : NULL;
+    }
+    owner->w = w;
+    owner->plant_ptrs_size = (size_t)n;
+    owner->plant_ptrs =
+        (uint8_t **)sl_calloc((size_t)n, sizeof *owner->plant_ptrs);
+    DailyWorldIO_init(&owner->io);
+    owner->io.state = &w->state;
+    owner->io.rng = &w->rng;
+    owner->io.weather = &w->weather;
+    owner->io.cell_lo = World_layer(w, kCellLo)->data;
+    owner->io.pres = World_layer(w, kCellHi1)->data;
+    owner->io.plant_cell = World_layer(w, kPlantCell)->data;
+    owner->io.animal_cell = World_layer(w, kAnimalCell)->data;
+    owner->io.cols = w->cols;
+    owner->io.rows = w->rows;
+    owner->io.num_cells = n;
+    DailyIoOwner_refresh_protos(owner);
+    owner->io.bio = w->has_bio ? &w->bio : NULL;
+    // History gate byte DGROUP 0xb88 (session 8): _LoadGame
+    // clears it during _gLoadGameFile and sets it to 1 on
+    // success, so history recording is on in normal play.
+    owner->io.history_enabled = w->has_bio;
+    for (i = 0; i < w->plant_member_species.size; ++i) {
+        int32_t cell = w->plant_member_cell.data[i];
+        uint8_t *member = w->plant_member_model.data + i * 0x26;
+        if ((member[8] & 1) && cell >= 0 && cell < n)
+            owner->plant_ptrs[(size_t)cell] = member;
+    }
+    SL_VEC_CLEAR(w->animal_cell_index);
+    SL_VEC_RESIZE(w->animal_cell_index, (size_t)n);
+    for (i = 0; i < w->animal_cell_index.size; ++i)
+        w->animal_cell_index.data[i] = -1;
+    for (i = 0; i < w->animal_member_species.size; ++i) {
+        uint8_t *member = w->animal_member_model.data + i * 0x26;
+        const uint8_t *inner;
+        int32_t cell;
+        if (!(member[8] & 1)) continue;
+        inner = w->animal_inner_model.data + i * 58;
+        cell = inner[2] * w->cols + (inner[0] | (inner[1] << 8));
+        if (cell >= 0 && cell < n)
+            w->animal_cell_index.data[(size_t)cell] = (int32_t)i;
+    }
+    // Minimal loop-state sync for kill/add paths.
+    ls = &w->loop_state;
+    ls->cols = w->cols;
+    ls->cols_m1 = w->cols - 1;
+    ls->cols_p1 = w->cols + 1;
+    ls->rows_m1 = w->rows - 1;
+    ls->num_cells = n;
+    ls->cols_exp = 0;
+    while ((1 << (ls->cols_exp + 1)) <= w->cols) ++ls->cols_exp;
+    ls->show_extinction = w->state.gShowExtinction;
+    ls->selected_scenario = w->state.gTheSelectedScenario;
+    ls->life_span_exp = (uint8_t)w->state.gLifeSpanExp;
+    ls->mutation_exp = w->state.gMutationExp;
+    ls->replicate_sloppy = w->state.gReplicateSloppy;
+    ls->replicate_error_offset = w->state.gReplicateErrorOffset;
+    ls->use_alternate_ga = w->state.gUseAlternateGA;
+    ls->num_cross_overs = w->state.gNumCrossOvers;
+    ls->num_plant_species = w->state.gNumPlantSpecies;
+    ls->num_animal_species = w->state.gNumAnimalSpecies;
+    memcpy(ls->meat_gene_order, w->state.gMeatGeneOrder,
+           sizeof ls->meat_gene_order);
+    memcpy(ls->leaf_gene_order, w->state.gLeafGeneOrder,
+           sizeof ls->leaf_gene_order);
+    DailyIoOwner_wire_callbacks(owner);
+    owner->io.census_buffer.fn = census_buffer_resolve;
+    owner->io.census_buffer.ctx = &w->census_buffers;
+    /* Session 12: persistent DailyWorldIO state lives in World
+     * (the owner is stack-lived per call); sync in here and
+     * back out in DailyIoOwner_free.  census_registry is the
+     * same registry the resolver reads, so initialize/free
+     * alloc/free dynamic stats in World storage; tile_bank is
+     * the World-owned bank (NULL when none was set). */
+    owner->io.census_registry = &w->census_buffers;
+    owner->io.tile_bank =
+        w->species_tile_bank.size ? w->species_tile_bank.data : NULL;
+    owner->io.tile_bank_tiles = w->species_tile_bank_tiles;
+    owner->io.fix_icon_recolour = w->fix_icon_recolour;
+    owner->io.data_log_on = w->data_log_on;
+    owner->io.data_log_file = w->data_log_file;
+    owner->io.data_log_options = w->data_log_options;
+    owner->io.dump_tables = w->dump_tables;
+    owner->io.dump_history_texts = w->dump_history_texts;
+    owner->io.presentation = w->presentation;
+    owner->io.leaf_mutant_num = w->leaf_mutant_num;
+    owner->io.meat_mutant_num = w->meat_mutant_num;
+    memcpy(owner->io.animal_diversity, w->animal_diversity,
+           sizeof owner->io.animal_diversity);
+    memcpy(owner->io.plant_diversity, w->plant_diversity,
+           sizeof owner->io.plant_diversity);
+    memcpy(owner->io.animal_move_diversity,
+           w->animal_move_diversity,
+           sizeof owner->io.animal_move_diversity);
+    memcpy(owner->io.animal_food_diversity,
+           w->animal_food_diversity,
+           sizeof owner->io.animal_food_diversity);
+    owner->io.evaluation_score = w->evaluation_score;
+    owner->io.evaluation_pct_change = w->evaluation_pct_change;
+    if (w->state.gAllStatsOn != 0 &&
+        !census_buffer_alloc_all(
+            &w->census_buffers,
+            (const DailyProtoArray *)&owner->io.zoo,
+            (const DailyProtoArray *)&owner->io.leaf))
+        w->state.gAllStatsOn = 0;
+}
+static void DailyIoOwner_free(DailyIoOwner *owner) {
+    World *w = owner->w;
+    if (w) {
+        w->presentation = owner->io.presentation;
+        w->leaf_mutant_num = owner->io.leaf_mutant_num;
+        w->meat_mutant_num = owner->io.meat_mutant_num;
+        memcpy(w->animal_diversity, owner->io.animal_diversity,
+               sizeof w->animal_diversity);
+        memcpy(w->plant_diversity, owner->io.plant_diversity,
+               sizeof w->plant_diversity);
+        memcpy(w->animal_move_diversity,
+               owner->io.animal_move_diversity,
+               sizeof w->animal_move_diversity);
+        memcpy(w->animal_food_diversity,
+               owner->io.animal_food_diversity,
+               sizeof w->animal_food_diversity);
+        w->evaluation_score = owner->io.evaluation_score;
+        w->evaluation_pct_change = owner->io.evaluation_pct_change;
+    }
+    free(owner->plant_ptrs);
+    owner->plant_ptrs = NULL;
+    owner->plant_ptrs_size = 0;
+}
+
+/* Tick hook captures (was lambdas capturing this/layers/
+ * plant_ptrs/hooks/leaf/zoo/heads by reference).  TickCtx lives
+ * on World_run_tick's stack; hooks point back at the hooks struct
+ * being built, exactly as the reference captures did.  Nothing
+ * retains these pointers past the tick. */
+typedef struct {
+    World *w;
+    CellLayers *layers;
+    uint8_t **plant_ptrs;
+    size_t plant_ptrs_size;
+    EngineLoopHooks *hooks;
+    SpeciesArray *leaf;
+    SpeciesArray *zoo;
+    MemberListNode *(*heads)[32];
+    int32_t n;
+    /* Hunt 6 perf: first-free-slot scan hint per (is_plant,
+     * species), zeroed each tick.  Invariant: no slot below
+     * alloc_hint[p][sp] is a dead slot of species sp, so
+     * tick_alloc_orgot_slot may start its (otherwise O(slots),
+     * stride-0x26) scan there and still return exactly the
+     * first free slot the full scan would.  Maintained by:
+     * alloc sets the hint to the slot it returned (the caller
+     * may leave it dead, so resume AT it, not past it);
+     * tick_forget_pollen lowers the hint to any member it is
+     * called on -- kill_off_orgot calls it on every death
+     * (the only alive-bit clear in the tick path) and
+     * bring_orgot_to_life on every birth; tick_auto_speciate
+     * resets all hints (it reassigns member species).  The
+     * daily block and editor/scramble paths run outside this
+     * TickCtx's lifetime, so their mutations cannot stale it. */
+    size_t alloc_hint[2][32];
+} TickCtx;
+
+static void tick_death_in_species(void *ctx, uint8_t *species,
+                                  int16_t cause) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    if (cause >= 0 && cause < 8) ++w->deaths_by_cause[(size_t)cause];
+    death_in_species(species, cause, w->loop_state.death_extra);
+}
+static void tick_kill_off_orgot(void *ctx, uint8_t *species,
+                                uint8_t *member, int32_t cell) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    bool is_plant;
+    ++w->kills;
+    is_plant = world_plant_index(w, member) >= 0;
+    if (!is_plant && cell >= 0 &&
+        (size_t)cell < w->animal_cell_index.size) {
+        long ai = world_animal_index(w, member);
+        if (w->animal_cell_index.data[(size_t)cell] == ai)
+            w->animal_cell_index.data[(size_t)cell] = -1;
+    }
+    kill_off_orgot_with_cell_stuff(
+        &w->loop_state, species, member, cell, is_plant, tc->layers,
+        tc->plant_ptrs, tc->plant_ptrs_size, tc->hooks,
+        w->loop_state.kill_make_bones, w->loop_state.kill_sound);
+}
+static void tick_sprout_plant(void *ctx, int32_t cell, uint8_t *plant,
+                              uint8_t *species, int32_t col, int32_t row,
+                              uint16_t season) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)season;
+    ++w->sprout_calls;
+    sprout_plant(&w->loop_state, cell, plant, species, col, row,
+                 tc->layers, tc->plant_ptrs, tc->plant_ptrs_size,
+                 &w->rng, tc->hooks);
+}
+static void tick_drop_leaves(void *ctx, int32_t cell, uint8_t *plant,
+                             int32_t col, int32_t row, uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    drop_leaves_check_soil(&w->loop_state, cell, plant, col, row, species,
+                           tc->layers, tc->plant_ptrs,
+                           tc->plant_ptrs_size, &w->rng, tc->hooks);
+}
+static void tick_plant_metabolism(void *ctx, int32_t cell, uint8_t *plant,
+                                  uint8_t *species, int32_t col,
+                                  int32_t row, int16_t index) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    plant_metabolism(&w->loop_state, cell, plant, species, col, row, index,
+                     tc->layers, tc->plant_ptrs, tc->plant_ptrs_size,
+                     &w->rng, tc->hooks);
+}
+static void tick_tick_energy(void *ctx, uint8_t *member, uint8_t *species,
+                             int32_t cell, int16_t index, int32_t x,
+                             int32_t y) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    compute_tick_energy(&w->loop_state, member, species, cell, index, x, y,
+                        tc->layers, tc->plant_ptrs, tc->plant_ptrs_size,
+                        &w->rng, tc->hooks);
+}
+static uint8_t *tick_inner_of(void *ctx, uint8_t *member) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long i = world_animal_index(w, member);
+    return i < 0 ? NULL : w->animal_inner_model.data + (size_t)i * 58;
+}
+static uint8_t *tick_pollen_of(void *ctx, uint8_t *plant) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long i = world_plant_index(w, plant);
+    if (i < 0 || !w->plant_has_pollen.data[(size_t)i]) return NULL;
+    return w->plant_pollen.data + (size_t)i * 10;
+}
+static uint8_t *tick_get_animal_species(void *ctx, int16_t index) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    return (index >= 0 && (size_t)index < w->zoo_protos.size)
+               ? w->zoo_protos.data[(size_t)index].bytes
+               : NULL;
+}
+static uint8_t *tick_get_plant_species(void *ctx, int16_t index) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    return (index >= 0 && (size_t)index < w->leaf_protos.size)
+               ? w->leaf_protos.data[(size_t)index].bytes
+               : NULL;
+}
+static uint8_t *tick_find_orgot_xy_species(void *ctx, int32_t x, int32_t y,
+                                           uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    int32_t cell = y * w->cols + x;
+    int32_t i;
+    uint16_t sp;
+    uint8_t *member;
+    if (cell < 0 || (size_t)cell >= w->animal_cell_index.size) return NULL;
+    i = w->animal_cell_index.data[(size_t)cell];
+    if (i < 0) return NULL;
+    sp = w->animal_member_species.data[(size_t)i];
+    if (sp >= w->zoo_protos.size ||
+        w->zoo_protos.data[sp].bytes != species)
+        return NULL;
+    member = w->animal_member_model.data + (size_t)i * 0x26;
+    return (member[8] & 1) ? member : NULL;
+}
+static uint8_t *tick_find_animal_at_cell(void *ctx, int32_t cell) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    int32_t i;
+    uint8_t *member;
+    if (cell < 0 || (size_t)cell >= w->animal_cell_index.size) return NULL;
+    i = w->animal_cell_index.data[(size_t)cell];
+    if (i < 0) return NULL;
+    member = w->animal_member_model.data + (size_t)i * 0x26;
+    return (member[8] & 1) ? member : NULL;
+}
+static void tick_forget_pollen(void *ctx, uint8_t *member) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long pi = world_plant_index(w, member);
+    long ai;
+    if (pi >= 0) {
+        uint16_t sp = w->plant_member_species.data[(size_t)pi];
+        w->plant_has_pollen.data[(size_t)pi] = 0;
+        memset(member + 0x18, 0, 4);
+        /* Hunt 6: death (or birth) at this slot -- the alloc
+         * scan hint for its species must not skip it. */
+        if (sp < 32 && (size_t)pi < tc->alloc_hint[1][sp])
+            tc->alloc_hint[1][sp] = (size_t)pi;
+        return;
+    }
+    ai = world_animal_index(w, member);
+    if (ai >= 0) {
+        uint16_t sp = w->animal_member_species.data[(size_t)ai];
+        w->animal_has_pollen.data[(size_t)ai] = 0;
+        memset(member + 0x18, 0, 4);
+        if (sp < 32 && (size_t)ai < tc->alloc_hint[0][sp])
+            tc->alloc_hint[0][sp] = (size_t)ai;
+    }
+}
+static void tick_forget_fathers(void *ctx, uint8_t *fathers_stuff) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    const uint8_t *base;
+    const uint8_t *inner;
+    // Argument is inner+0x1a; clear marker + side-record flag.
+    if (!fathers_stuff) return;
+    memset(fathers_stuff, 0, 4);
+    base = w->animal_inner_model.data;
+    inner = fathers_stuff - 0x1a;
+    if (w->animal_inner_model.size != 0 && inner >= base &&
+        inner < base + w->animal_inner_model.size) {
+        size_t i = (size_t)(inner - base) / 58;
+        if (i < w->animal_has_fathers.size)
+            w->animal_has_fathers.data[i] = 0;
+    }
+}
+// Session 6: lifted action bodies wired into the hooks.
+// stub_* counters now count calls to the lifted bodies.
+static uint8_t *tick_alloc_orgot_slot(void *ctx, bool is_plant,
+                                      int16_t species_index,
+                                      uint8_t *species, int32_t cell) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    size_t i;
+    if (species_index < 0 || species_index >= 32 || !species) return NULL;
+    if (is_plant) {
+        /* Hunt 6: resume at the hint (see TickCtx); the slot
+         * returned is still the first dead slot of this species. */
+        i = tc->alloc_hint[1][species_index];
+        if (i > w->plant_member_species.size) i = 0;
+        for (; i < w->plant_member_species.size; ++i) {
+            uint8_t *member = w->plant_member_model.data + i * 0x26;
+            if (w->plant_member_species.data[i] ==
+                    (uint16_t)species_index &&
+                (member[8] & 1) == 0) {
+                memset(member, 0, 0x26);
+                memset(w->plant_pollen.data + i * 10, 0, 10);
+                w->plant_has_pollen.data[i] = 0;
+                w->plant_member_cell.data[i] = cell;
+                tc->alloc_hint[1][species_index] = i;
+                return member;
+            }
+        }
+        i = w->plant_member_species.size;
+        tc->alloc_hint[1][species_index] = i;
+        sl_bytes_resize(&w->plant_member_model, (i + 1) * 0x26);
+        sl_bytes_resize(&w->plant_pollen, (i + 1) * 10);
+        SL_VEC_PUSH(w->plant_has_pollen, 0);
+        SL_VEC_PUSH(w->plant_member_species, (uint16_t)species_index);
+        SL_VEC_PUSH(w->plant_member_cell, cell);
+        put_dword(species, 0, le32(species) + 1);
+        return w->plant_member_model.data + i * 0x26;
+    }
+    i = tc->alloc_hint[0][species_index];
+    if (i > w->animal_member_species.size) i = 0;
+    for (; i < w->animal_member_species.size; ++i) {
+        uint8_t *member = w->animal_member_model.data + i * 0x26;
+        if (w->animal_member_species.data[i] == (uint16_t)species_index &&
+            (member[8] & 1) == 0) {
+            memset(member, 0, 0x26);
+            memset(w->animal_inner_model.data + i * 58, 0, 58);
+            memset(w->animal_pollen.data + i * 10, 0, 10);
+            memset(w->animal_fathers.data + i * 34, 0, 34);
+            w->animal_has_pollen.data[i] = 0;
+            w->animal_has_fathers.data[i] = 0;
+            if (cell >= 0 && (size_t)cell < w->animal_cell_index.size)
+                w->animal_cell_index.data[(size_t)cell] = (int32_t)i;
+            tc->alloc_hint[0][species_index] = i;
+            return member;
+        }
+    }
+    i = w->animal_member_species.size;
+    tc->alloc_hint[0][species_index] = i;
+    sl_bytes_resize(&w->animal_member_model, (i + 1) * 0x26);
+    sl_bytes_resize(&w->animal_inner_model, (i + 1) * 58);
+    sl_bytes_resize(&w->animal_pollen, (i + 1) * 10);
+    sl_bytes_resize(&w->animal_fathers, (i + 1) * 34);
+    SL_VEC_PUSH(w->animal_has_pollen, 0);
+    SL_VEC_PUSH(w->animal_has_fathers, 0);
+    SL_VEC_PUSH(w->animal_member_species, (uint16_t)species_index);
+    put_dword(species, 0, le32(species) + 1);
+    if (cell >= 0 && (size_t)cell < w->animal_cell_index.size)
+        w->animal_cell_index.data[(size_t)cell] = (int32_t)i;
+    return w->animal_member_model.data + i * 0x26;
+}
+static uint8_t *tick_pollen_of_any(void *ctx, uint8_t *member) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long pi = world_plant_index(w, member);
+    long ai;
+    if (pi >= 0)
+        return w->plant_has_pollen.data[(size_t)pi]
+                   ? w->plant_pollen.data + (size_t)pi * 10
+                   : NULL;
+    ai = world_animal_index(w, member);
+    if (ai >= 0)
+        return w->animal_has_pollen.data[(size_t)ai]
+                   ? w->animal_pollen.data + (size_t)ai * 10
+                   : NULL;
+    return NULL;
+}
+static uint8_t *tick_ensure_pollen(void *ctx, uint8_t *member) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long pi = world_plant_index(w, member);
+    long ai;
+    if (pi >= 0) {
+        size_t i = (size_t)pi;
+        if (!w->plant_has_pollen.data[i]) {
+            w->plant_has_pollen.data[i] = 1;
+            memset(w->plant_pollen.data + i * 10, 0, 10);
+            put_dword(member, 0x18, 1);
+        }
+        return w->plant_pollen.data + i * 10;
+    }
+    ai = world_animal_index(w, member);
+    if (ai >= 0) {
+        size_t i = (size_t)ai;
+        if (!w->animal_has_pollen.data[i]) {
+            w->animal_has_pollen.data[i] = 1;
+            memset(w->animal_pollen.data + i * 10, 0, 10);
+            put_dword(member, 0x18, 1);
+        }
+        return w->animal_pollen.data + i * 10;
+    }
+    return NULL;
+}
+static uint8_t *tick_fathers_of(void *ctx, uint8_t *member) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long ai = world_animal_index(w, member);
+    if (ai < 0 || !w->animal_has_fathers.data[(size_t)ai]) return NULL;
+    return w->animal_fathers.data + (size_t)ai * 34;
+}
+static uint8_t *tick_ensure_fathers(void *ctx, uint8_t *member) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long ai = world_animal_index(w, member);
+    size_t i;
+    if (ai < 0) return NULL;
+    i = (size_t)ai;
+    if (!w->animal_has_fathers.data[i]) {
+        w->animal_has_fathers.data[i] = 1;
+        memset(w->animal_fathers.data + i * 34, 0, 34);
+        put_dword(w->animal_inner_model.data + i * 58, 0x1a, 1);
+    }
+    return w->animal_fathers.data + i * 34;
+}
+static void tick_forget_fathers_member(void *ctx, uint8_t *member) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long ai = world_animal_index(w, member);
+    size_t i;
+    if (ai < 0) return;
+    i = (size_t)ai;
+    w->animal_has_fathers.data[i] = 0;
+    memset(w->animal_inner_model.data + i * 58 + 0x1a, 0, 4);
+}
+static void tick_auto_speciate(void *ctx, uint8_t *member,
+                               uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    DailyIoOwner owner;
+    ++w->stub_auto_speciate;
+    // Session 7: _AutoSpeciate lifted (src/daily.c).  The
+    // owner rebuilds cell indexes from the model; species
+    // creation appends within reserved proto capacity.
+    DailyIoOwner_init(&owner, w);
+    auto_speciate(&owner.io, member, species);
+    /* Hunt 6: member species were reassigned; alloc hints may
+     * now skip a dead slot of its new species. */
+    memset(tc->alloc_hint, 0, sizeof tc->alloc_hint);
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    w->state.gNumAnimalSpecies = (int16_t)w->zoo_protos.size;
+    w->state.gNumPlantSpecies = (int16_t)w->leaf_protos.size;
+}
+static uint8_t *tick_proto_inner_of(void *ctx, uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    size_t i;
+    for (i = 0; i < w->zoo_protos.size; ++i)
+        if (w->zoo_protos.data[i].bytes == species)
+            return w->zoo_proto_inner.data + i * 58;
+    for (i = 0; i < w->leaf_protos.size; ++i)
+        if (w->leaf_protos.data[i].bytes == species)
+            return w->leaf_proto_inner.data + i * 58;
+    return NULL;
+}
+static int16_t tick_try_birth(void *ctx, uint8_t *member, int32_t cell,
+                              int32_t x, int32_t y,
+                              int16_t species_index) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)x;
+    (void)y;
+    ++w->stub_try_birth;
+    return try_birth(&w->loop_state, member, cell, species_index,
+                     tc->layers, &w->rng, tc->hooks);
+}
+static void tick_compute_gest_grow_energy(void *ctx, uint8_t *member,
+                                          uint8_t *inner,
+                                          int32_t fertile_age) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    compute_gest_grow_energy(&w->loop_state, member, 1, inner, fertile_age);
+}
+static void tick_set_common_state(void *ctx, uint8_t *member,
+                                  uint8_t *inner, int32_t cell) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    set_common_state(&w->loop_state, member, inner, cell, tc->layers,
+                     &w->rng, tc->hooks);
+}
+static void tick_check_plant_mutation(void *ctx, uint8_t *plant,
+                                      uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    check_plant_mutation(plant, species, tc->hooks);
+}
+static uint8_t *tick_drop_a_seed(void *ctx, int16_t species_index,
+                                 int32_t x, int32_t y, uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    ++w->stub_drop_seed;
+    return drop_a_seed(&w->loop_state, species_index, x, y, species,
+                       tc->layers, tc->plant_ptrs, tc->plant_ptrs_size,
+                       tc->hooks);
+}
+static void tick_bring_seed_to_life(void *ctx, uint8_t *seed,
+                                    uint8_t *species, int32_t x, int32_t y,
+                                    uint8_t *parent) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    ++w->stub_bring_seed;
+    bring_seed_to_life(&w->loop_state, seed, species, x, y, parent,
+                       tc->layers, &w->rng, tc->hooks);
+}
+static void tick_try_plant_pollination(void *ctx, uint8_t *mate,
+                                       uint8_t *plant, uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    ++w->stub_pollinate;
+    try_plant_pollination(&w->loop_state, mate, plant, species, &w->rng,
+                          tc->hooks);
+}
+static void tick_give_seed_or_pollen(void *ctx, uint8_t *member,
+                                     uint8_t *plant) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    ++w->stub_give_pollen;
+    give_orgot_seed_or_pollen(&w->loop_state, member, plant,
+                              w->loop_state.give_pollen_mode, &w->rng,
+                              tc->hooks);
+}
+static void tick_try_to_eat_animal(void *ctx, uint8_t *member,
+                                   int32_t cell, uint8_t *prey,
+                                   int32_t prey_cell,
+                                   int16_t prey_species, uint8_t dir) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    ++w->stub_eat;
+    try_to_eat_animal(&w->loop_state, member, cell, prey, prey_cell,
+                      prey_species, dir, tc->layers, &w->rng, tc->hooks);
+}
+static void tick_eat_a_plant(void *ctx, uint8_t *member, int32_t cell,
+                             uint8_t *plant, int32_t plant_cell,
+                             int16_t plant_species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)cell;
+    ++w->stub_eat;
+    eat_a_plant(&w->loop_state, member, plant, plant_cell, plant_species,
+                tc->layers, tc->plant_ptrs, tc->plant_ptrs_size, &w->rng,
+                tc->hooks);
+}
+static void tick_eat_a_seed(void *ctx, uint8_t *member, int32_t cell) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    ++w->stub_eat;
+    eat_a_seed(&w->loop_state, member, cell, tc->layers, tc->plant_ptrs,
+               tc->plant_ptrs_size, &w->rng, tc->hooks);
+}
+static void tick_eat_fruit(void *ctx, uint8_t *member, int32_t cell,
+                           uint8_t *plant, int16_t plant_species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)cell;
+    ++w->stub_eat;
+    eat_fruit(&w->loop_state, member, plant, plant_species, &w->rng,
+              tc->hooks);
+}
+static void tick_try_eating_nectar(void *ctx, uint8_t *member,
+                                   int32_t cell, uint8_t *plant,
+                                   int16_t plant_species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)cell;
+    ++w->stub_eat;
+    try_eating_nectar(&w->loop_state, member, plant, plant_species,
+                      tc->layers, &w->rng, tc->hooks);
+}
+static void tick_eat_filter_food(void *ctx, uint8_t *member, int32_t cell,
+                                 int32_t x, int32_t y) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)cell;
+    ++w->stub_eat;
+    eat_filter_food(&w->loop_state, member, x, y, tc->layers, &w->rng,
+                    tc->hooks);
+}
+static void tick_try_for_sex(void *ctx, uint8_t *member, int32_t cell,
+                             int32_t x, int32_t y, uint8_t *species,
+                             uint8_t *mate) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)x;
+    (void)y;
+    ++w->stub_sex;
+    try_for_sex(&w->loop_state, member, cell, species, mate, tc->layers,
+                &w->rng, tc->hooks);
+}
+static void tick_share_food(void *ctx, uint8_t *member, uint8_t *mate,
+                            uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)species;
+    ++w->stub_share;
+    share_food_transfer(member, mate, tc->hooks);
+}
+static void tick_do_animal_move_nrg(void *ctx, int32_t cell,
+                                    uint8_t *member, int32_t x, int32_t y,
+                                    int16_t species_index) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    long ai;
+    ++w->stub_move;
+    do_animal_move_nrg(&w->loop_state, cell, member, x, y, species_index,
+                       tc->layers, &w->rng, tc->hooks);
+    ai = world_animal_index(w, member);
+    if (ai >= 0) {
+        const uint8_t *inner = w->animal_inner_model.data + (size_t)ai * 58;
+        int32_t nx = inner[0] | (inner[1] << 8);
+        int32_t new_cell = inner[2] * w->cols + nx;
+        if (new_cell != cell) {
+            if (cell >= 0 && (size_t)cell < w->animal_cell_index.size &&
+                w->animal_cell_index.data[(size_t)cell] == ai)
+                w->animal_cell_index.data[(size_t)cell] = -1;
+            if (new_cell >= 0 &&
+                (size_t)new_cell < w->animal_cell_index.size)
+                w->animal_cell_index.data[(size_t)new_cell] = (int32_t)ai;
+        }
+    }
+}
+static void tick_set_turn_direction(void *ctx, uint8_t *member,
+                                    uint8_t *inner) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    (void)member;
+    ++w->stub_turn;
+    set_turn_direction(&w->loop_state, inner, &w->rng);
+}
+static bool tick_cell_loop(void *ctx) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    return run_cell_loop(&w->loop_state, tc->layers, tc->plant_ptrs,
+                         tc->plant_ptrs_size, (const SpeciesArray *)tc->leaf, &w->rng, tc->hooks);
+}
+static void tick_clear_cell_bits(void *ctx) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    SlBytes *cell_lo = World_layer(w, kCellLo);
+    clear_cell_lo_bits(cell_lo->data, cell_lo->size, w->state.gNumCells);
+}
+static bool tick_animal_tick_loop(void *ctx) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    return run_animal_loop(&w->loop_state, tc->layers, (const SpeciesArray *)tc->zoo,
+                           (MemberListNode *const (*)[32])tc->heads,
+                           false, &w->rng, tc->hooks);
+}
+static bool tick_animal_daily_loop(void *ctx) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    return run_animal_loop(&w->loop_state, tc->layers, (const SpeciesArray *)tc->zoo,
+                           (MemberListNode *const (*)[32])tc->heads,
+                           true, &w->rng, tc->hooks);
+}
+
+/* Daily-block hook captures (was lambdas capturing this/owner/n).
+ * Lives on World_run_tick's stack for the daily block only. */
+typedef struct {
+    World *w;
+    DailyIoOwner *owner;
+    int32_t n;
+} DailyTickCtx;
+
+static void daily_move_food(void *ctx) {
+    DailyTickCtx *dc = (DailyTickCtx *)ctx;
+    World *w = dc->w;
+    MoveFoodIO io;
+    MoveFoodIO_init(&io);
+    io.pres = World_layer(w, kCellHi1)->data;
+    io.cell_lo = World_layer(w, kCellLo)->data;
+    io.num_cells = dc->n;
+    io.cols = w->cols;
+    io.rows = w->rows;
+    io.roving_food_sources = &w->state.gRovingFoodSources;
+    io.draw_all_map_cells = &w->state.gDrawAllMapCells;
+    io.draw_all_edit_tiles = &w->state.gDrawAllEditTiles;
+    move_food(&io, &w->rng);
+}
+static void daily_collect_garbage(void *ctx, bool is_animal, int16_t index,
+                                  uint8_t *proto) {
+    /* _CollectGarbage (4:0x5a4c) frees leading all-dead member
+     * blocks in the original and drops proto capacity (proto+0)
+     * by their slot counts; the freed blocks are unlinked, so
+     * each is subtracted exactly once.  The World model retains
+     * flat member slots for birth/populate reuse and frees
+     * nothing here, so capacity -- defined in this model as the
+     * retained-slot count per species -- must not move either.
+     * The previous wiring rebuilt the block list from the
+     * retained slots and subtracted it again every year,
+     * driving capacity negative for extinct species (session 19
+     * soak: SIMOFFIC capacity -1 by tick 1500, -2 by 2000).
+     * collect_garbage() itself (daily.c) is the faithful pure
+     * core and stays for callers that really free blocks. */
+    (void)ctx;
+    (void)is_animal;
+    (void)index;
+    (void)proto;
+}
+void World_run_tick(World *self) {
+    World *w = self;
+    const int32_t n = World_num_cells(w);
+    EngineLoopState *ls;
+    CellLayers layers;
+    SpeciesArray leaf;
+    SpeciesArray zoo;
+    uint8_t **plant_ptrs;
+    MemberListNode *nodes;
+    size_t nodes_size = 0, nodes_cap = 0;
+    MemberListNode *heads[32];
+    EngineLoopHooks hooks;
+    EngineHooks engine_hooks;
+    TickCtx tc;
+    size_t i;
+    if (n <= 0) return;
+    // _Dawdle iteration order (notes/biogamerec.md): gTime++ first,
+    // _DoDayCalculation, daily block iff gTimeOfDay==0, then engine.
+    ++w->ticks_run;
+    w->state.gTime = w->state.gTime == 2147483647
+                         ? -2147483647 - 1
+                         : w->state.gTime + 1;
+    do_day_calculation(&w->state);
+    // Reserve proto capacity so _AutoSpeciate species creation
+    // during the engine cannot reallocate protos under live
+    // species pointers.
+    SL_VEC_RESERVE(w->zoo_protos, 32);
+    SL_VEC_RESERVE(w->leaf_protos, 32);
+    SL_VEC_RESERVE(w->zoo_proto_inner, 32 * 58);
+    SL_VEC_RESERVE(w->leaf_proto_inner, 32 * 58);
+    // _Dawdle poacher dozer chance, before the daily block.
+    if (w->state.gPoacherInProgress != 0 &&
+        ((uint16_t)SimRng_random(&w->rng) & 0x7f) < 0x32) {
+        DailyIoOwner owner;
+        DailyIoOwner_init(&owner, w);
+        do_dozer(&owner.io);
+        DailyIoOwner_sync_populations(&owner);
+        DailyIoOwner_free(&owner);
+    }
+    if (w->state.gTimeOfDay == 0) {
+        // Session 7: daily-block bodies wired (disasters,
+        // soil/climate, census dispatch, reaper kills).
+        // Session 10/12: adjust/scramble/evaluation wired via
+        // make_daily_hooks, scramble randomize/populate on
+        // World-backed initialize storage.
+        DailyIoOwner owner;
+        DailyContext ctx;
+        DailyHooks hooks_daily;
+        DailyTickCtx dc;
+        DailyIoOwner_init(&owner, w);
+        DailyContext_init(&ctx);
+        ctx.state = &w->state;
+        ctx.rng = &w->rng;
+        ctx.weather = &w->weather;
+        ctx.sound_count = &w->sound_count;
+        ctx.zoo = (const DailyProtoArray *)&owner.io.zoo;
+        ctx.leaf = (const DailyProtoArray *)&owner.io.leaf;
+        ctx.bio = w->has_bio ? &w->bio : NULL;
+        ctx.species_stats_day.fn = daily_species_stats_day_cb;
+        ctx.species_stats_day.ctx = &owner.io;
+        hooks_daily = make_daily_hooks(&owner.io);
+        dc.w = w;
+        dc.owner = &owner;
+        dc.n = n;
+        hooks_daily.move_food.fn = daily_move_food;
+        hooks_daily.move_food.ctx = &dc;
+        hooks_daily.collect_garbage.fn = daily_collect_garbage;
+        hooks_daily.collect_garbage.ctx = &dc;
+        run_daily_block(&ctx, &hooks_daily);
+        DailyIoOwner_sync_populations(&owner);
+        DailyIoOwner_free(&owner);
+    }
+    ls = &w->loop_state;
+    // Sync segment-14 globals from SimState/weather.  Neighbourhood
+    // scratch (notably the plant edge byte, which the original never
+    // zeroes in _GetPlantNeighborhood) and backbone stats persist
+    // across ticks; host pointers are cleared (World may have been
+    // copied/moved since the last tick).
+    ls->time_of_day = w->state.gTimeOfDay;
+    ls->day = w->state.gDay;
+    ls->day_of_season = w->state.gDayOfSeason;
+    ls->the_season = w->state.gTheSeason;
+    ls->num_cells = n;
+    ls->ticks_per_day = (uint16_t)w->state.gTicksPerDay;
+    ls->cols = w->cols;
+    ls->cols_m1 = w->cols - 1;
+    ls->cols_p1 = w->cols + 1;
+    ls->rows_m1 = w->rows - 1;
+    ls->cols_exp = 0;
+    while ((1 << (ls->cols_exp + 1)) <= w->cols) ++ls->cols_exp;
+    ls->life_span_exp = (uint8_t)w->state.gLifeSpanExp;
+    ls->days_per_year_exp = (uint8_t)w->state.gDaysPerYearExp;
+    ls->ticks_per_day_exp = (uint8_t)w->state.gTicksPerDayExp;
+    ls->shifted_temp = w->weather.shifted_temp;
+    ls->shifted_rain = w->weather.shifted_rain;
+    ls->year_temp = w->weather.year_temp_factor;
+    ls->year_rain = w->weather.year_rain_factor;
+    ls->sun_krill_odds = (uint16_t)w->weather.sun_krill_odds;
+    ls->trail_redraw = (uint8_t)w->state.gTrailRedraw;
+    ls->music_on = w->state.gMusicOn;
+    ls->erosion_factor = w->state.gErosionFactor;
+    ls->last_birth_err = 0;
+    ls->bg_rad_long_val = w->state.gBgRadLongVal;
+    ls->bg_plant_rad_long_val = w->state.gBgPlantRadLongVal;
+    ls->hilite_orgot = NULL;
+    ls->sim_tick_animal_ptr = NULL;
+    ls->toxin_health_cost = w->state.gToxinHealthCost;
+    ls->old_age_health_cost = w->state.gOldAgeHealthCost;
+    ls->crowding_health_cost = w->state.gCrowdingHealthCost;
+    ls->plague_health_cost = w->state.gPlagueHealthCost;
+    ls->plague_or_std = w->state.gPlagueOrSTDInProgress;
+    ls->std_in_progress = w->state.gSTDInProgress;
+    memcpy(ls->direction_bit_table, w->state.gDirectionBitTable,
+           sizeof ls->direction_bit_table);
+    ls->plant_toxin_cost = (uint16_t)w->state.gPlantToxinHealthCost;
+    ls->plant_food_factor = (uint8_t)w->state.gPlantFoodFactor;
+    ls->plant_evap_factor = (uint8_t)w->state.gPlantEvapFactor;
+    ls->sun_factor = (uint16_t)w->weather.sun_factor;
+    ls->water_sun_factor = (uint16_t)w->weather.water_sun_factor;
+    ls->max_plant_health_gain = w->state.gMaxPlantHealthGain;
+    ls->no_sprout_health_loss = (uint16_t)w->state.gNoSproutHealthLoss;
+    ls->show_extinction = w->state.gShowExtinction;
+    ls->smitten = w->state.gSmitten;
+    ls->healing_cost_exp = (uint8_t)w->state.gHealingCostExp;
+    ls->growth_units_per_tick = (uint8_t)w->state.gGrowthUnitsPerTick;
+    ls->growth_units_no_inc = (uint16_t)w->state.gGrowthUnitsNoInc;
+    ls->drop_seed_tick_odds = (uint16_t)w->state.gDropSeedTickOdds;
+    ls->life_ops_tool = w->state.gLifeOpsTool;
+    ls->life_ops_tool_on = w->state.gLifeOpsToolOn;
+    ls->drive_hilite_orgot = w->state.gDriveHiliteOrgot;
+    ls->option_key = w->state.gOptionKey;
+    // Session 6 action-body globals.
+    ls->animal_food_value_exp = (uint8_t)w->state.gAnimalFoodValueExp;
+    ls->plant_food_value_exp = (uint8_t)w->state.gPlantFoodValueExp;
+    ls->seeds_food_value_exp = (uint8_t)w->state.gSeedsFoodValueExp;
+    ls->filter_food_value_exp = (uint8_t)w->state.gFilterFoodValueExp;
+    ls->nectar_food_value_exp = (uint8_t)w->state.gNectarFoodValueExp;
+    ls->fruit_food_value_exp = (uint8_t)w->state.gFruitFoodValueExp;
+    ls->fly_cost = w->state.gFlyCost;
+    ls->walk_cost = w->state.gWalkCost;
+    ls->climb_cost = w->state.gClimbCost;
+    ls->swim_cost = w->state.gSwimCost;
+    ls->walk_up_cost = w->state.gWalkUpCost;
+    memcpy(ls->move_mode_nrg, w->state.gMoveModeNRG,
+           sizeof ls->move_mode_nrg);
+    memcpy(ls->d_loss, w->state.gDLoss, sizeof ls->d_loss);
+    memcpy(ls->a_loss, w->state.gALoss, sizeof ls->a_loss);
+    ls->tall_walls = w->state.gTallWalls;
+    ls->gestation_cost_exp = w->state.gGestationCostExp;
+    ls->growth_cost_exp = (uint8_t)w->state.gGrowthCostExp;
+    ls->mutation_exp = w->state.gMutationExp;
+    ls->replicate_sloppy = w->state.gReplicateSloppy;
+    ls->replicate_error_offset = w->state.gReplicateErrorOffset;
+    ls->auto_speciate_on = w->state.gAutoSpeciateOn;
+    ls->use_alternate_ga = w->state.gUseAlternateGA;
+    ls->num_cross_overs = w->state.gNumCrossOvers;
+    ls->num_plant_species = w->state.gNumPlantSpecies;
+    ls->num_animal_species = w->state.gNumAnimalSpecies;
+    memcpy(ls->meat_gene_order, w->state.gMeatGeneOrder,
+           sizeof ls->meat_gene_order);
+    memcpy(ls->leaf_gene_order, w->state.gLeafGeneOrder,
+           sizeof ls->leaf_gene_order);
+    ls->selected_scenario = w->state.gTheSelectedScenario;
+    for (i = 0; i < 32; ++i)
+        ls->krill_pred_stats[i] =
+            (int32_t)((uint16_t)w->state.gKrillPredStats[2 * i] |
+                      ((uint32_t)(uint16_t)
+                           w->state.gKrillPredStats[2 * i + 1]
+                       << 16));
+    ls->death_extra = 0;
+    ls->kill_make_bones = true;
+    ls->kill_sound = true;
+    // Reserve slot capacity so birth/seed appends during the tick
+    // cannot reallocate the flat model and invalidate the member
+    // pointers taken below (plant_ptrs, member-list nodes).
+    {
+        const size_t extra = 16384;
+        if (w->plant_member_model.cap <
+            w->plant_member_model.size + extra * 0x26)
+            SL_VEC_RESERVE(w->plant_member_model,
+                           (w->plant_member_species.size + extra) * 0x26);
+        if (w->animal_member_model.cap <
+            w->animal_member_model.size + extra * 0x26)
+            SL_VEC_RESERVE(w->animal_member_model,
+                           (w->animal_member_species.size + extra) * 0x26);
+        if (w->animal_inner_model.cap <
+            w->animal_inner_model.size + extra * 58)
+            SL_VEC_RESERVE(w->animal_inner_model,
+                           (w->animal_member_species.size + extra) * 58);
+        if (w->plant_pollen.cap < w->plant_pollen.size + extra * 10)
+            SL_VEC_RESERVE(w->plant_pollen,
+                           (w->plant_member_species.size + extra) * 10);
+        if (w->animal_pollen.cap < w->animal_pollen.size + extra * 10)
+            SL_VEC_RESERVE(w->animal_pollen,
+                           (w->animal_member_species.size + extra) * 10);
+        if (w->animal_fathers.cap < w->animal_fathers.size + extra * 34)
+            SL_VEC_RESERVE(w->animal_fathers,
+                           (w->animal_member_species.size + extra) * 34);
+        if (w->plant_member_species.cap <
+            w->plant_member_species.size + extra)
+            SL_VEC_RESERVE(w->plant_member_species,
+                           w->plant_member_species.size + extra);
+        if (w->plant_member_cell.cap < w->plant_member_cell.size + extra)
+            SL_VEC_RESERVE(w->plant_member_cell,
+                           w->plant_member_cell.size + extra);
+        if (w->animal_member_species.cap <
+            w->animal_member_species.size + extra)
+            SL_VEC_RESERVE(w->animal_member_species,
+                           w->animal_member_species.size + extra);
+        if (w->plant_has_pollen.cap < w->plant_has_pollen.size + extra)
+            SL_VEC_RESERVE(w->plant_has_pollen,
+                           w->plant_has_pollen.size + extra);
+        if (w->animal_has_pollen.cap < w->animal_has_pollen.size + extra)
+            SL_VEC_RESERVE(w->animal_has_pollen,
+                           w->animal_has_pollen.size + extra);
+        if (w->animal_has_fathers.cap < w->animal_has_fathers.size + extra)
+            SL_VEC_RESERVE(w->animal_has_fathers,
+                           w->animal_has_fathers.size + extra);
+    }
+
+    CellLayers_init(&layers);
+    layers.pres.p = World_layer(w, kCellHi1)->data;  // _gPresPtr alias
+    layers.pres.n =
+        sl_min_sz(World_layer(w, kCellHi1)->size, (size_t)n);
+    layers.cell_lo.p = World_layer(w, kCellLo)->data;
+    layers.cell_lo.n = sl_min_sz(World_layer(w, kCellLo)->size, (size_t)n);
+    layers.plant_cell.p = World_layer(w, kPlantCell)->data;
+    layers.plant_cell.n =
+        sl_min_sz(World_layer(w, kPlantCell)->size, (size_t)n);
+    layers.animal_cell.p = World_layer(w, kAnimalCell)->data;
+    layers.animal_cell.n =
+        sl_min_sz(World_layer(w, kAnimalCell)->size, (size_t)n);
+    layers.trail.p = World_layer(w, kTrailCell)->data;
+    layers.trail.n = sl_min_sz(World_layer(w, kTrailCell)->size, (size_t)n);
+
+    memset(leaf, 0, sizeof leaf);
+    memset(zoo, 0, sizeof zoo);
+    for (i = 0; i < w->leaf_protos.size && i < 32; ++i)
+        leaf[i] = w->leaf_protos.data[i].bytes;
+    for (i = 0; i < w->zoo_protos.size && i < 32; ++i)
+        zoo[i] = w->zoo_protos.data[i].bytes;
+
+    plant_ptrs = (uint8_t **)sl_calloc((size_t)n, sizeof *plant_ptrs);
+    for (i = 0; i < w->plant_member_species.size; ++i) {
+        int32_t cell = w->plant_member_cell.data[i];
+        uint8_t *member = w->plant_member_model.data + i * 0x26;
+        if ((member[8] & 1) && cell >= 0 && cell < n)
+            plant_ptrs[(size_t)cell] = member;
+    }
+
+    SL_VEC_CLEAR(w->animal_cell_index);
+    SL_VEC_RESIZE(w->animal_cell_index, (size_t)n);
+    for (i = 0; i < w->animal_cell_index.size; ++i)
+        w->animal_cell_index.data[i] = -1;
+    for (i = 0; i < w->animal_member_species.size; ++i) {
+        uint8_t *member = w->animal_member_model.data + i * 0x26;
+        const uint8_t *inner;
+        int32_t ix, cell;
+        if (!(member[8] & 1)) continue;
+        inner = w->animal_inner_model.data + i * 58;
+        ix = inner[0] | (inner[1] << 8);
+        cell = inner[2] * w->cols + ix;
+        if (cell >= 0 && cell < n)
+            w->animal_cell_index.data[(size_t)cell] = (int32_t)i;
+    }
+
+    // One MemberListNode per contiguous run of a species: loaded
+    // animals form one run per species; newborns appended during
+    // earlier ticks form later runs of their species.
+    nodes = NULL;
+    memset(heads, 0, sizeof heads);
+    {
+        MemberListNode *tails[32];
+        size_t run;
+        memset(tails, 0, sizeof tails);
+        i = 0;
+        while (i < w->animal_member_species.size) {
+            size_t begin = i;
+            uint16_t sp = w->animal_member_species.data[i];
+            MemberListNode node;
+            while (i < w->animal_member_species.size &&
+                   w->animal_member_species.data[i] == sp)
+                ++i;
+            if (sp >= 32) continue;
+            MemberListNode_init(&node);
+            node.next = NULL;
+            node.count = (int16_t)(i - begin);
+            node.members = w->animal_member_model.data + begin * 0x26;
+            if (nodes_size == nodes_cap) {
+                nodes_cap = nodes_cap ? nodes_cap * 2 : 16;
+                nodes = (MemberListNode *)sl_realloc(
+                    nodes, nodes_cap * sizeof *nodes);
+            }
+            nodes[nodes_size++] = node;
+        }
+        // Link after the vector is complete (stable addresses).
+        run = 0;
+        i = 0;
+        while (i < w->animal_member_species.size) {
+            uint16_t sp = w->animal_member_species.data[i];
+            MemberListNode *node;
+            while (i < w->animal_member_species.size &&
+                   w->animal_member_species.data[i] == sp)
+                ++i;
+            if (sp >= 32) continue;
+            node = &nodes[run++];
+            if (tails[sp])
+                tails[sp]->next = node;
+            else
+                heads[sp] = node;
+            tails[sp] = node;
+        }
+    }
+
+    EngineLoopHooks_init(&hooks);
+    memset(tc.alloc_hint, 0, sizeof tc.alloc_hint);
+    tc.w = w;
+    tc.layers = &layers;
+    tc.plant_ptrs = plant_ptrs;
+    tc.plant_ptrs_size = (size_t)n;
+    tc.hooks = &hooks;
+    tc.leaf = &leaf;
+    tc.zoo = &zoo;
+    tc.heads = &heads;
+    tc.n = n;
+#define TICK_HOOK(field, fnname)        \
+    do {                                \
+        hooks.field.fn = fnname;        \
+        hooks.field.ctx = &tc;          \
+    } while (0)
+    TICK_HOOK(death_in_species, tick_death_in_species);
+    TICK_HOOK(kill_off_orgot, tick_kill_off_orgot);
+    hooks.frame_dirty.fn = noop_frame_dirty;
+    hooks.frame_dirty.ctx = NULL;
+    TICK_HOOK(sprout_plant, tick_sprout_plant);
+    TICK_HOOK(drop_leaves, tick_drop_leaves);
+    TICK_HOOK(plant_metabolism, tick_plant_metabolism);
+    TICK_HOOK(tick_energy, tick_tick_energy);
+    TICK_HOOK(inner_of, tick_inner_of);
+    TICK_HOOK(pollen_of, tick_pollen_of);
+    TICK_HOOK(get_animal_species, tick_get_animal_species);
+    TICK_HOOK(get_plant_species, tick_get_plant_species);
+    TICK_HOOK(find_orgot_xy_species, tick_find_orgot_xy_species);
+    TICK_HOOK(find_animal_at_cell, tick_find_animal_at_cell);
+    TICK_HOOK(forget_pollen, tick_forget_pollen);
+    TICK_HOOK(forget_fathers, tick_forget_fathers);
+    TICK_HOOK(alloc_orgot_slot, tick_alloc_orgot_slot);
+    TICK_HOOK(pollen_of_any, tick_pollen_of_any);
+    TICK_HOOK(ensure_pollen, tick_ensure_pollen);
+    TICK_HOOK(fathers_of, tick_fathers_of);
+    TICK_HOOK(ensure_fathers, tick_ensure_fathers);
+    TICK_HOOK(forget_fathers_member, tick_forget_fathers_member);
+    TICK_HOOK(auto_speciate, tick_auto_speciate);
+    TICK_HOOK(proto_inner_of, tick_proto_inner_of);
+    TICK_HOOK(try_birth, tick_try_birth);
+    TICK_HOOK(compute_gest_grow_energy, tick_compute_gest_grow_energy);
+    TICK_HOOK(set_common_state, tick_set_common_state);
+    TICK_HOOK(check_plant_mutation, tick_check_plant_mutation);
+    wire_history_and_consistency(w, &hooks);
+    hooks.begin_song.fn = pres_engine_begin_song;
+    hooks.begin_song.ctx = w;
+    hooks.pop_verification.fn = noop_void;
+    hooks.pop_verification.ctx = NULL;
+    hooks.forget_animal_stuff.fn = noop_member;
+    hooks.forget_animal_stuff.ctx = NULL;
+    hooks.unhilite_orgot.fn = noop_void;
+    hooks.unhilite_orgot.ctx = NULL;
+    hooks.show_disaster_dialog.fn = pres_engine_dialog;
+    hooks.show_disaster_dialog.ctx = w;
+    hooks.show_general_dialog.fn = noop_void;
+    hooks.show_general_dialog.ctx = NULL;
+    hooks.play_sound.fn = pres_engine_play_sound;
+    hooks.play_sound.ctx = w;
+    hooks.service_song.fn = pres_engine_service_song;
+    hooks.service_song.ctx = w;
+    hooks.dump_orgot_sex_data.fn = noop_dump;
+    hooks.dump_orgot_sex_data.ctx = NULL;
+    TICK_HOOK(drop_a_seed, tick_drop_a_seed);
+    TICK_HOOK(bring_seed_to_life, tick_bring_seed_to_life);
+    TICK_HOOK(try_plant_pollination, tick_try_plant_pollination);
+    TICK_HOOK(give_seed_or_pollen, tick_give_seed_or_pollen);
+    TICK_HOOK(try_to_eat_animal, tick_try_to_eat_animal);
+    TICK_HOOK(eat_a_plant, tick_eat_a_plant);
+    TICK_HOOK(eat_a_seed, tick_eat_a_seed);
+    TICK_HOOK(eat_fruit, tick_eat_fruit);
+    TICK_HOOK(try_eating_nectar, tick_try_eating_nectar);
+    TICK_HOOK(eat_filter_food, tick_eat_filter_food);
+    TICK_HOOK(try_for_sex, tick_try_for_sex);
+    TICK_HOOK(share_food, tick_share_food);
+    TICK_HOOK(do_animal_move_nrg, tick_do_animal_move_nrg);
+    TICK_HOOK(set_turn_direction, tick_set_turn_direction);
+#undef TICK_HOOK
+    // mouse_override intentionally unset (headless).
+
+    EngineHooks_init(&engine_hooks);
+    engine_hooks.cell_loop.fn = tick_cell_loop;
+    engine_hooks.cell_loop.ctx = &tc;
+    engine_hooks.clear_cell_bits.fn = tick_clear_cell_bits;
+    engine_hooks.clear_cell_bits.ctx = &tc;
+    engine_hooks.animal_tick_loop.fn = tick_animal_tick_loop;
+    engine_hooks.animal_tick_loop.ctx = &tc;
+    engine_hooks.animal_daily_loop.fn = tick_animal_daily_loop;
+    engine_hooks.animal_daily_loop.ctx = &tc;
+    run_sim_life_engine(&w->state, &engine_hooks);
+
+    free(plant_ptrs);
+    free(nodes);
+
+    // _Dawdle fire step, after the engine: every
+    // ((gTicksPerDay+1)>>2) ticks while a fire is in progress;
+    // _CheckIfFireOut on the daily tick.
+    if (w->state.gFireInProgress != 0) {
+        const int32_t period = (w->state.gTicksPerDay + 1) >> 2;
+        if (period > 0 && w->state.gTimeOfDay % period == 0) {
+            DailyIoOwner owner;
+            DailyIoOwner_init(&owner, w);
+            do_fire(&owner.io);
+            if (w->state.gTimeOfDay == 0)
+                daily_check_if_fire_out(&owner.io);
+            DailyIoOwner_sync_populations(&owner);
+            DailyIoOwner_free(&owner);
+        }
+    }
+
+    for (i = 0; i < 32; ++i) {
+        w->state.gKrillPredStats[2 * i] =
+            (int16_t)(ls->krill_pred_stats[i] & 0xffff);
+        w->state.gKrillPredStats[2 * i + 1] =
+            (int16_t)(((uint32_t)ls->krill_pred_stats[i] >> 16) & 0xffff);
+    }
+    w->state.gPlantPopulation = ls->plant_population;
+    w->state.gAnimalPopulation = ls->animal_population;
+    w->state.gWorldPopulation = ls->world_population;
+    w->cells_visited = ls->stat_cells_visited;
+    w->trail_cleared = ls->stat_trail_cleared;
+    w->krill_gate_draws = ls->stat_krill_gate_draws;
+    w->krill_steps = ls->stat_krill_steps;
+    w->last_animal_start_species = ls->last_animal_start_species;
+}
+
+void World_run_ticks(World *self, int64_t n) {
+    int64_t i;
+    for (i = 0; i < n; ++i) World_run_tick(self);
+}
+
+bool World_apply_disaster_command(World *self, int id,
+                                  bool turning_on) {
+    DailyIoOwner owner;
+    DailyWorldIO *io;
+    if (World_num_cells(self) <= 0) return false;
+    DailyIoOwner_init(&owner, self);
+    io = &owner.io;
+    switch (id) {
+        case 0x888:
+            if (turning_on) start_the_plague(io);
+            else end_the_plague(io);
+            break;
+        case 0x7f4:
+            if (turning_on) start_the_std(io);
+            else end_the_std(io);
+            break;
+        case 0x884:
+            if (turning_on) daily_start_heat_wave(io);
+            else daily_end_heat_wave(io);
+            break;
+        case 0x88c:
+            if (turning_on) daily_start_cold_wave(io);
+            else daily_end_cold_wave(io);
+            break;
+        case 0x885:
+            if (turning_on) start_flood(io);
+            else daily_end_of_flood(io);
+            break;
+        case 0x886:
+            if (turning_on) start_drought(io);
+            else daily_end_of_drought(io);
+            break;
+        case 0x882:
+            if (turning_on) {
+                /* _DoCommandB fire count: option key held ->
+                 * (QRandom & 0xff) + 0x1f, else (QRandom & 7)
+                 * + 1. */
+                const uint16_t roll =
+                    (uint16_t)SimRng_q_random(&self->rng);
+                start_a_fire(io, self->state.gOptionKey == 1
+                                     ? (roll & 0xff) + 0x1f
+                                     : (roll & 7) + 1);
+            } else {
+                extinguish_fires(io);
+            }
+            break;
+        case 0x866:
+            if (turning_on) start_dozer(io);
+            else end_dozer(io);
+            break;
+        case 0x841:
+            do_comet_strike(io);
+            break;
+        case 0x843:
+            teleport_disaster(io);
+            break;
+        default:
+            DailyIoOwner_free(&owner);
+            return false;
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return true;
+}
+
+/* ---- Species storage public entry points (session 12) ------- */
+bool World_set_species_tile_bank(World *self, const uint8_t *bank,
+                                 int32_t tiles) {
+    if (!self || tiles < 0 || tiles > 65536 ||
+        (tiles > 0 && !bank))
+        return false;
+    sl_bytes_clear(&self->species_tile_bank);
+    if (tiles > 0)
+        sl_bytes_append(&self->species_tile_bank, bank,
+                        (size_t)tiles * 128);
+    self->species_tile_bank_tiles = tiles;
+    return true;
+}
+bool World_read_species_tile_bank(const World *self, uint8_t *dst,
+                                  int32_t tiles) {
+    if (!self || !dst || tiles <= 0 ||
+        self->species_tile_bank_tiles < tiles ||
+        self->species_tile_bank.size < (size_t)tiles * 128)
+        return false;
+    memcpy(dst, self->species_tile_bank.data, (size_t)tiles * 128);
+    return true;
+}
+uint8_t *World_initialize_species(World *self, bool is_animal,
+                                  int16_t index, const char *name) {
+    DailyIoOwner owner;
+    Proto1012Vec *protos;
+    bool append;
+    uint8_t *proto;
+    if (!self || World_num_cells(self) <= 0) return NULL;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    append = index >= 0 && (size_t)index == protos->size;
+    DailyIoOwner_init(&owner, self);
+    proto = owner_initialize_species(&owner, is_animal, index, name);
+    if (proto && append) {
+        /* is_new caller duty (randomize_tail does the same). */
+        int16_t *count = is_animal ? &self->state.gNumAnimalSpecies
+                                   : &self->state.gNumPlantSpecies;
+        if (*count < index + 1) *count = (int16_t)(index + 1);
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return proto;
+}
+int32_t World_free_one_species(World *self, bool is_animal,
+                               int16_t index) {
+    DailyIoOwner owner;
+    Proto1012Vec *protos;
+    int32_t killed;
+    if (!self || World_num_cells(self) <= 0) return -1;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    if (index < 0 || (size_t)index >= protos->size) return -1;
+    DailyIoOwner_init(&owner, self);
+    killed = owner_free_one_species_impl(
+        &owner, is_animal, index, protos->data[index].bytes);
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return killed;
+}
+void World_scramble_extinct_species(World *self) {
+    DailyIoOwner owner;
+    if (!self || World_num_cells(self) <= 0) return;
+    world_reserve_species_storage(self);
+    DailyIoOwner_init(&owner, self);
+    scramble_extinct_species(&owner.io, 0);
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    /* Species counts are bumped by randomize_tail's is_new
+     * path, exactly as in the daily-block call. */
+}
+
+/* FNV-1a (was a local struct with methods). */
+typedef struct {
+    uint64_t h;
+} Fnv1a;
+static void fnv_init(Fnv1a *f) { f->h = 14695981039346656037ull; }
+static void fnv_bytes(Fnv1a *f, const uint8_t *data, size_t size) {
+    size_t i;
+    for (i = 0; i < size; ++i) {
+        f->h ^= data[i];
+        f->h *= 1099511628211ull;
+    }
+}
+static void fnv_slbytes(Fnv1a *f, const SlBytes *b) {
+    fnv_bytes(f, b->data, b->size);
+}
+static void fnv_u32(Fnv1a *f, uint32_t v) {
+    uint8_t b[4];
+    b[0] = (uint8_t)v;
+    b[1] = (uint8_t)(v >> 8);
+    b[2] = (uint8_t)(v >> 16);
+    b[3] = (uint8_t)(v >> 24);
+    fnv_bytes(f, b, sizeof b);
+}
+static void fnv_u64(Fnv1a *f, uint64_t v) {
+    fnv_u32(f, (uint32_t)v);
+    fnv_u32(f, (uint32_t)(v >> 32));
+}
+static void fnv_i32(Fnv1a *f, int32_t v) { fnv_u32(f, (uint32_t)v); }
+static void fnv_i16(Fnv1a *f, int16_t v) {
+    uint8_t b[2];
+    b[0] = (uint8_t)v;
+    b[1] = (uint8_t)((uint16_t)v >> 8);
+    fnv_bytes(f, b, sizeof b);
+}
+
+void World_plague_cells(const World *self, uint8_t *out, size_t n) {
+    size_t i, count;
+    if (!out) return;
+    memset(out, 0, n);
+    if (!self || self->cols <= 0) return;
+    count = self->animal_member_model.size / 0x26;
+    for (i = 0; i < count; ++i) {
+        const uint8_t *member =
+            self->animal_member_model.data + i * 0x26;
+        const uint8_t *inner;
+        int32_t x, y, cell;
+        if (!(member[8] & 1) || !(member[8] & 2)) continue;
+        if (self->animal_inner_model.size < (i + 1) * 58)
+            continue;
+        inner = self->animal_inner_model.data + i * 58;
+        x = inner[0] | (inner[1] << 8);
+        y = inner[2];
+        cell = y * self->cols + x;
+        if (cell >= 0 && (size_t)cell < n) out[cell] = 1;
+    }
+}
+uint64_t World_grid_checksum(const World *self) {
+    Fnv1a f;
+    int i;
+    fnv_init(&f);
+    fnv_i32(&f, self->rows);
+    fnv_i32(&f, self->cols);
+    for (i = 0; i < kLayerCount; ++i) fnv_slbytes(&f, &self->layers[i]);
+    return f.h;
+}
+
+uint64_t World_checksum(const World *self) {
+    Fnv1a f;
+    size_t i;
+    int j;
+    fnv_init(&f);
+    // Defined state fields (little-endian, fixed width).  WINGALF
+    // summary and backbone stats are deliberately excluded: they are
+    // not simulation state.
+    fnv_i32(&f, self->rows);
+    fnv_i32(&f, self->cols);
+    fnv_u32(&f, self->lif_flags);
+    fnv_bytes(&f, (const uint8_t *)self->world_name.data,
+              self->world_name.size);
+    fnv_u64(&f, self->ticks_run);
+    fnv_i32(&f, self->state.gTime);
+    fnv_i32(&f, self->state.gDay);
+    fnv_i32(&f, self->state.gYear);
+    fnv_i32(&f, self->state.gTimeOfDay);
+    fnv_i16(&f, self->state.gDayOfSeason);
+    fnv_i16(&f, self->state.gTheSeason);
+    fnv_i32(&f, self->state.gNumCells);
+    fnv_i16(&f, self->state.gNumPlantSpecies);
+    fnv_i16(&f, self->state.gNumAnimalSpecies);
+    fnv_i32(&f, self->state.gPlantPopulation);
+    fnv_i32(&f, self->state.gAnimalPopulation);
+    fnv_i32(&f, self->state.gWorldPopulation);
+    fnv_i16(&f, self->state.gDaysPerYear);
+    fnv_i16(&f, self->state.gTicksPerDay);
+    fnv_i16(&f, self->state.gSunFactor);
+    fnv_i16(&f, self->state.gYearRainFactor);
+    fnv_i16(&f, self->state.gYearTempFactor);
+    fnv_i16(&f, self->state.gSunKrillOdds);
+    fnv_i16(&f, self->state.gTrailRedraw);
+    fnv_i32(&f, SimRng_get_qrand_seed(&self->rng));
+    // SimRng_crt has no const overload; raw_seed is read-only.
+    fnv_u32(&f, MsCrtRand_raw_seed(SimRng_crt((SimRng *)&self->rng)));
+    // Session 5: weather factors, persistent neighbourhood edge
+    // byte, and the decoded engine model are simulation state now.
+    fnv_i16(&f, self->weather.sun_factor);
+    fnv_i16(&f, self->weather.water_sun_factor);
+    fnv_i16(&f, self->weather.sun_krill_odds);
+    fnv_i16(&f, self->weather.year_rain_factor);
+    fnv_i16(&f, self->weather.shifted_rain);
+    fnv_i16(&f, self->weather.year_temp_factor);
+    fnv_i16(&f, self->weather.shifted_temp);
+    fnv_u32(&f, self->loop_state.nabes_edge);
+    for (i = 0; i < self->leaf_protos.size; ++i)
+        fnv_bytes(&f, self->leaf_protos.data[i].bytes,
+                  sizeof self->leaf_protos.data[i].bytes);
+    for (i = 0; i < self->zoo_protos.size; ++i)
+        fnv_bytes(&f, self->zoo_protos.data[i].bytes,
+                  sizeof self->zoo_protos.data[i].bytes);
+    fnv_slbytes(&f, &self->plant_member_model);
+    fnv_slbytes(&f, &self->animal_member_model);
+    fnv_slbytes(&f, &self->animal_inner_model);
+    fnv_slbytes(&f, &self->plant_pollen);
+    fnv_slbytes(&f, &self->animal_pollen);
+    fnv_slbytes(&f, &self->animal_fathers);
+    for (j = 0; j < kLayerCount; ++j) fnv_slbytes(&f, &self->layers[j]);
+    for (i = 0; i < self->plant_records.size; ++i)
+        fnv_slbytes(&f, &self->plant_records.data[i].raw);
+    for (i = 0; i < self->animal_records.size; ++i)
+        fnv_slbytes(&f, &self->animal_records.data[i].raw);
+    for (i = 0; i < self->plant_members.size; ++i)
+        fnv_slbytes(&f, &self->plant_members.data[i].raw);
+    for (i = 0; i < self->animal_members.size; ++i)
+        fnv_slbytes(&f, &self->animal_members.data[i].raw);
+    return f.h;
+}
+
+bool World_save_lif(const World *self, SlBytes *out,
+                    const LifSaveOptions *options, SlString *error) {
+    LifFile base;
+    EditedWorldView view;
+    LifSaveOptions opts;
+    bool ok;
+    size_t i;
+    if (!self->has_lif_base)
+        return fail(error,
+                    "save_lif: no loaded .LIF base (synthetic world)");
+    // Container/name/icon preservation from the loaded file, but
+    // species records from the live model: autospeciated species
+    // were appended there (copy of the source record, icons
+    // included) and deleted species erased, so indices align
+    // with the live protos.
+    LifFile_init(&base);
+    LifFile_copy(&base, &self->lif_base);
+    species_vec_copy(&base.plant_records, &self->plant_records);
+    species_vec_copy(&base.animal_records, &self->animal_records);
+    EditedWorldView_init(&view);
+    view.rows = self->rows;
+    view.cols = self->cols;
+    for (i = 0; i < (size_t)kLayerCount; ++i) {
+        view.layers[i].data = self->layers[i].data;
+        view.layers[i].size = self->layers[i].size;
+    }
+    view.leaf_protos.data = self->leaf_protos.data;
+    view.leaf_protos.size = self->leaf_protos.size;
+    view.zoo_protos.data = self->zoo_protos.data;
+    view.zoo_protos.size = self->zoo_protos.size;
+    view.leaf_proto_inner.data = self->leaf_proto_inner.data;
+    view.leaf_proto_inner.size = self->leaf_proto_inner.size;
+    view.zoo_proto_inner.data = self->zoo_proto_inner.data;
+    view.zoo_proto_inner.size = self->zoo_proto_inner.size;
+    view.plant_member_model.data = self->plant_member_model.data;
+    view.plant_member_model.size = self->plant_member_model.size;
+    view.plant_member_species.data = self->plant_member_species.data;
+    view.plant_member_species.size = self->plant_member_species.size;
+    view.plant_member_cell.data = self->plant_member_cell.data;
+    view.plant_member_cell.size = self->plant_member_cell.size;
+    view.plant_pollen.data = self->plant_pollen.data;
+    view.plant_pollen.size = self->plant_pollen.size;
+    view.plant_has_pollen.data = self->plant_has_pollen.data;
+    view.plant_has_pollen.size = self->plant_has_pollen.size;
+    view.animal_member_model.data = self->animal_member_model.data;
+    view.animal_member_model.size = self->animal_member_model.size;
+    view.animal_member_species.data = self->animal_member_species.data;
+    view.animal_member_species.size = self->animal_member_species.size;
+    view.animal_inner_model.data = self->animal_inner_model.data;
+    view.animal_inner_model.size = self->animal_inner_model.size;
+    view.animal_pollen.data = self->animal_pollen.data;
+    view.animal_pollen.size = self->animal_pollen.size;
+    view.animal_has_pollen.data = self->animal_has_pollen.data;
+    view.animal_has_pollen.size = self->animal_has_pollen.size;
+    view.animal_fathers.data = self->animal_fathers.data;
+    view.animal_fathers.size = self->animal_fathers.size;
+    view.animal_has_fathers.data = self->animal_has_fathers.data;
+    view.animal_has_fathers.size = self->animal_has_fathers.size;
+    LifSaveOptions_init(&opts);
+    if (options) LifSaveOptions_copy(&opts, options);
+    if (!opts.world_name.has && self->world_name.size != 0) {
+        opts.world_name.has = true;
+        sl_string_assign_n(&opts.world_name.value, self->world_name.data,
+                           self->world_name.size);
+    }
+    {
+        /* Mutant counters: sync live World fields into the bio
+         * copy (session 19 hunt 2; see load side). */
+        BioGameState bio = self->bio;
+        bio.gLeafMutantNum = self->leaf_mutant_num;
+        bio.gMeatMutantNum = self->meat_mutant_num;
+        ok = save_edited_world(&base, &view, &bio, &self->state,
+                               SimRng_get_qrand_seed(&self->rng), &opts,
+                               out, error);
+    }
+    LifSaveOptions_free(&opts);
+    EditedWorldView_free(&view);
+    LifFile_free(&base);
+    return ok;
+}
+
+void World_summary(const World *self, WorldSummary *out) {
+    WorldSummary_free(out);
+    sl_string_assign_n(&out->world_name, self->world_name.data,
+                       self->world_name.size);
+    sl_string_assign_n(&out->source_path, self->source_path.data,
+                       self->source_path.size);
+    out->rows = self->rows;
+    out->cols = self->cols;
+    out->plant_species = self->plant_records.size;
+    out->animal_species = self->animal_records.size;
+    out->plant_members = self->plant_members.size;
+    out->animal_members = self->animal_members.size;
+    out->day = self->state.gDay;
+    out->year = self->state.gYear;
+    out->time_of_day = self->state.gTimeOfDay;
+    out->season = self->state.gTheSeason;
+    out->day_of_season = self->state.gDayOfSeason;
+    out->ticks_run = self->ticks_run;
+    out->has_wingalf = self->wingalf.has;
+    out->wingalf_records =
+        self->wingalf.has ? self->wingalf.value.record_count : 0;
+    out->checksum = World_checksum(self);
+}
+
+void WorldSummary_to_string(const WorldSummary *self, SlString *out) {
+    char wingalf_buf[32];
+    char buf[1024];
+    if (self->has_wingalf)
+        snprintf(wingalf_buf, sizeof wingalf_buf, "%u",
+                 (unsigned)self->wingalf_records);
+    else
+        snprintf(wingalf_buf, sizeof wingalf_buf, "none");
+    snprintf(buf, sizeof buf,
+             "world '%s' source=%s grid=%dx%d plant_species=%zu "
+             "animal_species=%zu plant_members=%zu animal_members=%zu "
+             "day=%d year=%d time_of_day=%d season=%d day_of_season=%d "
+             "ticks=%llu wingalf_records=%s checksum=0x%016llx",
+             self->world_name.data ? self->world_name.data : "",
+             self->source_path.size ? self->source_path.data : "synthetic",
+             (int)self->rows, (int)self->cols, self->plant_species,
+             self->animal_species, self->plant_members,
+             self->animal_members, (int)self->day, (int)self->year,
+             (int)self->time_of_day, (int)self->season,
+             (int)self->day_of_season,
+             (unsigned long long)self->ticks_run, wingalf_buf,
+             (unsigned long long)self->checksum);
+    sl_string_assign(out, buf);
+}

@@ -1,0 +1,2868 @@
+/* Port entry point (session 4 vertical slice).
+ *
+ * Exercises the lifted SIMINIT defaults, the platform abstraction,
+ * and the software renderer end to end.  The grid drawn here is a
+ * deterministic synthetic pattern (make_synthetic_grid), NOT
+ * simulation output when no world is loaded.  Session 8 wires
+ * menus/tutor/audio into the frame loop (src/main_loop.h,
+ * notes/mainloop_session8.md): windowed mode ticks the world on
+ * the 34 ms timer at _Dawdle pacing; headless smoke does not, so
+ * its checksums are unchanged.  No game assets are bundled;
+ * original data files are supplied by the user
+ * (bring-your-own-data).
+ *
+ * Exit codes: 0 success, 1 runtime failure (backend unavailable,
+ * window/present/PPM failure), 2 command-line error.
+ *
+ * C17 conversion of main.cpp: lambdas become static hook functions
+ * over a MainRunContext, std::string/vector/unique_ptr become
+ * SlString / {data,size,cap} vectors / heap sinks released with
+ * PcmSink_destroy, and every early return goes through one cleanup
+ * label so destruction order (input handler, main loop, audio sink
+ * before the platform, framebuffer, platform, world) matches the
+ * C++ destructor order. */
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "audio_sdl.h"
+#include "main_loop.h"
+#include "platform.h"
+#include "render.h"
+#include "rng.h"
+#include "sim_init.h"
+#include "input_handlers.h"
+#include "ui_draw.h"
+#include "census_graph.h"
+#include "dump.h"
+#include "sound_main.h"
+#include "tile_set.h"
+#include "ui_panels.h"
+#include "ui_windows.h"
+#include "engine_loops.h"
+#include "game_state_io.h"
+#include "lifemap.h"
+#include "shim/win16_shim.h"
+#include "world.h"
+
+typedef struct {
+    bool help;
+    bool headless_smoke;
+    bool window;
+    SlString dump_ppm_path;
+    long frames;  /* -1 = default (1 headless, until-quit windowed) */
+    long seed;    /* -1 = keep SIMINIT's seed */
+    SlString data_path;  /* .LIF file or data dir (bring-your-own-data) */
+    long ticks;          /* engine ticks to run on loaded world */
+    SlString save_path;  /* --save PATH: write edited .LIF here */
+    long save_after_ticks;  /* extra ticks before saving */
+    bool save_original_windows;  /* original container defect */
+    bool save_pollen_bug;        /* original pollen defect */
+    /* Session 8 main-loop wiring (all opt-in; defaults preserve
+     * the session-7 headless-smoke behaviour and checksums). */
+    struct { long *data; size_t size, cap; } menu_commands;
+    /* --menu-command 0xfd31 ... */
+    bool tutor;               /* --tutor: _SetupTutorial */
+    MainPanel panel;          /* --panel NAME (session 10) */
+    bool panel_chosen;
+    SlString audio_wav_path;  /* --audio-wav PATH sink */
+    SlString song_path;       /* --song PATH.MID */
+    /* Session 13 main adoption (opt-in; defaults preserve
+     * headless-smoke behaviour/checksums). */
+    SlString data_log_path;   /* --data-log PATH (Data Log) */
+    bool data_log_append;     /* --data-log-append */
+    SlString profile_path;    /* --profile PATH (WIN.INI style) */
+    SlString help_file_path;  /* --help-file PATH (.HLP, session 15) */
+    long help_topic;          /* --help-topic ID; -1 contents, -2 none */
+    int title_song;           /* -1 auto (music flag), 0 off, 1 force */
+    int music_timbre;         /* --music-timbre gm|fm|all (session 20) */
+    PlatformBackend backend;
+    bool backend_chosen;
+} CliOptions;
+
+static void CliOptions_init(CliOptions *self) {
+    memset(self, 0, sizeof *self);
+    sl_string_init(&self->dump_ppm_path);
+    self->frames = -1;
+    self->seed = -1;
+    sl_string_init(&self->data_path);
+    self->ticks = 0;
+    sl_string_init(&self->save_path);
+    self->save_after_ticks = 0;
+    SL_VEC_INIT(self->menu_commands);
+    sl_string_init(&self->audio_wav_path);
+    sl_string_init(&self->song_path);
+    sl_string_init(&self->data_log_path);
+    sl_string_init(&self->profile_path);
+    sl_string_init(&self->help_file_path);
+    self->help_topic = -2;
+    self->title_song = -1;
+    self->backend = default_backend();
+    self->panel = MainPanel_None;
+}
+
+static void CliOptions_free(CliOptions *self) {
+    sl_string_free(&self->dump_ppm_path);
+    sl_string_free(&self->data_path);
+    sl_string_free(&self->save_path);
+    SL_VEC_FREE(self->menu_commands);
+    sl_string_free(&self->audio_wav_path);
+    sl_string_free(&self->song_path);
+    sl_string_free(&self->data_log_path);
+    sl_string_free(&self->profile_path);
+    sl_string_free(&self->help_file_path);
+}
+
+static void print_help(const char *argv0) {
+    printf(
+        "Usage: %s [options]\n"
+        "\n"
+        "  --help              show this help and exit\n"
+        "  --headless-smoke    run without a display: init SIMINIT,\n"
+        "                      render synthetic frames, print checksum\n"
+        "  --window            open a window (sdl/win32 backend if\n"
+        "                      compiled in, else headless) and run\n"
+        "  --backend NAME      headless | sdl | win32\n"
+        "  --frames N          frames to render (default: 1 headless,\n"
+        "                      until quit when windowed; 0 = until quit)\n"
+        "  --seed N            seed for the synthetic pattern (and the\n"
+        "                      recorded QRand seed); default: SIMINIT's\n"
+        "  --dump-ppm PATH     write the final frame as a binary PPM\n"
+        "  --data PATH         load a .LIF file, data directory,\n"
+        "                      or disc image (.iso/.bin/.cue) of\n"
+        "                      your own SimLife data and render it\n"
+        "  --ticks N           engine ticks to run on the loaded\n"
+        "                      world before rendering (default 0)\n"
+        "  --save PATH         save the loaded world as a .LIF file\n"
+        "                      (after --ticks; needs --data)\n"
+        "  --save-after-ticks N  run N extra ticks before saving\n"
+        "  --save-original-windows  reproduce the original Windows\n"
+        "                      save container (chunk-length defect)\n"
+        "  --save-pollen-bug   reproduce the original pollen-only\n"
+        "                      animal save defect\n"
+        "  --menu-command ID   dispatch a WM_COMMAND menu id\n"
+        "                      (e.g. 0xfd31 pause, 0xfd35 speed 3;\n"
+        "                      repeatable, before frames run)\n"
+        "  --tutor             start the tutorial (_SetupTutorial,\n"
+        "                      menu bar 1, tutor engine per frame)\n"
+        "  --panel NAME        open a panel over the map: biolab |\n"
+        "                      species | climate | census |\n"
+        "                      diversity | evaluation | genepool |\n"
+        "                      attractor | mortality | population |\n"
+        "                      foodweb | history (needs --data\n"
+        "                      WINGALF window definitions)\n"
+        "  --help-file PATH    load WinHelp file (SL31.HLP/SL30.HLP\n"
+        "                      from your disc; session 15 viewer)\n"
+        "  --help-contents     open help contents topic\n"
+        "  --help-topic ID     open help context id (decimal)\n"
+        "  --audio-wav PATH    write played PCM to a WAV file\n"
+        "                      instead of the SDL/null sink\n"
+        "  --song PATH         play an SMF/.MID file through the\n"
+        "                      PCM sink (minimal note synth)\n"
+        "  --data-log PATH     open the Data Log at PATH (NOTE +\n"
+        "                      species legend on open, NOTE\n"
+        "                      closed at exit; menu 0x870\n"
+        "                      (--menu-command 0xf839) \n"
+        "                      toggles it; needs --data WINGALF\n"
+        "                      type-4 tables 2501/2502)\n"
+        "  --data-log-append   append to the Data Log instead of\n"
+        "                      recreating it (option bit 0)\n"
+        "  --profile PATH      WIN.INI-style [SimLife] profile\n"
+        "                      (music/animalsound/othersound);\n"
+        "                      read at startup, written back\n"
+        "                      at exit.  SIMLIFEW.CFG beside\n"
+        "                      the data is read either way\n"
+        "  --title-song        force the TITLE song at startup\n"
+        "                      (default: only when music is on,\n"
+        "                      as WINMAIN gates it)\n"
+        "  --no-title-song     never start the TITLE song\n"
+        "  --music-timbre MODE gm (wavetable, Extended channels,\n"
+        "                      default) | fm (OPL-style, Base\n"
+        "                      channels) | all (legacy doubled)\n"
+        "\n"
+        "With no options, prints the lifted SIMINIT defaults only.\n"
+        "Backends compiled in: headless%s%s.  Default backend: %s.\n",
+        argv0,
+        backend_available(PlatformBackend_Sdl) ? ", sdl" : "",
+        backend_available(PlatformBackend_Win32) ? ", win32" : "",
+        backend_name(default_backend()));
+}
+
+static bool parse_long(const char *text, long *value) {
+    if (text == NULL || *text == '\0') return false;
+    char *end = NULL;
+    const long parsed = strtol(text, &end, 10);
+    if (end == text || *end != '\0') return false;
+    *value = parsed;
+    return true;
+}
+
+static const char *need_value(int argc, char **argv, int *i,
+                              const char *flag) {
+    if (*i + 1 >= argc) {
+        fprintf(stderr, "simlife_port: %s needs a value\n", flag);
+        return NULL;
+    }
+    return argv[++(*i)];
+}
+
+/* Returns false on a command-line error (message already printed). */
+static bool parse_options(int argc, char **argv, CliOptions *options) {
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
+            options->help = true;
+        } else if (strcmp(arg, "--headless-smoke") == 0) {
+            options->headless_smoke = true;
+            options->backend = PlatformBackend_Headless;
+            options->backend_chosen = true;
+        } else if (strcmp(arg, "--window") == 0) {
+            options->window = true;
+        } else if (strcmp(arg, "--dump-ppm") == 0) {
+            const char *value = need_value(argc, argv, &i, "--dump-ppm");
+            if (value == NULL) return false;
+            sl_string_assign(&options->dump_ppm_path, value);
+        } else if (strcmp(arg, "--data") == 0) {
+            const char *value = need_value(argc, argv, &i, "--data");
+            if (value == NULL) return false;
+            sl_string_assign(&options->data_path, value);
+        } else if (strcmp(arg, "--save") == 0) {
+            const char *value = need_value(argc, argv, &i, "--save");
+            if (value == NULL) return false;
+            sl_string_assign(&options->save_path, value);
+        } else if (strcmp(arg, "--tutor") == 0) {
+            options->tutor = true;
+        } else if (strcmp(arg, "--panel") == 0) {
+            const char *value = need_value(argc, argv, &i, "--panel");
+            if (value == NULL) return false;
+            if (strcmp(value, "biolab") == 0) {
+                options->panel = MainPanel_BioLab;
+            } else if (strcmp(value, "species") == 0) {
+                options->panel = MainPanel_SpeciesLab;
+            } else if (strcmp(value, "climate") == 0) {
+                options->panel = MainPanel_ClimateLab;
+            } else if (strcmp(value, "census") == 0) {
+                options->panel = MainPanel_CensusGraph;
+            } else if (strcmp(value, "diversity") == 0) {
+                options->panel = MainPanel_CensusDiversity;
+            } else if (strcmp(value, "evaluation") == 0) {
+                options->panel = MainPanel_CensusEvaluation;
+            } else if (strcmp(value, "genepool") == 0) {
+                options->panel = MainPanel_CensusGenePool;
+            } else if (strcmp(value, "attractor") == 0) {
+                options->panel = MainPanel_CensusAttractor;
+            } else if (strcmp(value, "mortality") == 0) {
+                options->panel = MainPanel_CensusMortality;
+            } else if (strcmp(value, "population") == 0) {
+                options->panel = MainPanel_CensusPopulation;
+            } else if (strcmp(value, "foodweb") == 0) {
+                options->panel = MainPanel_CensusFoodWeb;
+            } else if (strcmp(value, "history") == 0) {
+                options->panel = MainPanel_CensusHistory;
+            } else if (strcmp(value, "none") == 0) {
+                options->panel = MainPanel_None;
+            } else {
+                fprintf(stderr,
+                        "simlife_port: unknown panel '%s' "
+                        "(biolab|species|climate|census|diversity|"
+                        "evaluation|genepool|attractor|mortality|"
+                        "population|foodweb|history|none)\n",
+                        value);
+                return false;
+            }
+            options->panel_chosen = true;
+        } else if (strcmp(arg, "--menu-command") == 0) {
+            const char *value =
+                need_value(argc, argv, &i, "--menu-command");
+            if (value == NULL) return false;
+            char *end = NULL;
+            const long parsed = strtol(value, &end, 0);
+            if (end == value || *end != '\0' || parsed < 0 ||
+                parsed > 0xffff) {
+                fprintf(stderr,
+                        "simlife_port: --menu-command needs a "
+                        "16-bit id (e.g. 0xfd31)\n");
+                return false;
+            }
+            SL_VEC_PUSH(options->menu_commands, parsed);
+        } else if (strcmp(arg, "--audio-wav") == 0) {
+            const char *value = need_value(argc, argv, &i, "--audio-wav");
+            if (value == NULL) return false;
+            sl_string_assign(&options->audio_wav_path, value);
+        } else if (strcmp(arg, "--song") == 0) {
+            const char *value = need_value(argc, argv, &i, "--song");
+            if (value == NULL) return false;
+            sl_string_assign(&options->song_path, value);
+        } else if (strcmp(arg, "--help-file") == 0) {
+            const char *value = need_value(argc, argv, &i, "--help-file");
+            if (value == NULL) return false;
+            sl_string_assign(&options->help_file_path, value);
+        } else if (strcmp(arg, "--help-contents") == 0) {
+            options->help_topic = -1;
+        } else if (strcmp(arg, "--help-topic") == 0) {
+            const char *value = need_value(argc, argv, &i, "--help-topic");
+            long parsed = 0;
+            if (value == NULL || !parse_long(value, &parsed) ||
+                parsed < 0) {
+                fprintf(stderr,
+                        "simlife_port: --help-topic needs a "
+                        "context id\n");
+                return false;
+            }
+            options->help_topic = parsed;
+        } else if (strcmp(arg, "--data-log") == 0) {
+            const char *value = need_value(argc, argv, &i, "--data-log");
+            if (value == NULL) return false;
+            sl_string_assign(&options->data_log_path, value);
+        } else if (strcmp(arg, "--data-log-append") == 0) {
+            options->data_log_append = true;
+        } else if (strcmp(arg, "--profile") == 0) {
+            const char *value = need_value(argc, argv, &i, "--profile");
+            if (value == NULL) return false;
+            sl_string_assign(&options->profile_path, value);
+        } else if (strcmp(arg, "--title-song") == 0) {
+            options->title_song = 1;
+        } else if (strcmp(arg, "--no-title-song") == 0) {
+            options->title_song = 0;
+        } else if (strcmp(arg, "--music-timbre") == 0) {
+            const char *value = need_value(argc, argv, &i,
+                                           "--music-timbre");
+            if (value == NULL) return false;
+            if (strcmp(value, "gm") == 0) options->music_timbre = 0;
+            else if (strcmp(value, "fm") == 0)
+                options->music_timbre = 1;
+            else if (strcmp(value, "all") == 0)
+                options->music_timbre = 2;
+            else {
+                fprintf(stderr,
+                        "simlife_port: --music-timbre needs "
+                        "gm, fm or all\n");
+                return false;
+            }
+        } else if (strcmp(arg, "--save-original-windows") == 0) {
+            options->save_original_windows = true;
+        } else if (strcmp(arg, "--save-pollen-bug") == 0) {
+            options->save_pollen_bug = true;
+        } else if (strcmp(arg, "--frames") == 0 ||
+                   strcmp(arg, "--seed") == 0 ||
+                   strcmp(arg, "--ticks") == 0 ||
+                   strcmp(arg, "--save-after-ticks") == 0) {
+            const char *value = need_value(argc, argv, &i, arg);
+            long parsed = 0;
+            if (value == NULL || !parse_long(value, &parsed) ||
+                parsed < 0) {
+                fprintf(stderr,
+                        "simlife_port: %s needs a non-negative "
+                        "integer\n",
+                        arg);
+                return false;
+            }
+            if (strcmp(arg, "--frames") == 0) {
+                options->frames = parsed;
+            } else if (strcmp(arg, "--ticks") == 0) {
+                options->ticks = parsed;
+            } else if (strcmp(arg, "--save-after-ticks") == 0) {
+                options->save_after_ticks = parsed;
+            } else {
+                options->seed = parsed;
+            }
+        } else if (strcmp(arg, "--backend") == 0) {
+            const char *value = need_value(argc, argv, &i, "--backend");
+            if (value == NULL) return false;
+            if (strcmp(value, "headless") == 0) {
+                options->backend = PlatformBackend_Headless;
+            } else if (strcmp(value, "sdl") == 0) {
+                options->backend = PlatformBackend_Sdl;
+            } else if (strcmp(value, "win32") == 0) {
+                options->backend = PlatformBackend_Win32;
+            } else {
+                fprintf(stderr,
+                        "simlife_port: unknown backend '%s' "
+                        "(headless|sdl|win32)\n",
+                        value);
+                return false;
+            }
+            options->backend_chosen = true;
+        } else {
+            fprintf(stderr, "simlife_port: unknown option '%s'\n", arg);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool read_file_bytes(const char *path, SlBytes *out) {
+    return sl_read_file(path, out);
+}
+
+/* Save via World_save_lif (session 9): the base is the loaded
+ * .LIF retained in the World, species records come from the
+ * live model (autospeciated species appended, deleted erased)
+ * and proto-inner spans are included, so an autospeciated
+ * world round-trips.  The session-7 manual view re-parsed the
+ * base file and left proto-inner spans empty, losing exactly
+ * that.  Seed policy mirrors the original (_GetQRandSeed);
+ * the two original save defects stay opt-in CLI flags. */
+static bool save_world_lif(World *world, const CliOptions *options,
+                           SlString *error) {
+    LifSaveOptions save_options;
+    SlBytes out;
+    bool ok = false;
+    LifSaveOptions_init(&save_options);
+    sl_bytes_init(&out);
+    save_options.original_windows = options->save_original_windows;
+    save_options.emulate_windows_pollen_bug =
+        options->save_pollen_bug;
+    if (!World_save_lif(world, &out, &save_options, error))
+        goto done;
+    {
+        /* Hunt 5: temp+rename; a short write must not corrupt
+         * an existing save, and fclose failures count. */
+        const bool write_ok = sl_write_file_atomic(
+            sl_string_cstr(&options->save_path), out.data,
+            out.size);
+        if (!write_ok) {
+            sl_string_assign(error, "failed writing '");
+            sl_string_append(error,
+                             sl_string_cstr(&options->save_path));
+            sl_string_append(error, "'");
+            goto done;
+        }
+    }
+    printf("simlife_port: saved %s (%zu bytes, checksum=%016llx)\n",
+           sl_string_cstr(&options->save_path), out.size,
+           (unsigned long long)World_checksum(world));
+    ok = true;
+done:
+    sl_bytes_free(&out);
+    LifSaveOptions_free(&save_options);
+    return ok;
+}
+
+/* WINGALF record access for the main loop (session 8): menu bars
+ * (type 6, indices 0/1/2), songs (type 20), SFX (type 51 snd
+ * preferred over type 5 DPCM when both exist for an index, as on
+ * the supplied disc -- the two driver branches).  Record layout
+ * as validated in tests/expansion_test.cpp: NDX u32 count at 0,
+ * 8-byte entries at 20 (u32 offset, u16 index, u8 type), DAT
+ * payload at 14+offset+10 with u16 size at +6. */
+typedef struct {
+    int index, type;
+    SlBytes payload;
+} WingalfRecord;
+typedef struct {
+    WingalfRecord *data;
+    size_t size, cap;
+} WingalfRecordVec;
+typedef struct {
+    SlString *data;
+    size_t size, cap;
+} WingalfDirVec;
+
+static void wingalf_records_free(WingalfRecordVec *records) {
+    for (size_t i = 0; i < records->size; ++i)
+        sl_bytes_free(&records->data[i].payload);
+    SL_VEC_FREE(*records);
+}
+
+static void wingalf_dirs_free(WingalfDirVec *dirs) {
+    for (size_t i = 0; i < dirs->size; ++i)
+        sl_string_free(&dirs->data[i]);
+    SL_VEC_FREE(*dirs);
+}
+
+/* Parent directory: sl_parent_dir in c_util.h (splits on the
+ * last '/' or '\'; RC1 fix for Windows --data paths). */
+
+static void wingalf_dir_push(WingalfDirVec *dirs, const char *path) {
+    SlString dir;
+    sl_string_init(&dir);
+    sl_string_assign(&dir, path);
+    SL_VEC_PUSH(*dirs, dir);
+}
+
+static void wingalf_dirs(const CliOptions *options, const World *world,
+                         WingalfDirVec *dirs) {
+    if (!sl_string_empty(&options->data_path)) {
+        SlString simlife_dir;
+        wingalf_dir_push(dirs, sl_string_cstr(&options->data_path));
+        sl_string_init(&simlife_dir);
+        sl_join_ci(sl_string_cstr(&options->data_path),
+                   "SIMLIFE", &simlife_dir);
+        SL_VEC_PUSH(*dirs, simlife_dir);
+    }
+    if (!sl_string_empty(&world->source_path)) {
+        SlString parent, grandparent;
+        sl_string_init(&parent);
+        sl_string_init(&grandparent);
+        sl_parent_dir(sl_string_cstr(&world->source_path), &parent);
+        sl_parent_dir(sl_string_cstr(&parent), &grandparent);
+        SL_VEC_PUSH(*dirs, grandparent);
+        SL_VEC_PUSH(*dirs, parent);
+    }
+}
+
+static uint32_t wingalf_u32(const SlBytes *b, size_t o) {
+    return (uint32_t)b->data[o] | ((uint32_t)b->data[o + 1] << 8) |
+           ((uint32_t)b->data[o + 2] << 16) |
+           ((uint32_t)b->data[o + 3] << 24);
+}
+
+/* Read dir + "/WINGALF.DAT" / ".NDX" into initialised dat/ndx.
+ * False (both left valid) when either is missing. */
+static bool read_wingalf_pair(const char *dir, SlBytes *dat,
+                              SlBytes *ndx) {
+    SlString dat_path, ndx_path;
+    bool ok;
+    sl_string_init(&dat_path);
+    sl_string_init(&ndx_path);
+    sl_join_ci(dir, "WINGALF.DAT", &dat_path);
+    sl_join_ci(dir, "WINGALF.NDX", &ndx_path);
+    ok = read_file_bytes(sl_string_cstr(&dat_path), dat) &&
+         read_file_bytes(sl_string_cstr(&ndx_path), ndx);
+    sl_string_free(&dat_path);
+    sl_string_free(&ndx_path);
+    return ok;
+}
+
+static void load_wingalf_records(const CliOptions *options,
+                                 const World *world,
+                                 WingalfRecordVec *out) {
+    WingalfDirVec dirs;
+    SL_VEC_INIT(dirs);
+    wingalf_dirs(options, world, &dirs);
+    for (size_t d = 0; d < dirs.size; ++d) {
+        SlBytes dat, ndx;
+        sl_bytes_init(&dat);
+        sl_bytes_init(&ndx);
+        if (!read_wingalf_pair(sl_string_cstr(&dirs.data[d]), &dat,
+                               &ndx)) {
+            sl_bytes_free(&dat);
+            sl_bytes_free(&ndx);
+            continue;
+        }
+        if (dat.size < 14 || ndx.size < 20) {
+            sl_bytes_free(&dat);
+            sl_bytes_free(&ndx);
+            break;  /* the C++ returned {} here, not continue */
+        }
+        const uint32_t count = wingalf_u32(&ndx, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t e = 20 + (size_t)i * 8;
+            if (e + 8 > ndx.size) break;
+            const uint32_t off = wingalf_u32(&ndx, e);
+            WingalfRecord rec;
+            rec.index = ndx.data[e + 4] | (ndx.data[e + 5] << 8);
+            rec.type = ndx.data[e + 6];
+            sl_bytes_init(&rec.payload);
+            if ((uint64_t)off + 24 > dat.size) continue;
+            const size_t pos = 14 + off;
+            if (pos + 10 > dat.size) continue;
+            const size_t size =
+                dat.data[pos + 6] | (dat.data[pos + 7] << 8);
+            if (pos + 10 + size > dat.size) continue;
+            sl_bytes_append(&rec.payload, dat.data + pos + 10, size);
+            SL_VEC_PUSH(*out, rec);
+        }
+        sl_bytes_free(&dat);
+        sl_bytes_free(&ndx);
+        break;
+    }
+    wingalf_dirs_free(&dirs);
+}
+
+/* Locate WINGALF.DAT/.NDX next to the loaded data (same search
+ * shape as load_world), register its window objects, and retain
+ * the window definitions + archive + draw context for panel
+ * drawing (session 10).  windows/archive/ctx must be initialised
+ * by the caller and freed by the caller (ctx first).  Returns
+ * the registered object count, 0 when no WINGALF was found. */
+static size_t load_wingalf_ui(const CliOptions *options,
+                              const World *world,
+                              GameInputHandler *handler,
+                              WingalfWindows *windows,
+                              WingalfArchive *archive,
+                              DrawContext *ctx, TileSet *tiles,
+                              bool keep_tiles) {
+    WingalfDirVec dirs;
+    size_t result = 0;
+    SL_VEC_INIT(dirs);
+    wingalf_dirs(options, world, &dirs);
+    for (size_t d = 0; d < dirs.size; ++d) {
+        SlBytes dat, ndx;
+        SlString error;
+        sl_bytes_init(&dat);
+        sl_bytes_init(&ndx);
+        if (!read_wingalf_pair(sl_string_cstr(&dirs.data[d]), &dat,
+                               &ndx)) {
+            sl_bytes_free(&dat);
+            sl_bytes_free(&ndx);
+            continue;
+        }
+        sl_string_init(&error);
+        /* Archive first (it steals dat); window definitions parse
+         * from the archive's retained copy, as in ui8_test. */
+        if (!parse_wingalf_archive(
+                &dat, sl_const_byte_span(ndx.data, ndx.size), archive,
+                &error) ||
+            !parse_wingalf_windows(
+                sl_const_byte_span(archive->dat.data,
+                                   archive->dat.size),
+                sl_const_byte_span(ndx.data, ndx.size), windows,
+                &error)) {
+            fprintf(stderr, "simlife_port: WINGALF parse failed: %s\n",
+                    sl_string_cstr(&error));
+            sl_string_free(&error);
+            sl_bytes_free(&dat); /* stolen/empty; safe */
+            sl_bytes_free(&ndx);
+            break;
+        }
+        recalc_windows(windows, false);
+        size_t registered = 0;
+        for (size_t w = 0; w < windows->windows.size; ++w)
+            registered += register_window_objects(
+                handler, &windows->windows.data[w], false);
+        ctx->archive = archive;
+        /* Session 10: real species tiles.  Bank from WINGALF
+         * type-9 records, then live species icons (colour flag
+         * from the loaded .LIF header, 0 on shipped data).
+         * Session 13: skipped when main already loaded tiles
+         * before ticks and read the World bank back, so
+         * autospeciate/icon edits are not overwritten. */
+        if (!keep_tiles) {
+            SlString tile_error;
+            const uint8_t color_flag =
+                world->has_lif_base
+                    ? world->lif_base.header.color_flag : 0;
+            size_t slot;
+            sl_string_init(&tile_error);
+            if (!tile_set_load_wingalf(tiles, archive, &tile_error))
+                fprintf(stderr, "simlife_port: tile bank: %s\n",
+                        sl_string_cstr(&tile_error));
+            sl_string_free(&tile_error);
+            tile_set_clear_species(tiles);
+            for (slot = 0; slot < world->animal_records.size &&
+                           slot < TILE_SET_SPECIES_SLOTS; ++slot)
+                tile_set_load_species_record(
+                    tiles, &world->animal_records.data[slot],
+                    (int)slot, color_flag);
+            for (slot = 0; slot < world->plant_records.size &&
+                           slot < TILE_SET_SPECIES_SLOTS; ++slot)
+                tile_set_load_species_record(
+                    tiles, &world->plant_records.data[slot],
+                    (int)slot, color_flag);
+        }
+        parse_win_colors(archive, true, &ctx->colors);
+        load_ui_fonts(sl_string_cstr(&dirs.data[d]), &ctx->fonts);
+        printf("simlife_port: WINGALF %zu windows, %zu objects, "
+               "%zu registered\n",
+               windows->windows.size,
+               WingalfWindows_object_count(windows), registered);
+        result = registered;
+        sl_string_free(&error);
+        sl_bytes_free(&dat);
+        sl_bytes_free(&ndx);
+        break;
+    }
+    wingalf_dirs_free(&dirs);
+    return result;
+}
+
+
+/* ---- Session 13: Data Log / config / tile sync --------------------
+ * Data Log (dump.h, notes/session12_dump.md): main loads the
+ * WINGALF type-4 tables 2501/2502 from the user's archive,
+ * owns DumpTables + FILE, writes NOTE started + paused/
+ * in-progress + LEGN legend on open and NOTE closed on close,
+ * and publishes on/file/options into World so the daily dump
+ * path fires during ticks.  Gap (dump slice, parallel):
+ * DailyWorldIO.data_log_options is still the 16-bit word with
+ * the reconstructed writer's gates (0x08/0x10/...), so main
+ * sets 0xffff -- every gate in both the old and the recovered
+ * DUMP_OPT_* numbering passes except GENE (0x10000, does not
+ * fit the field); daily DATA/YEAR lines therefore still come
+ * from daily.c's reconstructed writer until that slice wires
+ * dump_species_data + the 24-bit options + tables through
+ * DailyWorldIO.  NOTE/legend here are the recovered format. */
+typedef struct {
+    DumpTables tables;
+    DumpStringTable history_texts; /* WINGALF type-4 id 1000 */
+    bool history_loaded;
+    bool tables_loaded;
+    DumpLog log;
+    FILE *file; /* owned; world.data_log_file borrows it */
+    SlString path;
+    bool open;
+    uint64_t opens, closes, notes, legend_lines;
+} DataLogState;
+static void DataLogState_init(DataLogState *self) {
+    memset(self, 0, sizeof *self);
+    DumpTables_init(&self->tables);
+    DumpStringTable_init(&self->history_texts);
+    DumpLog_init(&self->log);
+    sl_string_init(&self->path);
+}
+static void DataLogState_free(DataLogState *self) {
+    if (self->file) fclose(self->file);
+    self->file = NULL;
+    self->open = false;
+    DumpTables_free(&self->tables);
+    DumpStringTable_free(&self->history_texts);
+    sl_string_free(&self->path);
+}
+static const WingalfRecord *find_wingalf_record(
+    const WingalfRecordVec *records, int type, int index) {
+    for (size_t i = 0; i < records->size; ++i)
+        if (records->data[i].type == type &&
+            records->data[i].index == index)
+            return &records->data[i];
+    return NULL;
+}
+static bool load_dump_tables(const WingalfRecordVec *records,
+                             DataLogState *state) {
+    const WingalfRecord *tags = find_wingalf_record(
+        records, DUMP_WINGALF_TYPE, DUMP_TAGS_WINGALF_ID);
+    const WingalfRecord *formats = find_wingalf_record(
+        records, DUMP_WINGALF_TYPE, DUMP_FORMATS_WINGALF_ID);
+    if (!tags || !formats) return false;
+    const WingalfRecord *history = find_wingalf_record(
+        records, DUMP_WINGALF_TYPE, 1000);
+    if (history)
+        state->history_loaded = dump_string_table_parse(
+            sl_const_byte_span(history->payload.data,
+                               history->payload.size),
+            &state->history_texts);
+    state->tables_loaded = dump_tables_parse(
+        sl_const_byte_span(tags->payload.data, tags->payload.size),
+        sl_const_byte_span(formats->payload.data,
+                           formats->payload.size),
+        &state->tables);
+    return state->tables_loaded;
+}
+static void data_log_sync_time(DataLogState *state,
+                               const World *world) {
+    state->log.year = world->state.gYear;
+    state->log.day = world->state.gDay;
+    state->log.time_of_day = world->state.gTimeOfDay;
+}
+static int data_log_note(DataLogState *state, World *world, int note) {
+    time_t now = time(NULL);
+    const char *text = ctime(&now);
+    data_log_sync_time(state, world);
+    const int rc = dump_log_note(&state->log, note,
+                                 text ? text : "");
+    if (rc == 1) ++state->notes;
+    return rc;
+}
+static bool data_log_open(DataLogState *state, World *world,
+                          const char *path, bool append,
+                          int sim_speed) {
+    if (state->open || !state->tables_loaded || !path || !*path)
+        return false;
+    FILE *file = sl_fopen(path, append ? "ab" : "wb");
+    if (!file) {
+        fprintf(stderr, "simlife_port: cannot open data log '%s'\n",
+                path);
+        return false;
+    }
+    setvbuf(file, NULL, _IONBF, 0); /* hunt 5: surface write
+                                       * errors now, not at an
+                                       * unchecked fclose */
+    state->file = file;
+    sl_string_assign(&state->path, path);
+    DumpLog_init(&state->log);
+    state->log.out = file;
+    state->log.on = true;
+    state->log.options = DUMP_OPT_ALL;
+    state->log.tables = &state->tables;
+    state->open = true;
+    ++state->opens;
+    /* Publish into World before NOTE/legend so a tick racing
+     * the open already sees the log (single-threaded here). */
+    world->data_log_on = true;
+    world->data_log_file = file;
+    world->data_log_options = DUMP_OPT_ALL;
+    world->dump_tables = &state->tables;
+    world->dump_history_texts =
+        state->history_loaded ? &state->history_texts : NULL;
+    const int note1 = data_log_note(state, world, 1);
+    const int note2 =
+        data_log_note(state, world, sim_speed == 0 ? 2 : 4);
+    if (note1 < 0 || note2 < 0) {
+        fprintf(stderr, "simlife_port: cannot write data log "
+                        "'%s'\n", path);
+        fclose(file);
+        state->file = NULL;
+        state->open = false;
+        state->log.on = false;
+        state->log.out = NULL;
+        world->data_log_on = false;
+        world->data_log_file = NULL;
+        return false;
+    }
+    const uint8_t *zoo[32], *leaf[32];
+    for (int i = 0; i < 32; ++i) {
+        zoo[i] = (size_t)i < world->zoo_protos.size
+                     ? world->zoo_protos.data[i].bytes : NULL;
+        leaf[i] = (size_t)i < world->leaf_protos.size
+                      ? world->leaf_protos.data[i].bytes : NULL;
+    }
+    data_log_sync_time(state, world);
+    const int legend = dump_species_legend(&state->log, zoo, leaf);
+    if (legend > 0) state->legend_lines += (uint64_t)legend;
+    if (legend < 0 || fflush(file) != 0) {
+        fprintf(stderr, "simlife_port: cannot write data log "
+                        "'%s'\n", path);
+        fclose(file);
+        state->file = NULL;
+        state->open = false;
+        state->log.on = false;
+        state->log.out = NULL;
+        world->data_log_on = false;
+        world->data_log_file = NULL;
+        return false;
+    }
+    printf("simlife_port: data log %s opened (%s, %d legend lines)\n",
+           path, append ? "append" : "recreate",
+           legend > 0 ? legend : 0);
+    return true;
+}
+static bool data_log_close(DataLogState *state, World *world) {
+    bool ok;
+    if (!state->open) return true;
+    ok = data_log_note(state, world, 0) >= 0; /* closed */
+    ok = fclose(state->file) == 0 && ok;
+    if (!ok)
+        fprintf(stderr, "simlife_port: failed writing data log "
+                        "'%s'\n", sl_string_cstr(&state->path));
+    state->file = NULL;
+    state->open = false;
+    state->log.on = false;
+    state->log.out = NULL;
+    ++state->closes;
+    world->data_log_on = false;
+    world->data_log_file = NULL;
+    world->dump_tables = NULL;
+    world->dump_history_texts = NULL;
+    printf("simlife_port: data log %s closed\n",
+           sl_string_cstr(&state->path));
+    return ok;
+}
+
+/* Read a whole text file into an initialised SlString. */
+static bool read_text_file(const char *path, SlString *out) {
+    SlBytes bytes;
+    sl_bytes_init(&bytes);
+    if (!read_file_bytes(path, &bytes) || bytes.size > (1u << 20)) {
+        sl_bytes_free(&bytes);
+        return false;
+    }
+    if (bytes.size == 0)
+        sl_string_assign(out, "");
+    else
+        sl_string_assign_n(out, (const char *)bytes.data,
+                           bytes.size);
+    sl_bytes_free(&bytes);
+    return true;
+}
+/* SIMLIFEW.CFG + profile (sound_main.h parsers; session12_sound
+ * §6.5): CFG beside the data, profile from --profile or a
+ * SIMLIFE.INI beside the data when present (port storage
+ * decision: no WIN.INI exists on Linux/Win11; write-back only
+ * to an explicit --profile path, never into the data dir).
+ * Defaults are SoundMainConfig_init (music 0, animal 0,
+ * other 1); profile keys override.  CFG Sound Mode is parsed
+ * and reported only -- mode-0 gating is a labelled hypothesis
+ * (cfg_sound_mode_gates stays false). */
+static void read_sound_config(const CliOptions *options,
+                              const World *world,
+                              SoundMainConfig *config,
+                              bool *cfg_found, int *profile_keys) {
+    WingalfDirVec dirs;
+    *cfg_found = false;
+    *profile_keys = 0;
+    SL_VEC_INIT(dirs);
+    wingalf_dirs(options, world, &dirs);
+    for (size_t d = 0; d < dirs.size && !*cfg_found; ++d) {
+        SlString path, text;
+        sl_string_init(&path);
+        sl_string_init(&text);
+        sl_join_ci(sl_string_cstr(&dirs.data[d]),
+                   "SIMLIFEW.CFG", &path);
+        if (read_text_file(sl_string_cstr(&path), &text))
+            *cfg_found = sound_main_config_parse_cfg(
+                config, sl_string_cstr(&text));
+        sl_string_free(&path);
+        sl_string_free(&text);
+    }
+    if (!sl_string_empty(&options->profile_path)) {
+        SlString text;
+        sl_string_init(&text);
+        if (read_text_file(sl_string_cstr(&options->profile_path),
+                           &text))
+            *profile_keys = sound_main_config_parse_profile(
+                config, sl_string_cstr(&text));
+        sl_string_free(&text);
+    } else {
+        for (size_t d = 0; d < dirs.size && *profile_keys == 0;
+             ++d) {
+            SlString path, text;
+            sl_string_init(&path);
+            sl_string_init(&text);
+            sl_join_ci(sl_string_cstr(&dirs.data[d]),
+                       "SIMLIFE.INI", &path);
+            if (read_text_file(sl_string_cstr(&path), &text))
+                *profile_keys = sound_main_config_parse_profile(
+                    config, sl_string_cstr(&text));
+            sl_string_free(&path);
+            sl_string_free(&text);
+        }
+    }
+    wingalf_dirs_free(&dirs);
+}
+static void apply_sound_config(const SoundMainConfig *config,
+                               SimState *sim) {
+    sim->gMusicOn = config->music_on ? 1 : 0;
+    sim->gAnimalSoundOn = config->animal_sound_on ? 1 : 0;
+    sim->gSoundOn = config->other_sound_on ? 1 : 0;
+}
+
+/* Early tile load (before ticks): archive parse only for the
+ * tile bank + live species icons, so the bank can be supplied
+ * to World before autospeciate/initialize run.  The later
+ * load_wingalf_ui re-parses for windows/draw context and is
+ * told to keep these tiles. */
+static bool load_tiles_early(const CliOptions *options,
+                             const World *world, TileSet *tiles) {
+    WingalfDirVec dirs;
+    bool ok = false;
+    SL_VEC_INIT(dirs);
+    wingalf_dirs(options, world, &dirs);
+    for (size_t d = 0; d < dirs.size && !ok; ++d) {
+        SlBytes dat, ndx;
+        WingalfArchive archive;
+        SlString error;
+        sl_bytes_init(&dat);
+        sl_bytes_init(&ndx);
+        WingalfArchive_init(&archive);
+        sl_string_init(&error);
+        if (read_wingalf_pair(sl_string_cstr(&dirs.data[d]), &dat,
+                              &ndx) &&
+            parse_wingalf_archive(
+                &dat, sl_const_byte_span(ndx.data, ndx.size),
+                &archive, &error) &&
+            tile_set_load_wingalf(tiles, &archive, &error)) {
+            const uint8_t color_flag =
+                world->has_lif_base
+                    ? world->lif_base.header.color_flag : 0;
+            tile_set_clear_species(tiles);
+            for (size_t slot = 0;
+                 slot < world->animal_records.size &&
+                 slot < TILE_SET_SPECIES_SLOTS; ++slot)
+                tile_set_load_species_record(
+                    tiles, &world->animal_records.data[slot],
+                    (int)slot, color_flag);
+            for (size_t slot = 0;
+                 slot < world->plant_records.size &&
+                 slot < TILE_SET_SPECIES_SLOTS; ++slot)
+                tile_set_load_species_record(
+                    tiles, &world->plant_records.data[slot],
+                    (int)slot, color_flag);
+            ok = TileSet_loaded(tiles);
+        }
+        sl_string_free(&error);
+        WingalfArchive_free(&archive);
+        sl_bytes_free(&dat);
+        sl_bytes_free(&ndx);
+    }
+    wingalf_dirs_free(&dirs);
+    return ok;
+}
+
+/* Hook context (was the lambdas' captures in run()). */
+typedef struct {
+    World *world;
+    const CliOptions *options;
+    bool have_world;
+    bool *input_quit;
+    const WingalfRecordVec *wingalf_records;
+    /* Session 13 adoption state (set as run() builds it). */
+    MainLoop *loop;
+    TileSet *tile_set;
+    DataLogState *data_log;
+    PresentationConsumer *presentation;
+    int sim_speed; /* last known, for data-log NOTE on toggle */
+    uint64_t tile_supplies, tile_readbacks, tile_readback_changes;
+} MainRunContext;
+static void sync_panel_data(MainLoop *loop, World *world);
+
+/* Tile bank supply/read-back (session 13 task a). */
+static bool main_supply_tile_bank(MainRunContext *ctx) {
+    if (!ctx->have_world || !ctx->tile_set ||
+        !TileSet_loaded(ctx->tile_set))
+        return false;
+    if (!World_set_species_tile_bank(
+            ctx->world, ctx->tile_set->tiles.data,
+            TILE_SET_BANK_TILES))
+        return false;
+    ++ctx->tile_supplies;
+    return true;
+}
+static bool main_readback_tile_bank(MainRunContext *ctx) {
+    if (!ctx->have_world || !ctx->tile_set) return false;
+    const uint64_t before = tile_set_checksum(ctx->tile_set);
+    if (!TileSet_loaded(ctx->tile_set)) tile_set_clear(ctx->tile_set);
+    if (!World_read_species_tile_bank(ctx->world,
+                                      ctx->tile_set->tiles.data,
+                                      TILE_SET_BANK_TILES))
+        return false;
+    ctx->tile_set->bank_loaded = true;
+    ++ctx->tile_readbacks;
+    if (tile_set_checksum(ctx->tile_set) != before)
+        ++ctx->tile_readback_changes;
+    return true;
+}
+
+/* SpeciesLab editing producer hooks (session 15): resolve the
+ * live proto/inner for the panel selection; after an edit,
+ * supply the tile bank back to the World so the world (and
+ * save) reflects canvas/icon edits before the next read-back
+ * would overwrite the TileSet.  Proto edits land directly in
+ * the World's proto bytes. */
+static bool main_lab_resolve_species(void *vctx, bool plant_mode,
+                                     int species_index,
+                                     uint8_t **proto,
+                                     uint8_t **inner) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    *proto = NULL;
+    *inner = NULL;
+    if (!ctx->have_world || species_index < 0 || species_index > 31)
+        return false;
+    World *world = ctx->world;
+    if (plant_mode) {
+        if ((size_t)species_index >= world->leaf_protos.size)
+            return false;
+        *proto = world->leaf_protos.data[species_index].bytes;
+        if (world->leaf_proto_inner.size >=
+            (size_t)(species_index + 1) * 58)
+            *inner = world->leaf_proto_inner.data +
+                     (size_t)species_index * 58;
+    } else {
+        if ((size_t)species_index >= world->zoo_protos.size)
+            return false;
+        *proto = world->zoo_protos.data[species_index].bytes;
+        if (world->zoo_proto_inner.size >=
+            (size_t)(species_index + 1) * 58)
+            *inner = world->zoo_proto_inner.data +
+                     (size_t)species_index * 58;
+    }
+    return true;
+}
+static void main_lab_edited(void *vctx) {
+    main_supply_tile_bank((MainRunContext *)vctx);
+}
+static void main_install_lab_hooks(MainRunContext *ctx) {
+    if (!ctx->loop) return;
+    MainLoopSpeciesLabHooks hooks;
+    MainLoopSpeciesLabHooks_init(&hooks);
+    hooks.tiles = ctx->tile_set;
+    hooks.rng = ctx->have_world ? &ctx->world->rng : NULL;
+    hooks.resolve_species = main_lab_resolve_species;
+    hooks.edited = main_lab_edited;
+    hooks.ctx = ctx;
+    MainLoop_set_species_lab_hooks(ctx->loop, &hooks);
+}
+
+/* Presentation consumer hooks (session 13 task b): daily codes
+ * converted with the sound_main adapters, then the existing
+ * MainLoop song/SFX APIs.  SoundMain embedding + exact SFX
+ * gate are the sound slice's main_loop job; MainLoop's gate
+ * is the both-off approximation until then (labelled). */
+static void pres_hook_dialog(void *vctx, int code) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    /* Session 15: real modal (_ShowDisasterDialog 5:0xada0);
+     * gated by !iconic && gMessagesOn inside MainLoop. */
+    const bool shown =
+        ctx->loop && MainLoop_show_disaster_dialog(ctx->loop, code);
+    printf("simlife_port: disaster dialog %d (%s)\n", code,
+           shown ? "modal" : "suppressed");
+}
+static void pres_hook_news(void *vctx, int news, int event) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    /* _DisasterOver 5:0xae54 modal news box. */
+    const bool shown = ctx->loop && MainLoop_show_disaster_over_news(
+                                        ctx->loop, news, event);
+    printf("simlife_port: disaster over news %d event %d (%s)\n",
+           news, event, shown ? "modal" : "suppressed");
+}
+static void pres_hook_song(void *vctx, int daily_code) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (ctx->loop) MainLoop_daily_begin_song(ctx->loop, daily_code);
+}
+static void pres_hook_sound(void *vctx, int daily_code) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    /* Daily codes 0..4; engine records use the same offset
+     * (birth -5 -> 10001, kill -4 -> 10002). */
+    const int id = 10006 + daily_code;
+    if (ctx->loop && id >= 10000 && id <= 10010)
+        MainLoop_play_sfx_id(ctx->loop, id, 0);
+}
+static void pres_hook_census(void *vctx, int window_id) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    CensusWindowKind kind;
+    if (ctx->loop && ctx->have_world &&
+        MainPanel_census_kind(MainLoop_active_panel(ctx->loop),
+                              &kind)) {
+        sync_panel_data(ctx->loop, ctx->world);
+        ctx->world->state.gRedrawCensus = 1;
+    }
+    printf("simlife_port: census window %d update\n", window_id);
+}
+static int main_consume_presentation(MainRunContext *ctx) {
+    if (!ctx->have_world || !ctx->presentation) return 0;
+    PresentationHooks hooks;
+    PresentationHooks_init(&hooks);
+    hooks.show_dialog.fn = pres_hook_dialog;
+    hooks.show_dialog.ctx = ctx;
+    hooks.show_news.fn = pres_hook_news;
+    hooks.show_news.ctx = ctx;
+    hooks.begin_song.fn = pres_hook_song;
+    hooks.begin_song.ctx = ctx;
+    hooks.play_sound.fn = pres_hook_sound;
+    hooks.play_sound.ctx = ctx;
+    hooks.census_update.fn = pres_hook_census;
+    hooks.census_update.ctx = ctx;
+    return presentation_consume(ctx->presentation,
+                                &ctx->world->presentation, &hooks);
+}
+/* Publish real census-window state so daily census updates
+ * fire only while a census panel is foreground. */
+static void main_publish_census_open(MainRunContext *ctx) {
+    if (!ctx->have_world) return;
+    CensusWindowKind kind;
+    ctx->world->presentation.census_windows_open =
+        ctx->loop &&
+        MainPanel_census_kind(MainLoop_active_panel(ctx->loop),
+                              &kind);
+}
+/* Menu 0x870 Data Log toggle (dialog filename equivalent:
+ * --data-log path, else SIMLIFE.DTL in the cwd (extension
+ * recovered session 15: _AddFileExt type 5 -> "DTL"); reopening
+ * appends, as the original append option bit does). */
+static void main_toggle_data_log(MainRunContext *ctx) {
+    if (!ctx->have_world || !ctx->data_log) {
+        printf("simlife_port: data log toggle (no world)\n");
+        return;
+    }
+    if (ctx->data_log->open) {
+        data_log_close(ctx->data_log, ctx->world);
+    } else if (!ctx->data_log->tables_loaded) {
+        printf("simlife_port: data log toggle (no WINGALF "
+               "type-4 tables)\n");
+    } else {
+        const char *path =
+            !sl_string_empty(&ctx->options->data_log_path)
+                ? sl_string_cstr(&ctx->options->data_log_path)
+                : "SIMLIFE.DTL";
+        data_log_open(ctx->data_log, ctx->world, path, true,
+                      ctx->sim_speed);
+    }
+}
+
+static void hook_tick_world(void *ctx, int ticks) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    if (run_ctx->have_world) {
+        main_publish_census_open(run_ctx);
+        World_run_ticks(run_ctx->world, ticks);
+        main_readback_tile_bank(run_ctx);
+        main_consume_presentation(run_ctx);
+    }
+}
+
+static void hook_new_scenario(void *ctx) {
+    (void)ctx;
+    printf("simlife_port: new scenario requested "
+           "(_SelectScenarioDialog hook)\n");
+}
+static void hook_quit(void *ctx) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    *run_ctx->input_quit = true;
+}
+
+static void hook_save_game(void *ctx, bool save_as) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    (void)save_as;
+    if (run_ctx->have_world &&
+        !sl_string_empty(&run_ctx->options->save_path)) {
+        SlString error;
+        sl_string_init(&error);
+        if (!save_world_lif(run_ctx->world, run_ctx->options, &error))
+            fprintf(stderr, "simlife_port: menu save failed: %s\n",
+                    sl_string_cstr(&error));
+        sl_string_free(&error);
+    } else {
+        printf("simlife_port: menu save requested (no "
+               "--save path; hook)\n");
+    }
+}
+
+static void hook_menu_action(void *ctx, const MenuEvent *ev) {
+    (void)ctx;
+    printf("simlife_port: menu byte=0x%02x action=%d "
+           "submenu=%d do_command=0x%x\n",
+           ev->menu_byte, (int)ev->action, ev->submenu,
+           ev->do_command_id);
+}
+
+static void hook_disaster_body(void *ctx, int id, bool turning_on) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    /* Session 9: dispatch to the lifted _DoCommandB start/end
+     * bodies in the world (flag already toggled by MainLoop). */
+    const bool ran = run_ctx->have_world &&
+                     World_apply_disaster_command(run_ctx->world, id,
+                                                  turning_on);
+    printf("simlife_port: disaster 0x%x %s (%s)\n", id,
+           turning_on ? "on" : "off",
+           ran ? "body run" : "no world loaded; flag only");
+    if (ran) {
+        main_readback_tile_bank(run_ctx);
+        main_consume_presentation(run_ctx);
+    }
+}
+
+static void hook_do_command_unrouted(void *ctx, int id) {
+    /* Session 13: 0x870 is the Data Log toggle (_DoCommandB);
+     * MainLoop does not route it, main does. */
+    if (id == 0x870) {
+        main_toggle_data_log((MainRunContext *)ctx);
+        return;
+    }
+    printf("simlife_port: _DoCommand 0x%x unrouted\n", id);
+}
+
+static bool hook_load_menu_bar(void *ctx, int menu_id, MenuBar *out) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    const WingalfRecordVec *records = run_ctx->wingalf_records;
+    for (size_t i = 0; i < records->size; ++i) {
+        const WingalfRecord *rec = &records->data[i];
+        if (rec->type == 6 && rec->index == menu_id) {
+            parse_menu_bar(
+                sl_const_byte_span(rec->payload.data, rec->payload.size),
+                out);
+            if (out->ok) return true;
+            MenuBar_free(out);
+            MenuBar_init(out);
+            return false;
+        }
+    }
+    return false;
+}
+
+/* Session 18: submenu popup (WINGALF type 6) for the menu bar. */
+static bool hook_load_popup(void *ctx, int popup_id, PopupMenu *out) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    const WingalfRecordVec *records = run_ctx->wingalf_records;
+    for (size_t i = 0; i < records->size; ++i) {
+        const WingalfRecord *rec = &records->data[i];
+        if (rec->type == 6 && rec->index == popup_id) {
+            parse_popup(
+                sl_const_byte_span(rec->payload.data, rec->payload.size),
+                out);
+            if (out->ok) return true;
+            PopupMenu_free(out);
+            PopupMenu_init(out);
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool hook_load_song_smf(void *ctx, int song_id, SlBytes *out) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    const WingalfRecordVec *records = run_ctx->wingalf_records;
+    for (size_t i = 0; i < records->size; ++i) {
+        const WingalfRecord *rec = &records->data[i];
+        if (rec->type == 20 && rec->index == song_id) {
+            sl_bytes_assign(out, &rec->payload);
+            return true;
+        }
+    }
+    return false;  /* e.g. index 5 does not exist */
+}
+
+static bool hook_load_sfx_payload(void *ctx, int index,
+                                  SlBytes *out_payload, int *out_type) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    const WingalfRecordVec *records = run_ctx->wingalf_records;
+    /* Type 51 (snd) preferred over type 5 (DPCM). */
+    static const int types[2] = {51, 5};
+    for (int t = 0; t < 2; ++t)
+        for (size_t i = 0; i < records->size; ++i) {
+            const WingalfRecord *rec = &records->data[i];
+            if (rec->type == types[t] && rec->index == index) {
+                sl_bytes_assign(out_payload, &rec->payload);
+                *out_type = types[t];
+                return true;
+            }
+        }
+    return false;
+}
+
+/* Session 13: census menu popup type-6 payload provider. */
+static bool hook_census_menu_items(void *ctx, int resource,
+                                   const uint8_t **payload,
+                                   size_t *size) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    const WingalfRecordVec *records = run_ctx->wingalf_records;
+    for (size_t i = 0; i < records->size; ++i) {
+        const WingalfRecord *rec = &records->data[i];
+        if (rec->type == 6 && rec->index == resource) {
+            *payload = rec->payload.data;
+            *size = rec->payload.size;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void hook_tutor_message(void *ctx, const TutorState *state) {
+    (void)ctx;
+    printf("simlife_port: tutor message 0x%x "
+           "(help %d/%d; rendering hook)\n",
+           (unsigned)state->curr_msg, state->help_id_a,
+           state->help_id_b);
+}
+
+static void hook_log(void *ctx, const char *text) {
+    (void)ctx;
+    printf("simlife_port: %s\n", text);
+}
+
+static void hook_open_window(void *ctx, int window_id) {
+    (void)ctx;
+    printf("simlife_port: open window 0x%04x\n", window_id);
+}
+
+static void hook_close_window(void *ctx, int window_id) {
+    (void)ctx;
+    printf("simlife_port: close window 0x%04x\n", window_id);
+}
+
+/* Feed the active panel from the live world.  Species presence
+ * from the live record counts; diversity counts from the
+ * per-member species indices; census graph series filled live
+ * from SimState graph globals + protos + census buffers
+ * (session 11, _UpdateCensusGraph filler; replaces the
+ * session-10 port sampling).  Filling may apply the original
+ * selected-species fixup to world->state, hence non-const. */
+static void sync_panel_data(MainLoop *loop, World *world) {
+    bool present[32];
+    /* Session 15: keep the lab's plant/animal mode (the
+     * _gBlabAnimals flag); presence follows the mode. */
+    const bool plant_mode = loop->panel.bio.plant_mode;
+    const size_t species = plant_mode ? world->plant_records.size
+                                      : world->animal_records.size;
+    for (int i = 0; i < 32; ++i)
+        present[i] = (size_t)i < species;
+    const int selected = loop->panel.bio.species_index;
+    MainLoop_set_panel_species(loop, plant_mode, present, selected);
+    uint32_t counts[64];
+    for (int i = 0; i < 64; ++i) counts[i] = 0;
+    for (size_t i = 0; i < world->animal_member_species.size; ++i) {
+        const uint16_t member_species =
+            world->animal_member_species.data[i];
+        if (member_species < 64) counts[member_species]++;
+    }
+    MainLoop_set_census_counts(loop, counts, 24, true);
+    CensusLiveInput live;
+    CensusLiveInput_init(&live);
+    live.state = &world->state;
+    for (int i = 0; i < 32; ++i) {
+        live.zoo[i] = (size_t)i < world->zoo_protos.size
+                          ? world->zoo_protos.data[i].bytes
+                          : NULL;
+        live.leaf[i] = (size_t)i < world->leaf_protos.size
+                           ? world->leaf_protos.data[i].bytes
+                           : NULL;
+    }
+    live.census_buffer.fn = census_buffer_resolve;
+    live.census_buffer.ctx = &world->census_buffers;
+    live.bio = world->has_bio ? &world->bio : NULL;
+    CensusGraphSeries slots[CENSUS_GRAPH_SLOTS];
+    census_graph_fill_live_slots(&live, slots);
+    loop->panel.graph_count = 0;
+    for (int i = 0; i < CENSUS_GRAPH_SLOTS; ++i)
+        MainLoop_set_graph_series(
+            loop, i, slots[i].values,
+            census_graph_slot_visible(&slots[i])
+                ? CENSUS_GRAPH_POINTS
+                : 0);
+    /* Session 12: census proc state + overlay data from live
+     * world (presence pointers are borrowed, hence static). */
+    static bool zoo_present[32], leaf_present[32];
+    for (int i = 0; i < 32; ++i) {
+        zoo_present[i] = live.zoo[i] != NULL;
+        leaf_present[i] = live.leaf[i] != NULL;
+    }
+    loop->panel.census_state.zoo_present = zoo_present;
+    loop->panel.census_state.leaf_present = leaf_present;
+    loop->panel.census_state.num_animal_species =
+        (int)world->animal_records.size;
+    loop->panel.census_state.num_plant_species =
+        (int)world->plant_records.size;
+    if (world->has_bio)
+        loop->panel.census_state.history_events =
+            world->bio.gHistEvent;
+    CensusOverlayData overlay;
+    CensusOverlayData_init(&overlay);
+    for (int i = 0; i < CENSUS_GRAPH_SLOTS; ++i)
+        overlay.graph_slots[i] = slots[i];
+    census_live_history_view(
+        &live, loop->panel.census_state.history_scroll,
+        loop->panel.census_state.history_selected_line,
+        &overlay.history);
+    census_live_foodweb(&live, world->state.gWebSpecies,
+                        world->state.gWebAnimalsDown != 0,
+                        &overlay.foodweb, &overlay.foodweb_tile_id);
+    /* Session 13: B-ranking producer fill (10:0x881e/0x8318). */
+    {
+        CensusFoodWebOtherRanking other = overlay.foodweb_other;
+        if (census_live_foodweb_other(&live, &other)) {
+            census_foodweb_apply_ranking(
+                &loop->panel.census_state, &overlay,
+                &overlay.foodweb, &other);
+            overlay.foodweb_tile_id =
+                other.show_all
+                    ? -1
+                    : census_species_tile_id(
+                          world->state.gWebAnimalsDown != 0,
+                          world->state.gWebSpecies);
+        }
+    }
+    census_live_population_grid(&live, true, selected,
+                                &overlay.species_grid);
+    /* Session 15: diet-button select tail (10:0x8fca) flags. */
+    overlay.foodweb_diet_valid = true;
+    overlay.foodweb_diet_all_down = world->state.gWebDietAllDown != 0;
+    overlay.foodweb_diet_leaf_down =
+        world->state.gWebDietLeafDown != 0;
+    overlay.foodweb_diet_meat_down =
+        world->state.gWebDietMeatDown != 0;
+    MainLoop_set_census_overlay_data(loop, &overlay);
+}
+
+static void hook_single_step(void *ctx) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    if (run_ctx->loop && MainLoop_modal_open(run_ctx->loop)) return;
+    if (run_ctx->have_world) World_run_ticks(run_ctx->world, 1);
+}
+
+static void hook_inspect_cell(void *ctx, int cx, int cy, int cell_num) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    if (run_ctx->loop && MainLoop_modal_open(run_ctx->loop)) return;
+    if (run_ctx->loop) MainLoop_on_edit_tool_use(run_ctx->loop, 1);
+    printf("simlife_port: inspect cell (%d,%d) #%d\n", cx, cy,
+           cell_num);
+}
+
+static bool edit_tool_percent(void *ctx, int pct) {
+    World *world = (World *)ctx;
+    return get_percent(&world->rng, (uint16_t)pct) != 0;
+}
+
+static uint8_t edit_tool_random_byte(void *ctx) {
+    World *world = (World *)ctx;
+    return (uint8_t)SimRng_random(&world->rng);
+}
+
+static void hook_apply_tool(void *ctx, int tool, int cx, int cy,
+                            int cell_num) {
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    World *world = run_ctx->world;
+    if (run_ctx->loop && MainLoop_modal_open(run_ctx->loop)) return;
+    if (run_ctx->loop) MainLoop_on_edit_tool_use(run_ctx->loop, tool);
+    if (run_ctx->have_world && is_terrain_tool(tool)) {
+        EditToolLayers layers;
+        EditToolRng rng;
+        SlBytes *cell_lo = World_layer(world, kCellLo);
+        SlBytes *pres = World_layer(world, kCellHi1);
+        int changed = 0;
+        EditToolLayers_init(&layers);
+        layers.cell_lo.data = cell_lo->data;
+        layers.cell_lo.size = cell_lo->size;
+        layers.pres.data = pres->data;
+        layers.pres.size = pres->size;
+        layers.cols = world->cols;
+        layers.rows = world->rows;
+        EditToolRng_init(&rng);
+        rng.percent.fn = edit_tool_percent;
+        rng.percent.ctx = world;
+        rng.random_byte.fn = edit_tool_random_byte;
+        rng.random_byte.ctx = world;
+        apply_terrain_tool(tool, cx, cy, &layers, &rng, false,
+                           &changed);
+        printf("simlife_port: terrain tool %d at (%d,%d) "
+               "#%d changed %d cells\n",
+               tool, cx, cy, cell_num, changed);
+        return;
+    }
+    if (run_ctx->have_world &&
+        (is_water_tool(tool) || edit_tool_artifact_type(tool) != 0)) {
+        /* Session 10: non-terrain edit tools (session-9 ui_panels
+         * bodies) dispatched from input, gates from the sim
+         * edit-on bools.  The bio tool (1) routes to inspect_cell
+         * in the input handler, and its placement body
+         * (_AddOrgotWithStorage) is unlifted, so squirt_orgot_cell
+         * stays unwired here. */
+        EditLayers layers;
+        EditToolGates gates;
+        RectI dirty;
+        EditLayers_init(&layers);
+        SlBytes *cell_lo = World_layer(world, kCellLo);
+        SlBytes *pres = World_layer(world, kCellHi1);
+        SlBytes *animal = World_layer(world, kAnimalCell);
+        SlBytes *plant = World_layer(world, kPlantCell);
+        layers.cell_lo.data = cell_lo->data;
+        layers.cell_lo.size = cell_lo->size;
+        layers.pres.data = pres->data;
+        layers.pres.size = pres->size;
+        layers.animal_cell.data = animal->data;
+        layers.animal_cell.size = animal->size;
+        layers.plant_cell.data = plant->data;
+        layers.plant_cell.size = plant->size;
+        layers.cols = world->cols;
+        layers.rows = world->rows;
+        EditToolGates_init(&gates);
+        gates.water = world->state.gWaterEditOnBool != 0;
+        gates.rocks = world->state.gRocksEditOnBool != 0;
+        gates.food = world->state.gFoodEditOnBool != 0;
+        gates.mutagen = world->state.gMutagenEditOnBool != 0;
+        gates.poison = world->state.gPoisonEditOnBool != 0;
+        RectI_init(&dirty);
+        const EditApplyResult applied = apply_edit_tool_once(
+            tool, &layers, cx, cy, &gates, &dirty);
+        printf("simlife_port: edit tool %d at (%d,%d) #%d "
+               "result=%d dirty=(%d,%d)-(%d,%d)\n",
+               tool, cx, cy, cell_num, (int)applied, dirty.left,
+               dirty.top, dirty.right, dirty.bottom);
+        return;
+    }
+    printf("simlife_port: apply tool %d at (%d,%d) #%d\n", tool, cx,
+           cy, cell_num);
+}
+
+static Win16_Long shim_input_handler(void *ctx, const Win16Msg *msg,
+                               const Win16InputAction *action) {
+    return GameInputHandler_handle((GameInputHandler *)ctx, msg,
+                                   action);
+}
+
+/* Panel layout (session 13 task c): authored origin on a
+ * >=640x480 surface, centred/centre-clipped otherwise
+ * (ui_panels panel_layout_origin).  Recomputed before every
+ * draw so click geometry (stored origin) matches. */
+static void main_apply_panel_layout(MainLoop *loop,
+                                    const WingalfWindows *windows,
+                                    int surface_w, int surface_h) {
+    const MainPanel panel = MainLoop_active_panel(loop);
+    if (panel == MainPanel_None || !windows) return;
+    const WindowDef *window = WingalfWindows_find(
+        windows, (int)MainPanel_window_kind(panel));
+    int ox, oy;
+    if (window &&
+        panel_layout_origin(window, surface_w, surface_h, &ox, &oy))
+        MainLoop_set_panel_origin(loop, ox, oy);
+}
+
+static void print_world_summary(const World *world) {
+    WorldSummary summary;
+    SlString text;
+    WorldSummary_init(&summary);
+    sl_string_init(&text);
+    World_summary(world, &summary);
+    WorldSummary_to_string(&summary, &text);
+    printf("simlife_port: %s\n", sl_string_cstr(&text));
+    sl_string_free(&text);
+    WorldSummary_free(&summary);
+}
+
+static int run(CliOptions *options) {
+    SimState state;
+    SimRng rng;
+    World world;
+    Platform *platform = NULL;
+    PlatformWindowConfig config;
+    Framebuffer framebuffer;
+    Palette palette;
+    SimState fallback_state;
+    WingalfRecordVec wingalf_records;
+    WingalfWindows wingalf_windows;
+    WingalfArchive wingalf_archive;
+    DrawContext draw_ctx;
+    TileSet tile_set;
+    bool have_wingalf_ui = false;
+    bool panel_draw_warned = false;
+    bool present_warned = false; /* hunt 3: log present failure once */
+    PcmSink *audio_sink = NULL;
+    WavFileSink *wav_sink = NULL;
+    MainLoop main_loop;
+    GameInputHandler input_handler;
+    SlBytes synthetic;
+    bool main_loop_ready = false;
+    bool input_handler_ready = false;
+    bool shim_handler_set = false;
+    int result = 0;
+    /* Session 13 adoption state. */
+    bool input_quit = false;
+    DataLogState data_log;
+    SoundMainConfig sound_config;
+    PresentationConsumer presentation;
+    MainRunContext run_ctx;
+    bool tiles_early = false;
+    bool cfg_found = false;
+    int profile_keys = 0;
+
+    SimState_init(&state);
+    SimRng_init(&rng);
+    World_init(&world);
+    PlatformWindowConfig_init(&config);
+    memset(&framebuffer, 0, sizeof framebuffer);
+    Palette_init(&palette);
+    SimState_init(&fallback_state);
+    SL_VEC_INIT(wingalf_records);
+    WingalfWindows_init(&wingalf_windows);
+    WingalfArchive_init(&wingalf_archive);
+    DrawContext_init(&draw_ctx);
+    TileSet_init(&tile_set);
+    memset(&main_loop, 0, sizeof main_loop);
+    memset(&input_handler, 0, sizeof input_handler);
+    sl_bytes_init(&synthetic);
+    DataLogState_init(&data_log);
+    SoundMainConfig_init(&sound_config);
+    PresentationConsumer_init(&presentation);
+    memset(&run_ctx, 0, sizeof run_ctx);
+    run_ctx.world = &world;
+    run_ctx.options = options;
+    run_ctx.input_quit = &input_quit;
+    run_ctx.wingalf_records = &wingalf_records;
+    run_ctx.tile_set = &tile_set;
+    run_ctx.data_log = &data_log;
+    run_ctx.presentation = &presentation;
+
+    init_globals(&state, &rng, NULL, NULL, NULL);
+    if (options->seed >= 0) {
+        SimRng_set_qrand_seed(&rng, (int32_t)options->seed);
+    }
+    const uint32_t seed = (uint32_t)SimRng_get_qrand_seed(&rng);
+
+    const int width = state.gMapPixelsH > 0 ? state.gMapPixelsH : 512;
+    const int height = state.gMapPixelsV > 0 ? state.gMapPixelsV : 256;
+    printf("simlife_port: lifted SIMINIT defaults applied "
+           "(difficulty=0x%x, map=%dx%d, seed=%d)\n",
+           state.gDifficultyLevel, width, height,
+           SimRng_get_qrand_seed(&rng));
+
+    /* Optional real world (bring-your-own-data): load + tick before
+     * rendering.  Rendering uses the raw cellLo layer with the
+     * placeholder palette -- _DrawTheMap/_GetMapColors are not yet
+     * lifted, so colours are not 1:1 yet (notes/port_architecture.md). */
+    const bool have_world = !sl_string_empty(&options->data_path);
+    run_ctx.have_world = have_world;
+    if (have_world &&
+        sl_iso_path_is_image(sl_string_cstr(&options->data_path))) {
+        /* Disc image: mount it and address the data through
+         * virtual sliso:/ paths (no extraction).  Default
+         * world = first .LIF sorted, as in directory mode
+         * (BREMSBIZ on the shipped disc). */
+        SlString error;
+        sl_string_init(&error);
+        if (!sl_iso_mount(sl_string_cstr(&options->data_path),
+                          &error)) {
+            fprintf(stderr, "simlife_port: disc image: %s\n",
+                    sl_string_cstr(&error));
+            sl_string_free(&error);
+            result = 1;
+            goto cleanup;
+        }
+        printf("simlife_port: mounted disc image %s\n",
+               sl_string_cstr(&options->data_path));
+        sl_string_assign(&options->data_path, SL_ISO_ROOT);
+        sl_string_free(&error);
+    }
+    if (have_world) {
+        LoadOptions load_options;
+        SlString error;
+        LoadOptions_init(&load_options);
+        sl_string_init(&error);
+        if (options->seed >= 0) {
+            load_options.seed.has = true;
+            load_options.seed.value = (int32_t)options->seed;
+        }
+        if (!load_world(sl_string_cstr(&options->data_path), &world,
+                        &error, &load_options)) {
+            fprintf(stderr, "simlife_port: load failed: %s\n",
+                    sl_string_cstr(&error));
+            sl_string_free(&error);
+            LoadOptions_free(&load_options);
+            result = 1;
+            goto cleanup;
+        }
+        sl_string_free(&error);
+        LoadOptions_free(&load_options);
+        /* Session 13, before ticks: WINGALF records, Data Log
+         * tables, CFG/profile, tile bank supply, Data Log open
+         * -- so autospeciate/icon edits and daily dump records
+         * during --ticks see them. */
+        load_wingalf_records(options, &world, &wingalf_records);
+        load_dump_tables(&wingalf_records, &data_log);
+        read_sound_config(options, &world, &sound_config,
+                          &cfg_found, &profile_keys);
+        apply_sound_config(&sound_config, &world.state);
+        printf("simlife_port: sound config music=%d animal=%d "
+               "other=%d cfg=%s sound_mode=%d profile_keys=%d\n",
+               sound_config.music_on, sound_config.animal_sound_on,
+               sound_config.other_sound_on,
+               cfg_found ? "read" : "absent",
+               sound_config.sound_mode, profile_keys);
+        tiles_early = load_tiles_early(options, &world, &tile_set);
+        if (tiles_early) main_supply_tile_bank(&run_ctx);
+        if (!sl_string_empty(&options->data_log_path)) {
+            if (!data_log.tables_loaded) {
+                fprintf(stderr, "simlife_port: --data-log needs "
+                                "WINGALF type-4 tables 2501/2502 "
+                                "beside --data\n");
+                result = 1;
+                goto cleanup;
+            }
+            if (!data_log_open(
+                    &data_log, &world,
+                    sl_string_cstr(&options->data_log_path),
+                    options->data_log_append, 0)) {
+                result = 1;
+                goto cleanup;
+            }
+        }
+        World_run_ticks(&world, options->ticks);
+        main_readback_tile_bank(&run_ctx);
+        print_world_summary(&world);
+        if (!sl_string_empty(&options->save_path)) {
+            if (options->save_after_ticks > 0) {
+                main_supply_tile_bank(&run_ctx);
+                World_run_ticks(&world, options->save_after_ticks);
+                main_readback_tile_bank(&run_ctx);
+                print_world_summary(&world);
+            }
+            SlString save_error;
+            sl_string_init(&save_error);
+            if (!save_world_lif(&world, options, &save_error)) {
+                fprintf(stderr, "simlife_port: save failed: %s\n",
+                        sl_string_cstr(&save_error));
+                sl_string_free(&save_error);
+                result = 1;
+                goto cleanup;
+            }
+            sl_string_free(&save_error);
+        }
+    } else if (!sl_string_empty(&options->save_path)) {
+        fprintf(stderr, "simlife_port: --save needs --data\n");
+        result = 2;
+        goto cleanup;
+    } else if (!sl_string_empty(&options->data_log_path)) {
+        fprintf(stderr, "simlife_port: --data-log needs --data\n");
+        result = 2;
+        goto cleanup;
+    } else {
+        /* No world: CFG/profile still apply to the fallback
+         * state the main loop will use. */
+        read_sound_config(options, &world, &sound_config,
+                          &cfg_found, &profile_keys);
+        apply_sound_config(&sound_config, &fallback_state);
+        apply_sound_config(&sound_config, &state);
+    }
+
+    const bool want_run = have_world || options->headless_smoke ||
+                          options->window || options->panel_chosen ||
+                          !sl_string_empty(&options->dump_ppm_path) ||
+                          options->frames >= 0 ||
+                          options->title_song == 1 ||
+                          options->backend_chosen ||
+                          options->help_topic != -2;
+    if (!want_run) {
+        printf("simlife_port: try --headless-smoke or --help\n");
+        result = 0;
+        goto cleanup;
+    }
+
+    /* Help-only invocation: one headless frame unless the user
+     * asked for a window/backend explicitly. */
+    PlatformBackend backend = options->backend;
+    if (options->help_topic != -2 && !options->window &&
+        !options->backend_chosen && !have_world)
+        backend = PlatformBackend_Headless;
+    platform = create_platform(backend);
+    if (platform == NULL) {
+        fprintf(stderr,
+                "simlife_port: backend '%s' is not compiled into "
+                "this build\n",
+                backend_name(backend));
+        result = 1;
+        goto cleanup;
+    }
+    config.width = width;
+    config.height = height;
+    if (!Platform_create_window(platform, &config)) {
+        fprintf(stderr,
+                "simlife_port: failed to create window "
+                "(backend '%s')\n",
+                Platform_backend_name(platform));
+        result = 1;
+        goto cleanup;
+    }
+    /* Original timer: 34 ms active / 340 ms inactive (_Dawdle,
+     * notes/biogamerec.md + session5_expansion.md). */
+    Platform_set_timer(platform, 34);
+
+    const bool headless =
+        backend == PlatformBackend_Headless;
+    const long frame_limit =
+        options->frames >= 0 ? options->frames : (headless ? 1 : 0);
+
+    /* Real grid when a world is loaded, else synthetic 8px cells. */
+    const int cols = have_world ? world.cols : width / 8;
+    const int rows = have_world ? world.rows : height / 8;
+    const int cell_w = cols > 0 ? width / cols : 8;
+    const int cell_h = rows > 0 ? height / rows : 8;
+    Framebuffer_init(&framebuffer, width, height, 0);
+    default_palette(&palette);
+
+    /* Session 6/7: WINMAIN input handlers behind shim dispatch.
+     * WINGALF window objects are registered from the user's data
+     * (ui_windows.h); terrain edit tools apply to the world layers,
+     * other apply/inspect hooks log until their bodies lift. */
+    /* Session 8: main loop (menus/tutor/audio).  Sink selection:
+     * --audio-wav file sink, else SDL device when the SDL backend
+     * is in use, else a counting null sink.  Destroyed before the
+     * platform so the SDL sink closes before SDL_Quit (audio_sdl.h
+     * ordering note). */
+    if (!sl_string_empty(&options->audio_wav_path)) {
+        audio_sink = WavFileSink_create(
+            sl_string_cstr(&options->audio_wav_path), 22050, 1);
+        /* The concrete sink embeds PcmSink first (sound.h), so the
+         * heap sink pointer is the WavFileSink pointer. */
+        wav_sink = (WavFileSink *)audio_sink;
+    } else if (!headless && sdl_audio_available()) {
+        SlString audio_error;
+        SdlPcmSink *sdl_sink;
+        sl_string_init(&audio_error);
+        sdl_sink = create_sdl_pcm_sink(22050, 1, &audio_error);
+        if (sdl_sink != NULL) {
+            audio_sink = SdlPcmSink_as_sink(sdl_sink);
+        } else {
+            fprintf(stderr,
+                    "simlife_port: SDL audio unavailable (%s); "
+                    "silent sink\n",
+                    sl_string_cstr(&audio_error));
+        }
+        sl_string_free(&audio_error);
+    }
+    if (audio_sink == NULL)
+        audio_sink = NullSink_create(22050, 1);
+
+
+    MainLoopHooks loop_hooks;
+    MainLoopHooks_init(&loop_hooks);
+    loop_hooks.tick_world.fn = hook_tick_world;
+    loop_hooks.tick_world.ctx = &run_ctx;
+    loop_hooks.new_scenario.fn = hook_new_scenario;
+    loop_hooks.new_scenario.ctx = &run_ctx;
+    loop_hooks.quit.fn = hook_quit;
+    loop_hooks.quit.ctx = &run_ctx;
+    loop_hooks.save_game.fn = hook_save_game;
+    loop_hooks.save_game.ctx = &run_ctx;
+    loop_hooks.menu_action.fn = hook_menu_action;
+    loop_hooks.menu_action.ctx = &run_ctx;
+    loop_hooks.disaster_body.fn = hook_disaster_body;
+    loop_hooks.disaster_body.ctx = &run_ctx;
+    loop_hooks.do_command_unrouted.fn = hook_do_command_unrouted;
+    loop_hooks.do_command_unrouted.ctx = &run_ctx;
+    loop_hooks.load_menu_bar.fn = hook_load_menu_bar;
+    loop_hooks.load_menu_bar.ctx = &run_ctx;
+    loop_hooks.load_popup.fn = hook_load_popup;
+    loop_hooks.load_popup.ctx = &run_ctx;
+    loop_hooks.load_song_smf.fn = hook_load_song_smf;
+    loop_hooks.load_song_smf.ctx = &run_ctx;
+    loop_hooks.load_sfx_payload.fn = hook_load_sfx_payload;
+    loop_hooks.load_sfx_payload.ctx = &run_ctx;
+    loop_hooks.tutor_message.fn = hook_tutor_message;
+    loop_hooks.tutor_message.ctx = &run_ctx;
+    loop_hooks.log.fn = hook_log;
+    loop_hooks.log.ctx = &run_ctx;
+    loop_hooks.open_window.fn = hook_open_window;
+    loop_hooks.open_window.ctx = &run_ctx;
+    loop_hooks.close_window.fn = hook_close_window;
+    loop_hooks.close_window.ctx = &run_ctx;
+    SimState *sim_state = have_world ? &world.state : &fallback_state;
+    MainLoop_init(&main_loop, sim_state, audio_sink, &loop_hooks);
+    main_loop.sound.config.timbre_mode = options->music_timbre;
+    {
+        CensusProcHooks census_hooks;
+        CensusProcHooks_init(&census_hooks);
+        census_hooks.menu_items.fn = hook_census_menu_items;
+        census_hooks.menu_items.ctx = &run_ctx;
+        MainLoop_set_census_hooks(&main_loop, &census_hooks);
+    }
+    main_loop_ready = true;
+    run_ctx.loop = &main_loop;
+    main_install_lab_hooks(&run_ctx); /* session 15 */
+    /* Session 15 WinHelp viewer: --help-file bytes, else try
+     * SL31.HLP then SL30.HLP beside --data.  Session 19 hunt 3:
+     * load whenever data is present, not only for --help-topic
+     * -- pre-fix F1 / help-mode clicks in a normal run reached
+     * the help_topic hook with no document loaded and silently
+     * did nothing.  A requested topic still opens + prints and
+     * is fatal when unavailable; a plain load failure is not. */
+    if (options->help_topic != -2 ||
+        !sl_string_empty(&options->help_file_path) ||
+        !sl_string_empty(&options->data_path)) {
+        SlBytes hlp;
+        sl_bytes_init(&hlp);
+        bool loaded = false;
+        if (!sl_string_empty(&options->help_file_path)) {
+            loaded = sl_read_file(
+                sl_string_cstr(&options->help_file_path), &hlp);
+        } else if (!sl_string_empty(&options->data_path)) {
+            const char *names[2] = {"SL31.HLP", "SL30.HLP"};
+            for (int ni = 0; ni < 2 && !loaded; ++ni) {
+                SlString path, sub, path2;
+                sl_string_init(&path);
+                sl_string_init(&sub);
+                sl_string_init(&path2);
+                sl_join_ci(sl_string_cstr(&options->data_path),
+                           names[ni], &path);
+                loaded = sl_read_file(sl_string_cstr(&path), &hlp);
+                if (!loaded) {
+                    sl_join_ci(
+                        sl_string_cstr(&options->data_path),
+                        "SIMLIFE", &sub);
+                    sl_join_ci(sl_string_cstr(&sub), names[ni],
+                               &path2);
+                    loaded =
+                        sl_read_file(sl_string_cstr(&path2), &hlp);
+                }
+                sl_string_free(&path);
+                sl_string_free(&sub);
+                sl_string_free(&path2);
+            }
+        }
+        if (!loaded ||
+            !MainLoop_load_help(
+                &main_loop,
+                sl_const_byte_span(hlp.data, hlp.size))) {
+            sl_bytes_free(&hlp);
+            if (options->help_topic != -2) {
+                fprintf(stderr, "simlife_port: help file not loaded "
+                                "(use --help-file SL31.HLP)\n");
+                result = 1;
+                goto cleanup;
+            }
+        } else if (options->help_topic != -2) {
+        sl_bytes_free(&hlp);
+        const bool opened =
+            options->help_topic < 0
+                ? MainLoop_open_help_contents(&main_loop)
+                : MainLoop_open_help_context(
+                      &main_loop, (uint32_t)options->help_topic);
+        if (!opened) {
+            fprintf(stderr, "simlife_port: help topic not found\n");
+            result = 1;
+            goto cleanup;
+        }
+        printf("simlife_port: help title=%s lines=%zu\n",
+               main_loop.help_view.topic->title.data
+                   ? main_loop.help_view.topic->title.data : "",
+               winhelp_view_line_count(&main_loop.help_view));
+        for (size_t li = 0;
+             li < winhelp_view_line_count(&main_loop.help_view);
+             ++li)
+            printf("%s\n",
+                   winhelp_view_line(&main_loop.help_view, li));
+        } else {
+            sl_bytes_free(&hlp);
+        }
+    }
+    /* Consume presentation records accumulated during --ticks
+     * now that song/SFX/census hooks have a loop. */
+    main_consume_presentation(&run_ctx);
+
+    InputHooks input_hooks;
+    InputHooks_init(&input_hooks);
+    MainLoop_make_input_hooks(&main_loop, &input_hooks);
+    input_hooks.single_step.fn = hook_single_step;
+    input_hooks.single_step.ctx = &run_ctx;
+    input_hooks.inspect_cell.fn = hook_inspect_cell;
+    input_hooks.inspect_cell.ctx = &run_ctx;
+    input_hooks.apply_tool.fn = hook_apply_tool;
+    input_hooks.apply_tool.ctx = &run_ctx;
+    GameInputHandler_init(&input_handler, sim_state, &input_hooks);
+    input_handler_ready = true;
+    MainLoop_bind_input(&main_loop, &input_handler);
+    /* Sweep 3: arrow-cursor clamp surface (framebuffer size;
+     * resize stretches presentation, not the surface). */
+    GameInputHandler_set_cursor_surface(&input_handler,
+                                        framebuffer.width,
+                                        framebuffer.height);
+    if (have_world) {
+        input_handler.edit_view.cols = world.cols;
+        input_handler.edit_view.rows = world.rows;
+        /* Session 19 hunt 3: gColsExp is log2(cols) and feeds
+         * _gEditClickCellNum; it was never synced from the
+         * world (stuck at the 512-col default). */
+        input_handler.edit_view.cols_exp = 0;
+        while ((1 << (input_handler.edit_view.cols_exp + 1)) <=
+               world.cols)
+            ++input_handler.edit_view.cols_exp;
+        have_wingalf_ui =
+            load_wingalf_ui(options, &world, &input_handler,
+                            &wingalf_windows, &wingalf_archive,
+                            &draw_ctx, &tile_set, tiles_early) > 0;
+        if (!tiles_early && TileSet_loaded(&tile_set))
+            main_supply_tile_bank(&run_ctx);
+        if (have_wingalf_ui)
+            MainLoop_set_panel_windows(&main_loop, &wingalf_windows);
+        if (MainLoop_install_menu_bar(&main_loop, 0)) {
+            const MenuBar *bar = MainLoop_menu_bar(&main_loop);
+            printf("simlife_port: menu bar 0 installed "
+                   "(%zu menus)\n",
+                   bar != NULL ? bar->menus.size : (size_t)0);
+        }
+        /* Session 18: NE resources from the user's own
+         * SIMLIFEW.EXE beside the data (bring-your-own-data):
+         * the ACCELERATORTABLE (62 entries) + dialog templates.
+         * WINMAIN LoadAccelerators + TranslateAccelerator in
+         * the message loop (notes/resources.md). */
+        {
+            WingalfDirVec dirs;
+            SL_VEC_INIT(dirs);
+            wingalf_dirs(options, &world, &dirs);
+            for (size_t d = 0; d < dirs.size; ++d) {
+                SlString exe_path;
+                SlBytes exe;
+                sl_string_init(&exe_path);
+                sl_bytes_init(&exe);
+                sl_join_ci(sl_string_cstr(&dirs.data[d]),
+                           "SIMLIFEW.EXE", &exe_path);
+                if (read_file_bytes(sl_string_cstr(&exe_path),
+                                    &exe)) {
+                    int dialogs = 0;
+                    const Haccel accel = shim_load_ne_ui_resources(
+                        shim_byte_span(exe.data, exe.size),
+                        &dialogs);
+                    if (accel != 0) {
+                        MainLoop_set_accelerator(&main_loop,
+                                                 (int)accel);
+                        printf("simlife_port: accelerators %zu, "
+                               "dialog templates %d (from "
+                               "SIMLIFEW.EXE)\n",
+                               shim_accelerator_count(accel),
+                               dialogs);
+                    }
+                    sl_bytes_free(&exe);
+                    sl_string_free(&exe_path);
+                    break;
+                }
+                sl_bytes_free(&exe);
+                sl_string_free(&exe_path);
+            }
+            wingalf_dirs_free(&dirs);
+        }
+    }
+    /* Title song (session 13 task e): WINMAIN starts TITLE
+     * (index 6, volume 126 -- dead arg) after profile read,
+     * gated by _gMusicOn, via the sound slice's
+     * MainLoop_begin_title_song (embedded SoundMain). */
+    if (options->title_song == 1 ||
+        (options->title_song < 0 && sim_state->gMusicOn != 0)) {
+        if (options->title_song == 1) sim_state->gMusicOn = 1;
+        const bool started =
+            MainLoop_begin_title_song(&main_loop);
+        printf("simlife_port: title song %s (%zu frames queued)\n",
+               started ? "started" : "dropped (no WINGALF song)",
+               SoundPlayer_queued_frames(&main_loop.player));
+    }
+    if (options->tutor) {
+        MainLoop_start_tutorial(&main_loop);
+        printf("simlife_port: tutorial started (msg=0x%x, "
+               "menu bar %d)\n",
+               (unsigned)main_loop.tutor.state.curr_msg,
+               main_loop.menu_bar_id);
+    }
+    if (options->panel_chosen &&
+        options->panel != MainPanel_None) {
+        MainLoop_open_panel(&main_loop, options->panel);
+        printf("simlife_port: panel %s opened%s\n",
+               MainPanel_name(options->panel),
+               have_wingalf_ui
+                   ? ""
+                   : " (no WINGALF data; panel cannot draw)");
+        main_apply_panel_layout(&main_loop, &wingalf_windows,
+                                framebuffer.width,
+                                framebuffer.height);
+        main_publish_census_open(&run_ctx);
+    }
+    for (size_t i = 0; i < options->menu_commands.size; ++i) {
+        const long command = options->menu_commands.data[i];
+        MainLoop_dispatch_command(&main_loop, (int)command);
+        printf("simlife_port: dispatched menu command "
+               "0x%04lx (speed=%d)\n",
+               command, (int)input_handler.state.sim_speed);
+        run_ctx.sim_speed = input_handler.state.sim_speed;
+        main_apply_panel_layout(&main_loop, &wingalf_windows,
+                                framebuffer.width,
+                                framebuffer.height);
+        main_publish_census_open(&run_ctx);
+        main_readback_tile_bank(&run_ctx);
+        main_consume_presentation(&run_ctx);
+        if (input_quit) break;
+    }
+    if (!sl_string_empty(&options->song_path)) {
+        SlBytes song_bytes;
+        bool song_ok;
+        sl_bytes_init(&song_bytes);
+        song_ok =
+            read_file_bytes(sl_string_cstr(&options->song_path),
+                            &song_bytes) &&
+            MainLoop_begin_song_smf(
+                &main_loop,
+                sl_const_byte_span(song_bytes.data, song_bytes.size),
+                -1);
+        sl_bytes_free(&song_bytes);
+        if (!song_ok) {
+            fprintf(stderr, "simlife_port: cannot play song '%s'\n",
+                    sl_string_cstr(&options->song_path));
+            result = 1;
+            goto cleanup;
+        }
+        printf("simlife_port: song %s queued (%zu frames)\n",
+               sl_string_cstr(&options->song_path),
+               SoundPlayer_queued_frames(&main_loop.player));
+    }
+    {
+        ShimGameInputHandler shim_handler;
+        shim_handler.fn = shim_input_handler;
+        shim_handler.ctx = &input_handler;
+        shim_set_game_input_handler(shim_handler);
+        shim_handler_set = true;
+    }
+
+    long frames_done = 0;
+    bool quit = false;
+    bool mouse_left_down = false;
+    /* Hunt 4: present stretches the framebuffer to the window,
+     * so mouse coords must scale back after a resize. */
+    int window_w = framebuffer.width, window_h = framebuffer.height;
+    while (!quit && (frame_limit == 0 || frames_done < frame_limit)) {
+        if (headless) {
+            /* Deterministic manual clock: one timer interval/frame. */
+            HeadlessPlatform *headless_platform =
+                HeadlessPlatform_from_platform(platform);
+            if (headless_platform != NULL)
+                HeadlessPlatform_advance_time(headless_platform, 34);
+        }
+        PlatformEvent event;
+        bool saw_timer = false;
+        PlatformEvent_init(&event);
+        while (Platform_poll_event(platform, &event)) {
+            if (event.type == PlatformEventType_Resize &&
+                event.width > 0 && event.height > 0) {
+                window_w = event.width;
+                window_h = event.height;
+            }
+            if ((event.type == PlatformEventType_MouseMove ||
+                 event.type == PlatformEventType_MouseDown ||
+                 event.type == PlatformEventType_MouseUp ||
+                 event.type == PlatformEventType_MouseDoubleClick) &&
+                window_w > 0 && window_h > 0 &&
+                (window_w != framebuffer.width ||
+                 window_h != framebuffer.height)) {
+                /* Floor-division scaling (sweep 3): truncating
+                 * division mapped off-window negative coords
+                 * onto framebuffer edge column/row 0. */
+                event.x = platform_scale_coord(event.x, window_w,
+                                               framebuffer.width);
+                event.y = platform_scale_coord(event.y, window_h,
+                                               framebuffer.height);
+            }
+            /* Hunt 4: feed modifier/cursor state the input
+             * handler reads (shim_modifier_keys/GetCursorPos);
+             * previously only tests injected it, so Shift/Ctrl
+             * paths were unreachable and Space/Insert acted at
+             * (0,0). */
+            /* Hunt 3: only key/char/mouse events carry modifiers.
+             * Timer/Resize/Quit events have modifiers == 0 and
+             * feeding those cleared Shift/Ctrl/Alt every frame. */
+            if (platform_event_carries_modifiers(event.type)) {
+                shim_set_key_state(kVkShift,
+                                   (event.modifiers & kModShift) != 0);
+                shim_set_key_state(kVkControl,
+                                   (event.modifiers & kModControl) != 0);
+                shim_set_key_state(kVkMenu,
+                                   (event.modifiers & kModAlt) != 0);
+                shim_set_key_toggle(
+                    kVkCapital, (event.modifiers & kModCapsLock) != 0);
+            }
+            if (event.type == PlatformEventType_MouseMove ||
+                event.type == PlatformEventType_MouseDown ||
+                event.type == PlatformEventType_MouseUp ||
+                event.type == PlatformEventType_MouseDoubleClick)
+                Win16_SetCursorPos(event.x, event.y);
+            /* Session 18: menu hit geometry must use the same
+             * font MenuUi_draw resolves (Gaia small, else big,
+             * else fallback metrics). */
+            /* Sweep 3: right-button down cancels an engaged
+             * menu, then dispatch below toggles help mode
+             * (MAINWNDPROC WM_RBUTTONDOWN).  Pre-fix both menu
+             * and help mode stayed active together, so the
+             * next menu activation became a help command.
+             * Modal/rename/help own the click instead, so
+             * only cancel when none of them is up. */
+            if (event.type == PlatformEventType_MouseDown &&
+                event.button == 3 &&
+                MainLoop_menu_engaged(&main_loop) &&
+                !MainLoop_modal_open(&main_loop) &&
+                !MainLoop_rename_active(&main_loop) &&
+                !MainLoop_help_open(&main_loop))
+                MainLoop_close_menu(&main_loop);
+            ResolvedFont menu_font = resolve_font(&draw_ctx.fonts, 1);
+            if (!ResolvedFont_ok(&menu_font))
+                menu_font = resolve_font(&draw_ctx.fonts, 0);
+            /* Sweep 3: DoubleClick is a press (drag after it
+             * was dead) and FocusLost releases (the up may
+             * never arrive; drag-paint stuck on). */
+            mouse_left_down =
+                platform_left_down_after(&event, mouse_left_down);
+            if (event.type == PlatformEventType_Quit) {
+                quit = true;
+            } else if (event.type == PlatformEventType_FocusLost) {
+                MainLoop_set_app_active(&main_loop, false);
+                Platform_set_timer(platform, 340);
+                /* Hunt 3: key-ups released while unfocused never
+                 * arrive; clear held-key state so modifiers/keys
+                 * do not stick.  CapsLock toggle persists. */
+                for (int vk = 0; vk < 256; ++vk)
+                    shim_set_key_state(vk, false);
+                /* Sweep 3: held-button / menu-loop states also
+                 * do not survive focus loss (menu engagement,
+                 * lab drag, census popup, held object). */
+                MainLoop_cancel_input_transients(&main_loop);
+                GameInputHandler_release_held(&input_handler);
+            } else if (event.type == PlatformEventType_FocusGained) {
+                MainLoop_set_app_active(&main_loop, true);
+                Platform_set_timer(platform, 34);
+                /* Next key/mouse event re-feeds modifier state. */
+            } else if (event.type == PlatformEventType_Timer) {
+                saw_timer = true;
+            } else if (MainLoop_modal_open(&main_loop) &&
+                       event.type == PlatformEventType_KeyDown) {
+                /* Hunt 4: modal owns the keyboard too.  Hunt 7:
+                 * Tab/arrows cycle buttons, Enter/Space activate,
+                 * Esc cancels.  Sweep 3: Shift+Tab backward. */
+                const PlatformTranslatedInput tr =
+                    translate_event(&event, options->backend);
+                MainLoop_on_modal_key_ex(
+                    &main_loop, tr.vk,
+                    (event.modifiers & kModShift) != 0);
+            } else if (MainLoop_modal_open(&main_loop) &&
+                       event.button == 1 &&
+                       (event.type == PlatformEventType_MouseDown ||
+                        event.type ==
+                            PlatformEventType_MouseDoubleClick)) {
+                /* Session 15: modal box owns mouse input;
+                 * surface coords hit-test its buttons.  Sweep
+                 * 3: left button only -- a right/middle click
+                 * on a button previously dismissed the modal. */
+                MainLoop_on_modal_click(&main_loop, event.x, event.y,
+                                        framebuffer.width,
+                                        framebuffer.height);
+            } else if (MainLoop_modal_open(&main_loop)) {
+                /* Session 19 hunt 3 + sweep 3: modal owns
+                 * everything else too (Char, move/up,
+                 * right/middle buttons, KeyUp).  Pre-fix a
+                 * Char behind a modal reached rename /
+                 * accelerators / the cheat ring, mouse-move/up
+                 * reached census hover and lab drag-paint, a
+                 * right click dismissed the box, and KeyUp
+                 * dispatched to the game (DialogBox disables
+                 * the owner).  Button/key state was already
+                 * tracked above; clear the released key so it
+                 * cannot stick in the shim registry. */
+                if (event.type == PlatformEventType_KeyUp)
+                    shim_set_key_state(
+                        translate_event(&event, options->backend).vk,
+                        false);
+            } else if (MainLoop_rename_active(&main_loop) &&
+                       event.type == PlatformEventType_KeyDown) {
+                /* Sweep 3: rename dialog owns KeyDown (action
+                 * arrives as Char below); accelerators, menu
+                 * mnemonics and cheat letters must not fire
+                 * behind it. */
+                MainLoop_on_rename_key(
+                    &main_loop,
+                    translate_event(&event, options->backend).vk);
+            } else if (MainLoop_rename_active(&main_loop) &&
+                       event.type != PlatformEventType_Char) {
+                /* Rename owns the mouse too (modal dialog):
+                 * clicks must not reach menu/panel/game. */
+                if (event.type == PlatformEventType_KeyUp)
+                    shim_set_key_state(
+                        translate_event(&event, options->backend).vk,
+                        false);
+            } else if (MainLoop_help_open(&main_loop) &&
+                       event.type == PlatformEventType_KeyDown &&
+                       MainLoop_on_help_key(
+                           &main_loop,
+                           translate_event(&event, options->backend)
+                               .vk)) {
+                /* Sweep 3: help viewer owns the keyboard
+                 * (Esc/arrows/PgUp/PgDn/Home/End/Space; other
+                 * keys swallowed, no cheat/accelerator behind
+                 * it).  Routed before the menu so Alt+mnemonic
+                 * does not open the menu over the viewer. */
+            } else if (MainLoop_help_open(&main_loop) &&
+                       !MainLoop_rename_active(&main_loop) &&
+                       event.type != PlatformEventType_KeyUp) {
+                /* Help viewer owns Char/mouse too.  KeyUp falls
+                 * through so shim key state clears. */
+            } else if (event.type == PlatformEventType_MouseDown &&
+                       event.button == 2 &&
+                       MainLoop_menu_engaged(&main_loop)) {
+                /* Sweep 3: middle-click cancels an engaged
+                 * menu (menu modal loop owns the mouse);
+                 * pre-fix it fell through and left the menu
+                 * engaged.  Right-click cancels too, below,
+                 * then toggles help mode as MAINWNDPROC does. */
+                MainLoop_close_menu(&main_loop);
+            } else if (event.type == PlatformEventType_KeyDown &&
+                       MainLoop_on_menu_key(
+                           &main_loop,
+                           translate_event(&event, options->backend)
+                               .vk,
+                           (event.modifiers & kModAlt) != 0,
+                           (event.modifiers & kModControl) != 0,
+                           (event.modifiers & kModShift) != 0)) {
+                /* Session 18: menu modal loop (Alt/F10/mnemonics/
+                 * arrows/Enter/Esc) before accelerators and game
+                 * keys, as in the Win16 message loop.  Alt+letter
+                 * no longer falls into the cheat ring. */
+                shim_set_key_state(
+                    translate_event(&event, options->backend).vk,
+                    true);
+                if (input_quit) quit = true;
+            } else if (event.type == PlatformEventType_Char &&
+                       MainLoop_menu_engaged(&main_loop)) {
+                /* Menu loop swallows character input. */
+            } else if ((event.type == PlatformEventType_MouseMove ||
+                        event.type == PlatformEventType_MouseDown ||
+                        event.type ==
+                            PlatformEventType_MouseDoubleClick) &&
+                       event.button <= 1 &&
+                       MainLoop_on_menu_mouse(
+                           &main_loop,
+                           ResolvedFont_ok(&menu_font) ? &menu_font
+                                                       : NULL,
+                           event.type == PlatformEventType_MouseMove
+                               ? 0
+                               : 1,
+                           event.x, event.y, framebuffer.width,
+                           framebuffer.height)) {
+                /* Session 18: hover reveals the bar, click opens
+                 * / activates / cancels (swallowed). */
+                if (input_quit) quit = true;
+            } else if (event.type == PlatformEventType_Char &&
+                       MainLoop_on_char(
+                           &main_loop,
+                           translate_event(&event, options->backend)
+                               .w_param)) {
+                /* Session 18: SpeciesLab rename text entry. */
+            } else if (event.type == PlatformEventType_MouseMove &&
+                       MainLoop_on_mouse_move(&main_loop, event.x,
+                                              event.y)) {
+                /* Session 18: census popup hover. */
+            } else if ((event.type == PlatformEventType_MouseMove ||
+                        event.type == PlatformEventType_MouseDown ||
+                        event.type == PlatformEventType_MouseUp) &&
+                       event.button <= 1 &&
+                       MainLoop_on_panel_drag(&main_loop, event.x,
+                                              event.y,
+                                              mouse_left_down)) {
+                /* Session 18: SpeciesLab drag-paint stroke. */
+            } else if ((event.type == PlatformEventType_KeyDown ||
+                        event.type == PlatformEventType_Char) &&
+                       MainLoop_translate_accelerator(
+                           &main_loop,
+                           translate_event(&event, options->backend)
+                               .message,
+                           translate_event(&event, options->backend)
+                               .w_param)) {
+                /* Session 18: TranslateAccelerator before game
+                 * dispatch (Ctrl+N/L/S/Q, Shift+speed, ...). */
+                if (event.type == PlatformEventType_KeyDown)
+                    shim_set_key_state(
+                        translate_event(&event, options->backend).vk,
+                        true);
+                if (input_quit) quit = true;
+            } else {
+                const PlatformTranslatedInput translated =
+                    translate_event(&event, options->backend);
+                if (translated.message != 0) {
+                    Win16Msg msg;
+                    Win16Msg_init(&msg);
+                    msg.message = (Word)translated.message;
+                    msg.w_param = (Word)translated.w_param;
+                    msg.l_param = (Win16_Long)translated.l_param;
+                    if (event.type == PlatformEventType_KeyDown ||
+                        event.type == PlatformEventType_KeyUp)
+                        shim_set_key_state(
+                            translated.vk,
+                            event.type == PlatformEventType_KeyDown);
+                    shim_dispatch_input(&msg);
+                    if (event.type == PlatformEventType_KeyDown &&
+                        translated.vk >= kVkLeft &&
+                        translated.vk <= kVkDown) {
+                        /* Hunt 7: _DoKeyDown arrows SetCursorPos;
+                         * warp the visible cursor to the shim
+                         * position (scaled to the window) or
+                         * keyboard traversal is invisible. */
+                        Win16Point cpos = {0, 0};
+                        Win16_GetCursorPos(&cpos);
+                        int wx = cpos.x, wy = cpos.y;
+                        if (framebuffer.width > 0 &&
+                            framebuffer.height > 0) {
+                            wx = (int)((int64_t)cpos.x * window_w /
+                                       framebuffer.width);
+                            wy = (int)((int64_t)cpos.y * window_h /
+                                       framebuffer.height);
+                        }
+                        Platform_warp_cursor(platform, wx, wy);
+                        /* Sweep 3: keyboard cursor movement
+                         * also drives census-popup hover, so
+                         * arrows+Space can choose a popup item
+                         * with the highlight following (mouse
+                         * move was the only hover producer). */
+                        MainLoop_on_mouse_move(&main_loop, cpos.x,
+                                               cpos.y);
+                    }
+                    if (input_quit) quit = true;
+                }
+            }
+        }
+        if (quit) break;
+        if (!headless && frame_limit == 0 && !saw_timer) {
+            /* Windowed until-quit mode: tick on the timer like the
+             * original, sleeping instead of spinning between events. */
+            sleep_ms(1);
+            continue;
+        }
+
+        if (!have_world)
+            make_synthetic_grid(cols, rows,
+                                seed + (uint32_t)frames_done,
+                                &synthetic);
+        Framebuffer_clear(&framebuffer, 0);
+        if (have_world) {
+            /* Real _DrawTheMap path (session 5): pres = cellHi1
+             * confirmed session 6 (notes/pres_hypothesis.md). */
+            MapLayersView view;
+            MapLayersView_init(&view);
+            const SlBytes *layer;
+            layer = World_layer_const(&world, kCellLo);
+            view.cell_lo = layer->data;
+            view.cell_lo_size = layer->size;
+            layer = World_layer_const(&world, kCellHi1);
+            view.pres = layer->data;
+            view.pres_size = layer->size;
+            layer = World_layer_const(&world, kPlantCell);
+            view.plant_cell = layer->data;
+            view.plant_cell_size = layer->size;
+            layer = World_layer_const(&world, kAnimalCell);
+            view.animal_cell = layer->data;
+            view.animal_cell_size = layer->size;
+            layer = World_layer_const(&world, kTrailCell);
+            view.trail_cell = layer->data;
+            view.trail_cell_size = layer->size;
+            for (size_t i = 0; i < world.animal_records.size &&
+                               i < 32;
+                 ++i)
+                view.animal_species[i] = species_map_color(
+                    true, world.animal_records.data[i].color,
+                    world.animal_records.data[i].color_pair, true);
+            for (size_t i = 0; i < world.plant_records.size &&
+                               i < 32;
+                 ++i)
+                view.plant_species[i] = species_map_color(
+                    true, world.plant_records.data[i].color,
+                    world.plant_records.data[i].color_pair, true);
+            MapModes modes;
+            MapModes_init(&modes);
+            const SimState *st = &world.state;
+            modes.hill_on = st->gMapHillOn;
+            modes.h2o_on = st->gMapH20On;
+            modes.rock_on = st->gMapRockOn;
+            modes.poison_on = st->gMapPoisonOn;
+            modes.mutagen_on = st->gMapMutagenOn;
+            modes.bio_on = st->gMapBioOn;
+            modes.food_on = st->gMapFoodOn;
+            modes.temp_on = st->gMapTempOn;
+            modes.moist_on = st->gMapMoistOn;
+            modes.soil_on = st->gMapSoilOn;
+            modes.krill_on = st->gMapKrillOn;
+            modes.trail_on = st->gMapTrailOn;
+            modes.fire_in_progress = st->gFireInProgress;
+            modes.plague_in_progress = st->gPlagueInProgress;
+            modes.year_rain_factor = st->gYearRainFactor;
+            modes.year_temp_factor = st->gYearTempFactor;
+            /* Sweep 5: _gColsExp = log2(cols) feeds the climate
+             * quadrant stride in get_map_cell_values.  It was left
+             * at the MapModes_init default (6 = 64 cols), so the
+             * 128-column worlds (SALMONRU/SOCIALLE) read climate
+             * quadrants from the wrong rows whenever a climate
+             * layer was on.  BREMSBIZ (64 cols) is unchanged. */
+            modes.cols_exp = 0;
+            while ((1 << (modes.cols_exp + 1)) <= world.cols)
+                ++modes.cols_exp;
+            const int zoom =
+                map_zoom_for_world_size(st->gWorldSize);
+            /* Plague pre-pass input (sweep 2). */
+            {
+                static uint8_t *plague_cells;
+                static size_t plague_cap;
+                size_t cells = (size_t)world.cols *
+                               (size_t)world.rows;
+                if (cells > plague_cap) {
+                    free(plague_cells);
+                    plague_cells = (uint8_t *)malloc(cells);
+                    plague_cap = plague_cells ? cells : 0;
+                }
+                if (plague_cells) {
+                    World_plague_cells(&world, plague_cells,
+                                       cells);
+                    view.plague_cells = plague_cells;
+                    view.plague_cells_size = cells;
+                }
+            }
+            draw_the_map(&view, &modes, world.cols, world.rows, zoom,
+                         Framebuffer_pixels_mutable(&framebuffer),
+                         framebuffer.width, framebuffer.height,
+                         framebuffer.width, NULL);
+        } else {
+            GridView grid;
+            GridView_init(&grid);
+            grid.cols = cols;
+            grid.rows = rows;
+            grid.cells = synthetic.data;
+            grid.cell_count = synthetic.size;
+            grid.cell_w = cell_w > 0 ? cell_w : 1;
+            grid.cell_h = cell_h > 0 ? cell_h : 1;
+            draw_grid(&framebuffer, &grid);
+        }
+        if (MainLoop_active_panel(&main_loop) != MainPanel_None) {
+            /* Session 10: panel overlay.  Only reachable when a
+             * panel was opened (menu/--panel/click navigation),
+             * so the default headless-smoke framebuffer and its
+             * checksum are unchanged; with a panel open the
+             * framebuffer checksum changes by design. */
+            if (have_world)
+                sync_panel_data(&main_loop, &world);
+            main_apply_panel_layout(&main_loop, &wingalf_windows,
+                                    framebuffer.width,
+                                    framebuffer.height);
+            PanelTileHook tile_hook;
+            tile_hook.fn = TileSet_loaded(&tile_set)
+                               ? tile_set_panel_hook : NULL;
+            tile_hook.ctx = &tile_set;
+            if (!MainLoop_draw_active_panel(&main_loop, &framebuffer,
+                                            &draw_ctx, &tile_hook,
+                                            NULL) &&
+                !panel_draw_warned) {
+                fprintf(stderr,
+                        "simlife_port: panel %s has no window "
+                        "definition (needs --data)\n",
+                        MainPanel_name(
+                            MainLoop_active_panel(&main_loop)));
+                panel_draw_warned = true;
+            }
+        }
+        /* Session 15: modal dialog/news over map+panel.  Only
+         * when a modal was raised, so the default framebuffer
+         * checksum is unchanged. */
+        /* Session 18: menu bar overlay (only while engaged, so
+         * the default framebuffer checksum is unchanged). */
+        MainLoop_draw_menu(&main_loop, &framebuffer, &draw_ctx);
+        MainLoop_draw_modal(&main_loop, &framebuffer);
+        MainLoop_draw_help(&main_loop, &framebuffer);
+        if (!Platform_present(platform, &framebuffer) &&
+            !present_warned) {
+            /* Hunt 3: a transient present failure (minimized /
+             * device-lost window) must not exit the game; keep
+             * ticking and let quit/resize recover.  Log once. */
+            fprintf(stderr,
+                    "simlife_port: present failed "
+                    "(backend '%s'); continuing\n",
+                    Platform_backend_name(platform));
+            present_warned = true;
+        }
+        ++frames_done;
+        /* Session 8: one 34 ms timer frame of menu/tutor/audio.
+         * World ticking on the timer is windowed-only so the
+         * headless-smoke path (render after --ticks) keeps its
+         * session-7 checksums; windowed mode now ticks at the
+         * _Dawdle pacing for the current speed/pause state. */
+        run_ctx.sim_speed = input_handler.state.sim_speed;
+        main_publish_census_open(&run_ctx);
+        /* Sweep 3: elapsed is the timer period (34 active /
+         * 340 inactive).  Passing a fixed 34 while the
+         * unfocused platform timer ran at 340 slowed sim,
+         * music, tutor and the disaster-dialog auto-dismiss
+         * 10x while unfocused (session 17 warned of exactly
+         * this when the inactive timer was wired). */
+        MainLoop_on_timer_frame(
+            &main_loop, (uint64_t)main_loop.timer_period_ms,
+            !headless && have_world);
+        main_readback_tile_bank(&run_ctx);
+        main_consume_presentation(&run_ctx);
+        if (input_quit) quit = true;
+    }
+
+    if (options->tutor || options->menu_commands.size != 0 ||
+        options->panel_chosen ||
+        !sl_string_empty(&options->song_path) ||
+        !sl_string_empty(&options->audio_wav_path)) {
+        const MainLoopStats *st = &main_loop.stats;
+        printf("simlife_port: mainloop frames=%llu "
+               "menu_events=%llu do_commands=%llu/%llu "
+               "tutor_msgs=%llu last_tutor_msg=0x%x "
+               "world_ticks=%llu audio_frames=%llu\n",
+               (unsigned long long)st->frames,
+               (unsigned long long)st->menu_events,
+               (unsigned long long)st->do_commands_handled,
+               (unsigned long long)st->do_commands,
+               (unsigned long long)st->tutor_messages,
+               (unsigned)st->last_tutor_msg,
+               (unsigned long long)st->world_ticks,
+               (unsigned long long)st->audio_frames_written);
+    }
+    if (main_loop.panel.opens != 0) {
+        printf("simlife_port: panel=%s opens=%llu closes=%llu "
+               "draws=%llu draw_failures=%llu clicks=%llu "
+               "click_actions=%llu overlaid=%d\n",
+               MainPanel_name(MainLoop_active_panel(&main_loop)),
+               (unsigned long long)main_loop.panel.opens,
+               (unsigned long long)main_loop.panel.closes,
+               (unsigned long long)main_loop.panel.draws,
+               (unsigned long long)main_loop.panel.draw_failures,
+               (unsigned long long)main_loop.panel.clicks,
+               (unsigned long long)main_loop.panel.click_actions,
+               main_loop.panel.last_draw_stats.objects_overlaid);
+    }
+    if (main_loop.modal.shown != 0 ||
+        main_loop.panel.lab_paints != 0 ||
+        main_loop.panel.lab_picture_applies != 0) {
+        printf("simlife_port: modal shown=%llu dismissed=%llu "
+               "auto=%llu suppressed=%llu blocked_ticks=%llu "
+               "blocked_inputs=%llu open=%d stop_depth=%d "
+               "lab_paints=%llu lab_commits=%llu "
+               "lab_picture_applies=%llu lab_gauge_saves=%llu\n",
+               (unsigned long long)main_loop.modal.shown,
+               (unsigned long long)main_loop.modal.dismissed,
+               (unsigned long long)main_loop.modal.auto_dismissed,
+               (unsigned long long)main_loop.modal.suppressed,
+               (unsigned long long)main_loop.modal.blocked_ticks,
+               (unsigned long long)main_loop.modal.blocked_inputs,
+               MainLoop_modal_open(&main_loop) ? 1 : 0,
+               main_loop.sim_stop_depth,
+               (unsigned long long)main_loop.panel.lab_paints,
+               (unsigned long long)main_loop.panel.lab_commits,
+               (unsigned long long)
+                   main_loop.panel.lab_picture_applies,
+               (unsigned long long)main_loop.panel.lab_gauge_saves);
+    }
+    if (have_world) {
+        printf("simlife_port: adoption tile_supplies=%llu "
+               "readbacks=%llu readback_changes=%llu "
+               "pres_dialogs=%llu news=%llu songs=%llu "
+               "sounds=%llu census_updates=%llu coalesced=%llu "
+               "data_log_opens=%llu closes=%llu notes=%llu "
+               "legend=%llu\n",
+               (unsigned long long)run_ctx.tile_supplies,
+               (unsigned long long)run_ctx.tile_readbacks,
+               (unsigned long long)run_ctx.tile_readback_changes,
+               (unsigned long long)presentation.dialogs_shown,
+               (unsigned long long)presentation.news_shown,
+               (unsigned long long)presentation.songs_fired,
+               (unsigned long long)presentation.sounds_fired,
+               (unsigned long long)
+                   presentation.census_updates_fired,
+               (unsigned long long)presentation.coalesced,
+               (unsigned long long)data_log.opens,
+               (unsigned long long)data_log.closes,
+               (unsigned long long)data_log.notes,
+               (unsigned long long)data_log.legend_lines);
+    }
+    if (wav_sink != NULL) {
+        if (!WavFileSink_close(wav_sink)) {
+            fprintf(stderr, "simlife_port: failed to write WAV "
+                            "'%s'\n",
+                    sl_string_cstr(&options->audio_wav_path));
+            if (result == 0) result = 1;
+        } else {
+            printf("simlife_port: wrote %s (%zu audio frames)\n",
+                   sl_string_cstr(&options->audio_wav_path),
+                   WavFileSink_frames_written(wav_sink));
+        }
+    }
+
+    printf("simlife_port: backend=%s frames=%ld checksum=%016llx\n",
+           Platform_backend_name(platform), frames_done,
+           (unsigned long long)Framebuffer_checksum(&framebuffer));
+
+    if (!sl_string_empty(&options->dump_ppm_path)) {
+        if (!Framebuffer_write_ppm(
+                &framebuffer, sl_string_cstr(&options->dump_ppm_path),
+                &palette)) {
+            fprintf(stderr,
+                    "simlife_port: failed to write PPM '%s'\n",
+                    sl_string_cstr(&options->dump_ppm_path));
+            result = 1;
+            goto cleanup;
+        }
+        printf("simlife_port: wrote %s (%dx%d PPM)\n",
+               sl_string_cstr(&options->dump_ppm_path), width, height);
+    }
+    /* Hunt 5: no unconditional result = 0 here; it erased an
+     * earlier WAV-write failure. */
+
+cleanup:
+    if (main_loop_ready) main_consume_presentation(&run_ctx);
+    if (data_log.open && !data_log_close(&data_log, &world) &&
+        result == 0)
+        result = 1;
+    if (!sl_string_empty(&options->profile_path)) {
+        /* Exit write-back (WINMAIN WriteProfileString x7;
+         * sound keys here), only to the explicit path. */
+        SoundMainConfig out_config = sound_config;
+        const SimState *sim = have_world ? &world.state
+                                         : &fallback_state;
+        out_config.music_on = sim->gMusicOn != 0;
+        out_config.animal_sound_on = sim->gAnimalSoundOn != 0;
+        out_config.other_sound_on = sim->gSoundOn != 0;
+        SlString text = sound_main_config_profile_text(&out_config);
+        if (!sl_write_file_atomic(
+                sl_string_cstr(&options->profile_path),
+                sl_string_cstr(&text),
+                strlen(sl_string_cstr(&text)))) {
+            fprintf(stderr, "simlife_port: failed to write "
+                            "profile '%s'\n",
+                    sl_string_cstr(&options->profile_path));
+            if (result == 0) result = 1;
+        }
+        sl_string_free(&text);
+    }
+    DataLogState_free(&data_log);
+    if (shim_handler_set) {
+        ShimGameInputHandler shim_handler;
+        shim_handler.fn = NULL;
+        shim_handler.ctx = NULL;
+        shim_set_game_input_handler(shim_handler);
+    }
+    if (input_handler_ready) GameInputHandler_free(&input_handler);
+    if (main_loop_ready) MainLoop_free(&main_loop);
+    TileSet_free(&tile_set);
+    DrawContext_free(&draw_ctx);
+    WingalfArchive_free(&wingalf_archive);
+    WingalfWindows_free(&wingalf_windows);
+    PcmSink_destroy(audio_sink);
+    wingalf_records_free(&wingalf_records);
+    sl_bytes_free(&synthetic);
+    Framebuffer_free(&framebuffer);
+    PlatformWindowConfig_free(&config);
+    Platform_destroy(platform);
+    World_free(&world);
+    return result;
+}
+
+static int simlife_main(int argc, char **argv) {
+    CliOptions options;
+    int result;
+    CliOptions_init(&options);
+    if (!parse_options(argc, argv, &options)) {
+        fprintf(stderr, "Try '%s --help'.\n", argv[0]);
+        CliOptions_free(&options);
+        return 2;
+    }
+    if (options.help) {
+        print_help(argv[0]);
+        CliOptions_free(&options);
+        return 0;
+    }
+    result = run(&options);
+    CliOptions_free(&options);
+    return result;
+}
+
+#ifdef _WIN32
+/* RC1: parse the wide command line and convert argv to UTF-8.
+ * The ANSI argv (__argv / main's char**) is converted through the
+ * system code page by the CRT, mangling non-ASCII --data/--save
+ * paths before our UTF-8 file I/O ever sees them. */
+/* windows.h is not included here: its _lread/_lwrite/_llseek
+ * declarations collide with the Win16 shim API (win16_shim.h).
+ * The three entry points needed are declared directly. */
+#include <wchar.h>
+__declspec(dllimport) wchar_t *__stdcall GetCommandLineW(void);
+__declspec(dllimport) wchar_t **__stdcall CommandLineToArgvW(
+    const wchar_t *cmd_line, int *argc);
+__declspec(dllimport) void *__stdcall LocalFree(void *mem);
+
+static int windows_main_utf8(int fallback_argc, char **fallback_argv) {
+    int wargc = 0;
+    wchar_t **wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    char **argv;
+    SlString *converted;
+    int result, i;
+    if (!wargv || wargc <= 0)
+        return simlife_main(fallback_argc, fallback_argv);
+    argv = (char **)sl_malloc((size_t)wargc * sizeof *argv);
+    converted = (SlString *)sl_calloc((size_t)wargc, sizeof *converted);
+    for (i = 0; i < wargc; ++i) {
+        sl_string_init(&converted[i]);
+        if (!sl_wide_to_utf8(wargv[i], &converted[i]))
+            sl_string_assign(&converted[i], "");
+        argv[i] = converted[i].data ? converted[i].data : (char *)"";
+    }
+    result = simlife_main(wargc, argv);
+    for (i = 0; i < wargc; ++i) sl_string_free(&converted[i]);
+    free(converted);
+    free(argv);
+    LocalFree(wargv);
+    return result;
+}
+#if defined(SIMLIFE_WIN32_SUBSYSTEM)
+/* GUI-subsystem entry (CMake option SIMLIFE_WIN32_SUBSYSTEM, default
+ * off so the CLI/smoke path keeps a console on Windows). */
+int __stdcall WinMain(void *h_instance, void *h_prev_instance,
+                      char *cmd_line, int cmd_show) {
+    (void)h_instance;
+    (void)h_prev_instance;
+    (void)cmd_line;
+    (void)cmd_show;
+    return windows_main_utf8(__argc, __argv);
+}
+#else
+int main(int argc, char **argv) {
+    return windows_main_utf8(argc, argv);
+}
+#endif
+#else
+int main(int argc, char **argv) { return simlife_main(argc, argv); }
+#endif
