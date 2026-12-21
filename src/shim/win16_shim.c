@@ -18,6 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "win16_shim.h"
+#include "../font.h" /* session 24 embedded glyphs */
 
 #include <time.h>
 
@@ -2290,53 +2291,11 @@ static DWord dib_pixel(const DibInfo *dib, int x, int y) {
                ? dib->palette_rgba.data[idx]
                : 0xff000000u;
 }
-/* Placeholder 3x5 glyphs (lowercase folds to uppercase).  This makes
- * Win16_TextOut produce legible, deterministic pixels for layout/testing;
- * it is NOT the original FONTRES.FON rendering -- a backend with the
- * user's font data must replace it for 1:1 text. */
-static const char *glyph_rows(char c) {
-    static const struct {
-        char c;
-        const char *rows;
-    } kGlyphs[] = {
-        {'A',"010101111101101"},{'B',"110101110101110"},
-        {'C',"011100100100011"},{'D',"110101101101110"},
-        {'E',"111100110100111"},{'F',"111100110100100"},
-        {'G',"011100101101011"},{'H',"101101111101101"},
-        {'I',"111010010010111"},{'J',"001001001101010"},
-        {'K',"101101110101101"},{'L',"100100100100111"},
-        {'M',"101111111101101"},{'N',"101111111111101"},
-        {'O',"010101101101010"},{'P',"110101110100100"},
-        {'Q',"010101101110011"},{'R',"110101110101101"},
-        {'S',"011100010001110"},{'T',"111010010010010"},
-        {'U',"101101101101111"},{'V',"101101101101010"},
-        {'W',"101101111111101"},{'X',"101101010101101"},
-        {'Y',"101101010010010"},{'Z',"111001010100111"},
-        {'0',"111101101101111"},{'1',"010110010010111"},
-        {'2',"110001010100111"},{'3',"110001010001110"},
-        {'4',"101101111001001"},{'5',"111100110001110"},
-        {'6',"011100110101010"},{'7',"111001010010010"},
-        {'8',"010101010101010"},{'9',"010101011001110"},
-        {' ',"000000000000000"},{'.',"000000000000010"},
-        {',',"000000000010100"},{':',"000010000010000"},
-        {';',"000010000010100"},{'-',"000000111000000"},
-        {'+',"000010111010000"},{'/',"001001010100100"},
-        {'\\',"100100010001001"},{'(',"001010010010001"},
-        {')',"100010010010100"},{'%',"101001010100101"},
-        {'\'',"010010000000000"},{'"',"101101000000000"},
-        {'!',"010010010000010"},{'?',"110001010000010"},
-        {'&',"010101010101011"},{'*',"101010101000000"},
-        {'=',"000111000111000"},{'<',"001010100010001"},
-        {'>',"100010001010100"},{'_',"000000000000111"},
-        {'#',"101111101111101"},{'$',"011110010011110"},
-        {'@',"010101111100011"},{'[',"011010010010011"},
-        {']',"110010010010110"},
-    };
-    char up = (char)sl_ascii_toupper((unsigned char)c);
-    size_t i;
-    for (i = 0; i < sizeof kGlyphs / sizeof kGlyphs[0]; ++i)
-        if (kGlyphs[i].c == up) return kGlyphs[i].rows;
-    return "111101101101111";
+/* Session 24: readable mixed-case 5x7 embedded glyphs (font.c),
+ * replacing the uppercase-only 3x5 placeholder set.  Still not
+ * the original FONTRES.FON rendering; legible at dialog scale. */
+static const uint8_t *glyph_rows(char c) {
+    return embedded_glyph_rows((uint8_t)c);
 }
 static int font_cell_height(const Dc *dc) {
     Hgdi *sel = SelectedMap_find((SelectedMap *)&dc->cur.selected,
@@ -3637,16 +3596,16 @@ int shim_surface_draw_text(Win16Surface *surface, int x, int y,
                            int char_w, int char_h) {
     if (!text || len <= 0 || char_w <= 0 || char_h <= 0) return 0;
     for (int i = 0; i < len; ++i) {
-        const char* glyph = glyph_rows(text[i]);
+        const uint8_t *glyph = glyph_rows(text[i]);
         int cell_x = x + i * char_w;
         int gw = sl_max_i(1, char_w - 2), gh = sl_max_i(1, char_h - 4);
-        for (int gy = 0; gy < 5; ++gy)
-            for (int gx = 0; gx < 3; ++gx) {
-                if (glyph[gy * 3 + gx] != '1') continue;
-                int px0 = cell_x + 1 + gx * gw / 3;
-                int px1 = cell_x + 1 + (gx + 1) * gw / 3;
-                int py0 = y + 2 + gy * gh / 5;
-                int py1 = y + 2 + (gy + 1) * gh / 5;
+        for (int gy = 0; gy < 7; ++gy)
+            for (int gx = 0; gx < 5; ++gx) {
+                if (!(glyph[gy] & (1u << (4 - gx)))) continue;
+                int px0 = cell_x + 1 + gx * gw / 5;
+                int px1 = cell_x + 1 + (gx + 1) * gw / 5;
+                int py0 = y + 2 + gy * gh / 7;
+                int py1 = y + 2 + (gy + 1) * gh / 7;
                 surf_fill(surface, px0, py0,
                           sl_max_i(1, px1 - px0),
                           sl_max_i(1, py1 - py0), fg);
@@ -4765,7 +4724,7 @@ Win16_Bool Win16_TextOut(Hdc dc, int x, int y, const char *s, int len) {
     bg = resolve_color(d, d->cur.bk_color);
     for (i = 0; i < n; ++i) {
         int cell_x = start_x + i * cw;
-        const char *glyph;
+        const uint8_t *glyph;
         int gw, gh, gy, gx;
         if (d->cur.bk_mode == 2) {  /* OPAQUE */
             Win16Rect cell;
@@ -4776,17 +4735,17 @@ Win16_Bool Win16_TextOut(Hdc dc, int x, int y, const char *s, int len) {
             dc_fill_rect(d, cell, bg);
         }
         glyph = glyph_rows(s[i]);
-        /* Scale the 3x5 glyph into the cell with a 1px inset. */
+        /* Scale the 5x7 glyph into the cell with a 1px inset. */
         gw = sl_max_i(1, cw - 2);
         gh = sl_max_i(1, ch - 4);
-        for (gy = 0; gy < 5; ++gy)
-            for (gx = 0; gx < 3; ++gx) {
+        for (gy = 0; gy < 7; ++gy)
+            for (gx = 0; gx < 5; ++gx) {
                 int px0, px1, py0, py1, py, px;
-                if (glyph[gy * 3 + gx] != '1') continue;
-                px0 = cell_x + 1 + gx * gw / 3;
-                px1 = cell_x + 1 + (gx + 1) * gw / 3;
-                py0 = y + 2 + gy * gh / 5;
-                py1 = y + 2 + (gy + 1) * gh / 5;
+                if (!(glyph[gy] & (1u << (4 - gx)))) continue;
+                px0 = cell_x + 1 + gx * gw / 5;
+                px1 = cell_x + 1 + (gx + 1) * gw / 5;
+                py0 = y + 2 + gy * gh / 7;
+                py1 = y + 2 + (gy + 1) * gh / 7;
                 for (py = py0; py < sl_max_i(py1, py0 + 1); ++py)
                     for (px = px0; px < sl_max_i(px1, px0 + 1); ++px)
                         dc_put_pixel(d, px, py, fg);

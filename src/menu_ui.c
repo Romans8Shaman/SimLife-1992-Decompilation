@@ -639,7 +639,7 @@ static void draw_label(Framebuffer *fb, const ResolvedFont *font,
     const int font_h =
         font && ResolvedFont_ok(font) && font->height > 0
             ? font->height
-            : 8;
+            : EMBEDDED_FONT_CHAR_HEIGHT;
     const int text_y = y + (MENU_UI_ITEM_HEIGHT - font_h) / 2;
     draw_text_clipped(fb, RectI_make(x, y, x + width - 1,
                                      y + MENU_UI_ITEM_HEIGHT - 1),
@@ -710,8 +710,7 @@ bool MenuUi_draw(MenuUi *self, const MenuBar *bar,
     if (!self->engaged || !bar_ok(bar) || !fb) return false;
     self->surface_w = fb->width;
     self->surface_h = fb->height;
-    ResolvedFont font;
-    ResolvedFont_init(&font);
+    ResolvedFont font = embedded_font();
     if (ctx) {
         font = resolve_font(&ctx->fonts, 1); /* Gaia small */
         if (!ResolvedFont_ok(&font))

@@ -865,12 +865,18 @@ bool MainLoop_on_modal_key_ex(MainLoop *self, int vk, bool shift);
  * Escape closes, Up/Down scroll a line, PageUp/PageDown a page.
  * Returns true when consumed (viewer open). */
 bool MainLoop_on_help_key(MainLoop *self, int vk);
-/* Draw the open modal over fb; false when none is open. */
+/* Draw the open modal over fb; false when none is open.
+ * Session 24: readable title/body/button labels.  The _ex form
+ * resolves user-data strings (WINGALF type-10) and fonts from
+ * ctx; the plain form uses authored fallback text + embedded
+ * font, so the dialog is never placeholder bars. */
 bool MainLoop_draw_modal(MainLoop *self, Framebuffer *fb);
+bool MainLoop_draw_modal_ex(MainLoop *self, Framebuffer *fb,
+                            DrawContext *ctx);
 /* Session 15 help viewer: load .HLP bytes, open contents or a
  * context id (HELP_CONTENTS / HELP_CONTEXT), scroll, close,
- * draw overlay box (text lines via help_view; glyph rendering
- * reconstructed bars, exact text exposed through the view). */
+ * draw overlay box with real readable text lines (session 24;
+ * formerly one bar per line). */
 bool MainLoop_load_help(MainLoop *self, SlConstByteSpan hlp_bytes);
 bool MainLoop_open_help_contents(MainLoop *self);
 bool MainLoop_open_help_context(MainLoop *self, uint32_t context_id);
@@ -878,5 +884,7 @@ void MainLoop_scroll_help(MainLoop *self, int delta_lines);
 void MainLoop_close_help(MainLoop *self);
 bool MainLoop_help_open(const MainLoop *self);
 bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb);
+bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
+                           DrawContext *ctx);
 
 #endif /* SIMLIFE_MAIN_LOOP_H */

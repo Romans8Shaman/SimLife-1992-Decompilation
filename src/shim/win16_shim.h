@@ -457,7 +457,7 @@ const Win16DialogTemplate *shim_dialog_template(int id);
  * disc dialogs).  Real FONTRES.FON metrics remain backend work, so
  * the scale is injectable.  Colours are 0xAARRGGBB surface pixels;
  * defaults approximate the Win16 system palette (face 192 grey,
- * active caption navy).  Text uses the same placeholder 3x5 glyphs
+ * active caption navy).  Text uses the same embedded 5x7 glyphs
  * as Win16_TextOut -- legible and deterministic, not 1:1 font rendering. */
 typedef struct {
     SlString *data;
@@ -482,7 +482,7 @@ typedef struct {
 typedef struct {
     int scale_x, scale_y;    /* pixels per dialog unit */
     int origin_x, origin_y;
-    int char_w, char_h;      /* placeholder glyph cell */
+    int char_w, char_h;      /* glyph cell */
     DWord face, text;
     DWord caption_bg, caption_text;
     DWord field_bg, highlight;
@@ -502,7 +502,7 @@ static inline int shim_dialog_pixels(int units, int scale) {
            : v < -2147483647LL ? -2147483647
                                : (int)v;
 }
-/* Draw placeholder-glyph text directly into a surface (clipped).
+/* Draw embedded-glyph text directly into a surface (clipped).
  * Returns the pixel width consumed (len * char_w).
  * char_w/char_h explicit (were defaulted 7/13). */
 int shim_surface_draw_text(Win16Surface *surface, int x, int y,

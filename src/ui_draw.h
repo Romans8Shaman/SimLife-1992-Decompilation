@@ -239,21 +239,32 @@ void load_ui_fonts(const char *dir, UiFonts *out);
 typedef struct {
     const FonFace *fon;
     const NfntFont *nfnt;
+    bool embedded; /* session 24 port-authored fallback font */
     int height;
 } ResolvedFont;
 static inline void ResolvedFont_init(ResolvedFont *self) {
     self->fon = NULL;
     self->nfnt = NULL;
+    self->embedded = false;
     self->height = 0;
 }
 static inline bool ResolvedFont_ok(const ResolvedFont *self) {
-    return self->fon || self->nfnt;
+    return self->fon || self->nfnt || self->embedded;
+}
+/* The always-available readable fallback (no user font data). */
+static inline ResolvedFont embedded_font(void) {
+    ResolvedFont r;
+    ResolvedFont_init(&r);
+    r.embedded = true;
+    r.height = EMBEDDED_FONT_CHAR_HEIGHT;
+    return r;
 }
 ResolvedFont resolve_font(const UiFonts *fonts, int font_id);
 int text_width(const ResolvedFont *f, SlStringView text);
 
-/* Draw text clipped to clip.  Returns advance width; -1 when no
- * font is loaded and placeholder bars were drawn instead. */
+/* Draw text clipped to clip.  Returns advance width.  A NULL or
+ * unresolved font draws with the embedded readable fallback
+ * (session 24; formerly placeholder bars). */
 int draw_text_clipped(Framebuffer *fb, RectI clip, int x, int y,
                       SlStringView text, const ResolvedFont *f, uint8_t fg,
                       SlOptionalU8 bg);

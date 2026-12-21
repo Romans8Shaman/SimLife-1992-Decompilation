@@ -590,17 +590,26 @@ bool species_lab_canvas_hit(RectI rect, int px, int py, int *out_x,
  * template is 100x100 dialog units with an OK button 30x15 at
  * ((100-30)/2, 100-20) (_AllocateDisasterTemplate 5:0xac4e);
  * paint fills white, bitmap centred at y=10, styled text below.
- * The port has no user text/bitmap wired into this layer
- * (bring-your-own-data), so geometry is reconstructed: a
- * centred box up to 320x200, white face, placeholder bitmap
- * block encoding bitmap_id, placeholder text bars, and button
- * rects along the bottom.  modal_dialog_geometry is the single
- * source for draw + hit-test; buttons/results are caller arrays
- * of 3 (results from dialog_render modal_button_results, or
- * {1} for DISASTERDLG).  Returns the button count placed. */
+ * Geometry is reconstructed (centred box up to 320x200), but
+ * session 24 draws real readable text: title in the caption
+ * bar, word-wrapped body, and labelled buttons (OK/Cancel/
+ * Abort/Retry/Ignore/Yes/No by result id).  Caller supplies
+ * title/body (user-data strings resolved by MainLoop) and a
+ * font (NULL/unresolved = embedded fallback).  The plain
+ * draw_modal_dialog keeps a readable generic title/body.
+ * modal_dialog_geometry is the single source for draw +
+ * hit-test; buttons/results are caller arrays of 3 (results
+ * from dialog_render modal_button_results, or {1} for
+ * DISASTERDLG).  Returns the button count placed. */
 int modal_dialog_geometry(int surface_w, int surface_h,
                           const int results[3], int result_count,
                           RectI *out_box, RectI buttons[3]);
+const char *modal_button_label(int result_id);
+void draw_modal_dialog_ex(Framebuffer *fb, int bitmap_id,
+                          const int results[3], int result_count,
+                          const char *title, const char *body,
+                          const ResolvedFont *font, int focus,
+                          PanelStats *stats);
 void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
                        const int results[3], int result_count,
                        PanelStats *stats);

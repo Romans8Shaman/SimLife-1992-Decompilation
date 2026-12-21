@@ -26,8 +26,8 @@
  * unchanged.  Colours/metrics are Win3.1-style approximations
  * (white menu, navy highlight, 18 px bar, 16 px items); the
  * original's system metrics/colours are not in the game data.
- * Text uses the user's Gaia small font when loaded, placeholder
- * bars otherwise (as draw_text_clipped already does).
+ * Text uses the user's Gaia small font when loaded, the
+ * embedded readable fallback otherwise (session 24).
  */
 #ifndef SIMLIFE_MENU_UI_H
 #define SIMLIFE_MENU_UI_H
@@ -100,7 +100,7 @@ bool MenuUi_on_mouse(MenuUi *self, const MenuBar *bar,
                      int *out_command);
 
 /* Draw the engaged bar + dropdown/flyout.  ctx may be NULL
- * (placeholder text bars).  Returns false when not engaged. */
+ * (embedded fallback font).  Returns false when not engaged. */
 bool MenuUi_draw(MenuUi *self, const MenuBar *bar,
                  const MenuState *state, Framebuffer *fb,
                  DrawContext *ctx);

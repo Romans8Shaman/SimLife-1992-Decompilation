@@ -787,3 +787,17 @@ if(BUILD_TESTING)
   set_tests_properties(session23_item8_tooling_test
       PROPERTIES TIMEOUT 60)
 endif()
+
+# Session 24: readable-text regressions (embedded fallback font,
+# modal title/body/button labels, shim mixed-case glyphs).
+if(BUILD_TESTING)
+  add_executable(session24_readable_test
+      tests/session24_readable_test.c)
+  target_link_libraries(session24_readable_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session24_readable_test)
+  add_test(NAME session24_readable_test
+           COMMAND session24_readable_test)
+  set_tests_properties(session24_readable_test
+      PROPERTIES TIMEOUT 60)
+endif()

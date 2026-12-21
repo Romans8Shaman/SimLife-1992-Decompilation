@@ -2827,8 +2827,8 @@ static int run(CliOptions *options) {
         /* Session 18: menu bar overlay (only while engaged, so
          * the default framebuffer checksum is unchanged). */
         MainLoop_draw_menu(&main_loop, &framebuffer, &draw_ctx);
-        MainLoop_draw_modal(&main_loop, &framebuffer);
-        MainLoop_draw_help(&main_loop, &framebuffer);
+        MainLoop_draw_modal_ex(&main_loop, &framebuffer, &draw_ctx);
+        MainLoop_draw_help_ex(&main_loop, &framebuffer, &draw_ctx);
         if (!Platform_present(platform, &framebuffer) &&
             !present_warned) {
             /* Hunt 3: a transient present failure (minimized /

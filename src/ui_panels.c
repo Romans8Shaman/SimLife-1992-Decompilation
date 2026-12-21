@@ -1315,70 +1315,148 @@ int modal_dialog_geometry(int surface_w, int surface_h,
     return result_count;
 }
 
-void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
-                       const int results[3], int result_count,
-                       PanelStats *stats) {
+const char *modal_button_label(int result_id) {
+    switch (result_id) {
+        case 1: return "OK";
+        case 2: return "Cancel";
+        case 3: return "Abort";
+        case 4: return "Retry";
+        case 5: return "Ignore";
+        case 6: return "Yes";
+        case 7: return "No";
+        default: return "OK";
+    }
+}
+
+/* Word-wrap body text into the modal box, centred per line.
+ * Long words are hard-split.  Returns lines drawn. */
+static int draw_modal_body(Framebuffer *fb, RectI box, int top,
+                           int bottom, const char *body,
+                           const ResolvedFont *font) {
+    if (!body || !body[0]) return 0;
+    const int line_h = font && font->height > 0
+                           ? font->height + 2
+                           : EMBEDDED_FONT_CHAR_HEIGHT + 2;
+    const int avail_w = RectI_width(box) - 32;
+    if (avail_w < 28) return 0;
+    int lines = 0;
+    const char *p = body;
+    while (*p && top + line_h <= bottom) {
+        /* Skip leading blanks/newlines between lines. */
+        while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+        if (!*p) break;
+        if (*p == '\n') { ++p; top += line_h; continue; }
+        /* Grow the line word by word while it fits. */
+        const char *line_start = p;
+        const char *line_end = p; /* exclusive, at a word end */
+        const char *q = p;
+        while (*q && *q != '\n') {
+            const char *word_end = q;
+            while (*word_end && *word_end != ' ' && *word_end != '\t' &&
+                   *word_end != '\n' && *word_end != '\n')
+                ++word_end;
+            const SlStringView cand =
+                sl_string_view_n(line_start, (size_t)(word_end - line_start));
+            if (text_width(font, cand) > avail_w) break;
+            line_end = word_end;
+            q = word_end;
+            while (*q == ' ' || *q == '\t' || *q == '\n') ++q;
+        }
+        if (line_end == line_start) {
+            /* Single word wider than the box: hard-split it. */
+            size_t n = 0;
+            while (line_start[n] && line_start[n] != ' ' &&
+                   line_start[n] != '\n' &&
+                   text_width(font, sl_string_view_n(line_start, n + 1)) <=
+                       avail_w)
+                ++n;
+            if (n == 0) n = 1;
+            line_end = line_start + n;
+            q = line_end;
+        }
+        const SlStringView view =
+            sl_string_view_n(line_start, (size_t)(line_end - line_start));
+        const int w = text_width(font, view);
+        const int x = box.left + (RectI_width(box) - w) / 2;
+        draw_text_clipped(
+            fb,
+            RectI_make(box.left + 8, top, box.right - 8, top + line_h - 1),
+            x, top, view, font, 0, sl_optional_u8_some(15));
+        ++lines;
+        top += line_h;
+        p = q;
+    }
+    return lines;
+}
+
+void draw_modal_dialog_ex(Framebuffer *fb, int bitmap_id,
+                          const int results[3], int result_count,
+                          const char *title, const char *body,
+                          const ResolvedFont *font, int focus,
+                          PanelStats *stats) {
+    (void)bitmap_id; /* icon art is user data; text carries meaning */
     if (!fb) return;
     RectI box, buttons[3];
     const int count = modal_dialog_geometry(
         fb->width, fb->height, results, result_count, &box, buttons);
     if (count == 0) return;
+    ResolvedFont fallback = embedded_font();
+    if (!font || !ResolvedFont_ok(font)) font = &fallback;
+    const int font_h = font->height > 0 ? font->height
+                                        : EMBEDDED_FONT_CHAR_HEIGHT;
     /* DISASTERDLG WM_PAINT: white fill (colour 15). */
     panel_fill_rect(fb, box, 15);
     panel_outline_rect(fb, box, 0, 2);
-    /* Caption bar [reconstructed; caption text is user data]. */
+    /* Caption bar with readable title (white on colour 1). */
+    const int caption_h = font_h + 6;
     panel_fill_rect(
         fb, RectI_make(box.left + 2, box.top + 2, box.right - 2,
-                       box.top + 17),
+                       box.top + 1 + caption_h),
         1);
-    /* Bitmap centred at y+10 in the original paint; placeholder
-     * block whose inner pattern encodes the bitmap id so
-     * distinct dialogs stay distinguishable headlessly. */
-    const int bw = 48, bh = 32;
-    const int bx = box.left + (RectI_width(box) - bw) / 2;
-    const int by = box.top + 26;
-    panel_fill_rect(fb, RectI_make(bx, by, bx + bw - 1, by + bh - 1),
-                    7);
-    panel_outline_rect(fb, RectI_make(bx, by, bx + bw - 1,
-                                      by + bh - 1),
-                       0, 1);
-    for (int bit = 0; bit < 12; ++bit) {
-        if ((bitmap_id >> bit) & 1)
-            panel_fill_rect(
-                fb,
-                RectI_make(bx + 4 + (bit % 6) * 7,
-                           by + 6 + (bit / 6) * 12,
-                           bx + 8 + (bit % 6) * 7,
-                           by + 14 + (bit / 6) * 12),
-                0);
-    }
-    /* Styled-text placeholder bars [reconstructed; the string
-     * itself comes from the user's data and is not embedded]. */
-    for (int line = 0; line < 3; ++line) {
-        const int ly = by + bh + 10 + line * 10;
-        if (ly + 4 >= buttons[0].top - 6) break;
-        const int inset = 24 + line * 18;
-        panel_fill_rect(
+    if (!title || !title[0]) title = "SimLife";
+    {
+        const SlStringView view = sl_string_view(title);
+        const int w = text_width(font, view);
+        int x = box.left + (RectI_width(box) - w) / 2;
+        if (x < box.left + 8) x = box.left + 8;
+        draw_text_clipped(
             fb,
-            RectI_make(box.left + inset, ly, box.right - inset,
-                       ly + 4),
-            8);
+            RectI_make(box.left + 4, box.top + 2, box.right - 4,
+                       box.top + 1 + caption_h),
+            x, box.top + 2 + (caption_h - font_h) / 2, view, font, 15,
+            sl_optional_u8_some(1));
     }
+    /* Body text between caption and buttons. */
+    draw_modal_body(fb, box, box.top + caption_h + 14,
+                    buttons[0].top - 8, body, font);
     for (int i = 0; i < count; ++i) {
         panel_fill_rect(fb, buttons[i], 7);
         panel_outline_rect(fb, buttons[i], 0, 1);
-        /* Result-id tick pattern [reconstructed label]. */
-        const int id = results ? results[i] : 1;
-        for (int t = 0; t < id && t < 7; ++t)
-            panel_fill_rect(
+        if (i == focus)
+            panel_outline_rect(
                 fb,
-                RectI_make(buttons[i].left + 8 + t * 7,
-                           buttons[i].top + 9,
-                           buttons[i].left + 11 + t * 7,
-                           buttons[i].top + 14),
-                0);
+                RectI_make(buttons[i].left + 2, buttons[i].top + 2,
+                           buttons[i].right - 2, buttons[i].bottom - 2),
+                0, 1);
+        const char *label =
+            modal_button_label(results ? results[i] : 1);
+        const SlStringView view = sl_string_view(label);
+        const int w = text_width(font, view);
+        const int x = buttons[i].left + (RectI_width(buttons[i]) - w) / 2;
+        const int y =
+            buttons[i].top + (RectI_height(buttons[i]) - font_h) / 2;
+        draw_text_clipped(fb, buttons[i], x, y, view, font, 0,
+                          sl_optional_u8_some(7));
     }
     if (stats) stats->objects_overlaid++;
+}
+
+void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
+                       const int results[3], int result_count,
+                       PanelStats *stats) {
+    draw_modal_dialog_ex(fb, bitmap_id, results, result_count,
+                         "SimLife", "Choose an option.", NULL, 0,
+                         stats);
 }
 
 int modal_dialog_hit(int surface_w, int surface_h,

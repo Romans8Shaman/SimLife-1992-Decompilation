@@ -585,7 +585,10 @@ static void test_disc(const char *dir_arg) {
             Framebuffer_free(&fb);
         }
         CHECK(sums[0] != sums[1]);
-        CHECK(sums[0] == 0x383269779b60cc64ull);
+        /* Session 24: ctx has no fonts loaded here, so panel text
+         * now renders in the embedded readable font (was bars);
+         * checksum re-pinned intentionally. */
+        CHECK(sums[0] == 0x92b4f204110c5044ull);
         printf("disc biolab real-tiles checksum %016llx placeholder "
                "%016llx\n",
                (unsigned long long)sums[0], (unsigned long long)sums[1]);

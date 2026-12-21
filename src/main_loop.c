@@ -2190,16 +2190,200 @@ bool MainLoop_on_help_key(MainLoop *self, int vk) {
     }
     return true;
 }
-bool MainLoop_draw_modal(MainLoop *self, Framebuffer *fb) {
+/* Session 24: resolve readable modal title/body.  User-data
+ * strings come from WINGALF type-10 records (save prompt and
+ * general dialogs); disaster/news text was built in DGROUP by
+ * the original and is not in the archive, so those use short
+ * port-authored labels naming the event (never bars/ticks). */
+static void modal_sanitize(SlString *text) {
+    for (size_t i = 0; i < text->size; ++i) {
+        const uint8_t ch = (uint8_t)text->data[i];
+        if (ch == 0) { sl_string_assign_n(text, text->data, i); break; }
+        if (ch == '\n') text->data[i] = '\n';
+        else if (ch == 0xd2 || ch == 0xd3) text->data[i] = '"';
+        else if (ch == 0xd4 || ch == 0xd5) text->data[i] = '\'';
+        else if (ch == 0xd0 || ch == 0xd1) text->data[i] = '-';
+        else if (ch < 32 && ch != '\n' && ch != '\t')
+            text->data[i] = ' ';
+        else if (ch >= 127) text->data[i] = ' ';
+    }
+}
+static bool modal_archive_text(DrawContext *ctx, int code,
+                               SlString *out) {
+    sl_string_clear(out);
+    if (!ctx || !ctx->archive) return false;
+    SlConstByteSpan payload;
+    if (!WingalfArchive_find_payload(ctx->archive, code, 10, NULL,
+                                     &payload))
+        return false;
+    sl_string_assign_n(out, (const char *)payload.data, payload.size);
+    modal_sanitize(out);
+    return out->size > 0;
+}
+static void modal_split_title(SlString *title, SlString *body) {
+    /* "QUIT:  Do you want..." -> title "QUIT", body rest. */
+    for (size_t i = 0; i + 2 < body->size && i < 40; ++i) {
+        if (body->data[i] == ':' && body->data[i + 1] == ' ' &&
+            body->data[i + 2] == ' ') {
+            SlString rest;
+            sl_string_init(&rest);
+            sl_string_assign_n(title, body->data, i);
+            /* body is sanitized + NUL-terminated. */
+            sl_string_assign(&rest, body->data + i + 3);
+            sl_string_assign_n(body, rest.data, rest.size);
+            sl_string_free(&rest);
+            return;
+        }
+    }
+}
+static void modal_disaster_text(int code, SlString *title,
+                                SlString *body) {
+    const char *name = "Disaster";
+    const char *what = "A disaster has struck your world.";
+    switch (code) {
+        case 0: case 0x1f44:
+            name = "Heat Wave";
+            what = "A heat wave is raising temperatures.";
+            break;
+        case 1:
+            name = "Plague";
+            what = "A plague has broken out among your animals.";
+            break;
+        case 2:
+            name = "Disease";
+            what = "A sexually transmitted disease is spreading.";
+            break;
+        case 3:
+            name = "Comet";
+            what = "A comet has struck your world.";
+            break;
+        case 4:
+            name = "Teleport";
+            what = "Creatures have been teleported around the world.";
+            break;
+        case 5:
+            name = "Bulldozer";
+            what = "A bulldozer is loose in your world.";
+            break;
+        case 0x1f40: /* 8000 decimal */
+            name = "Cold Wave";
+            what = "A cold wave is lowering temperatures.";
+            break;
+        case 0x1f41:
+            name = "Drought";
+            what = "A drought is drying out your world.";
+            break;
+        case 0x1f42:
+            name = "Fire";
+            what = "Fire has broken out in your world.";
+            break;
+        case 0x1f43:
+            name = "Flood";
+            what = "Flood waters are rising in your world.";
+            break;
+        default: break;
+    }
+    sl_string_assign(title, name);
+    sl_string_assign(body, what);
+}
+static void modal_news_text(int news, SlString *title,
+                            SlString *body) {
+    const char *what = "The disaster is over.";
+    switch (news) {
+        case 1: what = "No fire could be started."; break;
+        case 2: what = "The plague is over."; break;
+        case 3: what = "The disease outbreak is over."; break;
+        case 4: what = "The fires are out."; break;
+        case 5: what = "The heat wave is over."; break;
+        case 6: what = "The cold wave is over."; break;
+        case 7: what = "The flood is over."; break;
+        case 8: what = "The drought is over."; break;
+        case 9: what = "The bulldozer has stopped."; break;
+        case 10: what = "No bulldozer could be started."; break;
+        default: break;
+    }
+    sl_string_assign(title, "News Flash");
+    sl_string_assign(body, what);
+}
+static void modal_resolve_text(MainLoop *self, DrawContext *ctx,
+                               SlString *title, SlString *body) {
+    sl_string_assign(title, "SimLife");
+    sl_string_clear(body);
+    switch (self->modal.kind) {
+        case MainModal_SavePrompt:
+            if (modal_archive_text(ctx, self->modal.code, body)) {
+                modal_split_title(title, body);
+            } else {
+                sl_string_assign(
+                    body,
+                    self->modal.code == 0x7d7
+                        ? "Do you want to save your game before "
+                          "quitting?"
+                        : "Do you want to save your game before "
+                          "starting a new one?");
+            }
+            break;
+        case MainModal_General:
+            if (modal_archive_text(ctx, self->modal.code, body)) {
+                modal_split_title(title, body);
+            } else if (self->modal.pending ==
+                           MainModalPending_SpeciesLabPictureApply ||
+                       self->modal.pending ==
+                           MainModalPending_SpeciesLabPopToProto ||
+                       self->modal.pending ==
+                           MainModalPending_SpeciesLabProtoToPop) {
+                sl_string_assign(body, "Apply this change?");
+            } else if (self->modal.pending ==
+                       MainModalPending_BagTutorial) {
+                sl_string_assign(body, "End the tutorial?");
+            } else {
+                sl_string_assign(body, "Choose an option.");
+            }
+            break;
+        case MainModal_GeneralStop:
+            sl_string_assign(body, "The simulation is stopped.");
+            break;
+        case MainModal_Disaster:
+            modal_disaster_text(self->modal.code, title, body);
+            break;
+        case MainModal_DisasterOver:
+            modal_news_text(self->modal.news_index, title, body);
+            break;
+        default:
+            sl_string_assign(body, "Choose an option.");
+            break;
+    }
+}
+
+bool MainLoop_draw_modal_ex(MainLoop *self, Framebuffer *fb,
+                            DrawContext *ctx) {
     if (!self->modal.open || !fb) return false;
     int results[3];
     const int count = main_loop_modal_results(self, results);
+    SlString title, body;
+    sl_string_init(&title);
+    sl_string_init(&body);
+    modal_resolve_text(self, ctx, &title, &body);
+    ResolvedFont font = embedded_font();
+    if (ctx) {
+        font = resolve_font(&ctx->fonts, 0); /* Gaia big */
+        if (!ResolvedFont_ok(&font))
+            font = resolve_font(&ctx->fonts, 1);
+    }
     PanelStats stats;
     PanelStats_init(&stats);
-    draw_modal_dialog(fb, self->modal.bitmap_id, results, count,
-                      &stats);
+    draw_modal_dialog_ex(fb, self->modal.bitmap_id, results, count,
+                         sl_string_cstr(&title),
+                         sl_string_cstr(&body), &font,
+                         self->modal.focus, &stats);
+    sl_string_free(&title);
+    sl_string_free(&body);
     return true;
 }
+bool MainLoop_draw_modal(MainLoop *self, Framebuffer *fb) {
+    return MainLoop_draw_modal_ex(self, fb, NULL);
+}
+
 
 /* --- Session 15 WinHelp viewer adoption ---------------------- */
 bool MainLoop_load_help(MainLoop *self, SlConstByteSpan hlp_bytes) {
@@ -2236,23 +2420,51 @@ void MainLoop_close_help(MainLoop *self) {
 bool MainLoop_help_open(const MainLoop *self) {
     return self->help_view.topic != NULL;
 }
-bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb) {
+bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
+                           DrawContext *ctx) {
     if (!fb || !MainLoop_help_open(self)) return false;
-    /* Reconstructed chrome: white page, title bar, one bar per
-     * visible text line scaled by line length.  Exact text is
-     * in help_view lines (main prints it for --help-topic). */
+    /* Session 24: real readable help text (was one bar per
+     * line).  White page, title bar with topic title, text
+     * lines in the user's Gaia font or the embedded fallback,
+     * footer key hint.  Chrome geometry reconstructed. */
+    ResolvedFont font = embedded_font();
+    if (ctx) {
+        font = resolve_font(&ctx->fonts, 1); /* Gaia small */
+        if (!ResolvedFont_ok(&font))
+            font = resolve_font(&ctx->fonts, 0);
+    }
+    const int font_h = font.height > 0 ? font.height
+                                       : EMBEDDED_FONT_CHAR_HEIGHT;
+    const int line_h = font_h + 2;
     Framebuffer_fill_rect(fb, 40, 30, 560, 420, 15);
     Framebuffer_fill_rect(fb, 40, 30, 560, 18, 1);
+    {
+        const WinHelpTopic *t = self->help_view.topic;
+        const char *title =
+            t && t->title.size > 0 ? sl_string_cstr(&t->title) : "Help";
+        draw_text_clipped(fb, RectI_make(44, 30, 596, 47), 50,
+                          30 + (18 - font_h) / 2, sl_string_view(title),
+                          &font, 15, sl_optional_u8_some(1));
+    }
+    const bool has_picture = self->help_view.topic &&
+                             self->help_view.topic->pictures.size > 0;
+    const int text_bottom = has_picture ? 284 : 424;
     const size_t total = winhelp_view_line_count(&self->help_view);
-    for (size_t i = 0; i < 28; ++i) {
+    for (size_t i = 0;; ++i) {
+        const int y = 56 + (int)i * line_h;
+        if (y + line_h > text_bottom) break;
         const size_t line = self->help_view.scroll_line + i;
         if (line >= total) break;
         const char *text = winhelp_view_line(&self->help_view, line);
-        int w = (int)strlen(text) * 7;
-        if (w > 540) w = 540;
-        if (w > 0)
-            Framebuffer_fill_rect(fb, 50, 56 + (int)i * 14, w, 6, 0);
+        if (text && text[0])
+            draw_text_clipped(fb, RectI_make(44, y, 596, y + line_h - 1),
+                              50, y, sl_string_view(text), &font, 0,
+                              sl_optional_u8_some(15));
     }
+    draw_text_clipped(
+        fb, RectI_make(44, 430, 596, 449), 50, 432,
+        sl_string_view("Esc: close   Up/Down: scroll   PgUp/PgDn: page"),
+        &font, 0, sl_optional_u8_some(15));
     /* Session 18: topic picture pixels (MRB decode).  First
      * picture of the topic, nearest-neighbour into the page
      * foot; palette indices are the standard VGA 16, matching
@@ -2295,6 +2507,9 @@ bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb) {
         }
     }
     return true;
+}
+bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb) {
+    return MainLoop_draw_help_ex(self, fb, NULL);
 }
 
 /* Census click dispatch (session 12): translate the _DoEvent

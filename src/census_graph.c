@@ -2330,8 +2330,9 @@ int draw_census_menu_popup(Framebuffer *fb, DrawContext *ctx,
     if (!fb || !popup || popup->item_count < 2) return 0;
     const int items = popup->item_count - 1;
     int width = 80;
-    if (ctx) {
-        const ResolvedFont font = resolve_font(&ctx->fonts, 0);
+    {
+        const ResolvedFont font =
+            ctx ? resolve_font(&ctx->fonts, 0) : embedded_font();
         for (int i = 1; i < popup->item_count; ++i) {
             char buf[128];
             if (census_popup_menu_item(popup, i, buf, sizeof buf) < 0)
@@ -2358,9 +2359,10 @@ int draw_census_menu_popup(Framebuffer *fb, DrawContext *ctx,
             drawn++;
             continue;
         }
-        if (ctx) {
+        {
             char buf[128];
-            const ResolvedFont font = resolve_font(&ctx->fonts, 0);
+            const ResolvedFont font =
+                ctx ? resolve_font(&ctx->fonts, 0) : embedded_font();
             if (census_popup_menu_item(popup, i, buf, sizeof buf) >=
                 0) {
                 draw_text_clipped(fb, r, r.left + 12, r.top + 2,

@@ -1021,7 +1021,7 @@ static void test_panel_primitives(void) {
     hash_line("panel-primitives", agg);
 }
 
-/* ---- Text: centring / wrapping / extremes (placeholder font) ------- */
+/* ---- Text: centring / wrapping / extremes (embedded font) ------- */
 static void ink_bbox(const Framebuffer *fb, uint8_t bg, int *x0, int *y0,
                      int *x1, int *y1) {
     *x0 = *y0 = 1000000;
@@ -1050,7 +1050,7 @@ static void test_text_synthetic(void) {
                 const int drawn = draw_text_justified(
                     &fb, rect, sl_string_view(texts[t]), &none, 0,
                     sl_optional_u8_some(8));
-                CHECK(drawn == 0, "justified placeholder drawn %d", drawn);
+                CHECK(drawn == 1, "justified embedded drawn %d", drawn);
                 int x0, y0, x1, y1;
                 ink_bbox(&fb, 8, &x0, &y0, &x1, &y1);
                 const int cx2 = x0 + x1, rcx2 = rect.left + rect.right;
@@ -1086,13 +1086,13 @@ static void test_text_synthetic(void) {
         const int drawn = draw_text_justified(
             &fb, RectI_make(0, 0, 63, 63), sl_string_view(big), &none, 0,
             sl_optional_u8_some(8));
-        CHECK(drawn == 0, "long text placeholder drawn %d", drawn);
+        CHECK(drawn == 1, "long text embedded drawn %d", drawn);
         agg = fnv_mix(agg, Framebuffer_checksum(&fb));
         /* Huge clip rect must not allocate the rect. */
         const int adv = draw_text_clipped(
             &fb, RectI_make(-100000, -100000, 100000, 100000), 0, 0,
             sl_string_view("HELLO"), &none, 0, sl_optional_u8_none());
-        CHECK(adv == -1, "placeholder advance -1 got %d", adv);
+        CHECK(adv == 35, "embedded advance 35 got %d", adv);
         CHECK(count_not(&fb, 8) > 0, "huge clip still draws");
         /* Clip entirely off-fb: no draw, no crash. */
         Framebuffer fb2;
@@ -1123,8 +1123,8 @@ static void test_text_synthetic(void) {
                           sl_optional_u8_none());
         agg = fnv_mix(agg, Framebuffer_checksum(&fb3));
         Framebuffer_free(&fb3);
-        CHECK(text_width(&none, sl_string_view_n(all, 256)) == 256 * 8,
-              "placeholder width");
+        CHECK(text_width(&none, sl_string_view_n(all, 256)) == 256 * 7,
+              "embedded width");
     }
     hash_line("text-synthetic", agg);
 }

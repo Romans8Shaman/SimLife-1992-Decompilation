@@ -127,4 +127,21 @@ int fon_string_width(const FonFace *face, SlStringView text);
 int draw_fon_text(Framebuffer *fb, const FonFace *face, int x, int y,
                   SlStringView text, uint8_t fg, SlOptionalU8 bg);
 
+/* --- Embedded fallback font (session 24) ---------------------------
+ * Port-authored 5x7 glyphs in a 7x12 cell, used only when the
+ * user's FONT/FONTRES data is absent or a surface has no font
+ * wired in.  This guarantees readable UI text (never placeholder
+ * bars or solid black boxes) without bundling any original font
+ * data.  Common MacRoman punctuation bytes in WINGALF strings are
+ * mapped to ASCII equivalents; other non-ASCII bytes draw '?'. */
+#define EMBEDDED_FONT_CHAR_WIDTH 7
+#define EMBEDDED_FONT_CHAR_HEIGHT 12
+int embedded_string_width(SlStringView text);
+/* 7 row bytes (low 5 bits, MSB-first) for one character, with
+ * the same MacRoman mapping; for non-Framebuffer surfaces. */
+const uint8_t *embedded_glyph_rows(uint8_t ch);
+int draw_embedded_text(Framebuffer *fb, int x, int y,
+                       SlStringView text, uint8_t fg,
+                       SlOptionalU8 bg);
+
 #endif /* SIMLIFE_FONT_H */

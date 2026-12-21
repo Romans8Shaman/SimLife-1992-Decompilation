@@ -681,15 +681,18 @@ ResolvedFont resolve_font(const UiFonts *fonts, int font_id) {
             }
         }
     }
+    if (!ResolvedFont_ok(&r)) {
+        /* Session 24: no user font data loaded -- readable
+         * embedded fallback instead of placeholder bars. */
+        r = embedded_font();
+    }
     return r;
 }
 
 int text_width(const ResolvedFont *f, SlStringView text) {
-    if (f->fon) return fon_string_width(f->fon, text);
-    if (f->nfnt) return nfnt_string_width(f->nfnt, text);
-    /* Placeholder metric, saturating (sweep 5: size*8 overflowed). */
-    return text.size > 268435455u ? 2147483647
-                                  : (int)text.size * 8;
+    if (f && f->fon) return fon_string_width(f->fon, text);
+    if (f && f->nfnt) return nfnt_string_width(f->nfnt, text);
+    return embedded_string_width(text);
 }
 
 int draw_text_clipped(Framebuffer *fb, RectI clip, int x, int y,
@@ -710,7 +713,7 @@ int draw_text_clipped(Framebuffer *fb, RectI clip, int x, int y,
     const int64_t iy1 =
         clip.bottom < fb->height - 1 ? clip.bottom : fb->height - 1;
     if (ix1 < ix0 || iy1 < iy0 || Framebuffer_empty(fb)) {
-        return ResolvedFont_ok(f) ? text_width(f, text) : -1;
+        return text_width(f, text);
     }
     const RectI vis = RectI_make((int)ix0, (int)iy0, (int)ix1, (int)iy1);
     /* Render into a temp copy of the visible clip region, then
@@ -739,24 +742,18 @@ int draw_text_clipped(Framebuffer *fb, RectI clip, int x, int y,
                    : rel_y < -1000000 ? -1000000
                                       : (int)rel_y;
     int advance = 0;
-    if (f->fon) {
+    if (f && f->fon) {
         advance = draw_fon_text(&tmp, f->fon, tx, ty, text, fg, bg);
-    } else if (f->nfnt) {
+    } else if (f && f->nfnt) {
         /* Sweep 5: bg was dropped for NFNT (passed none) while FON
          * honoured it, so NFNT text over a non-prefilled rect left
          * the old pixels in glyph cells.  _font_MakeImage fills
          * the cell background; pass bg through. */
         advance = draw_nfnt_text(&tmp, f->nfnt, tx, ty, text, fg, bg);
     } else {
-        /* Placeholder: one bar per character (no font data). */
-        int64_t cx = tx;
-        for (size_t i = 0; i < text.size; ++i) {
-            if (text.data[i] != ' ' && cx > -100 && cx < tmp.width + 100)
-                Framebuffer_fill_rect(&tmp, (int)cx, ty + 2, 6, 6, fg);
-            cx += 8;
-            if (cx > 100000000) break;
-        }
-        advance = text_width(f, text);
+        /* Session 24: embedded readable glyphs (was one solid
+         * bar per character when no font data was loaded). */
+        advance = draw_embedded_text(&tmp, tx, ty, text, fg, bg);
     }
     if (tx != rel_x || ty != rel_y)
         advance = text_width(f, text);
@@ -769,7 +766,7 @@ int draw_text_clipped(Framebuffer *fb, RectI clip, int x, int y,
         }
     }
     Framebuffer_free(&tmp);
-    return ResolvedFont_ok(f) ? advance : -1;
+    return advance;
 }
 
 int draw_text_justified(Framebuffer *fb, RectI rect, SlStringView text,
@@ -792,7 +789,8 @@ int draw_text_justified(Framebuffer *fb, RectI rect, SlStringView text,
         }
     }
     SL_VEC_PUSH(lines, cur);
-    const int font_h = f->height > 0 ? f->height : 8;
+    const int font_h = f && f->height > 0 ? f->height
+                                          : EMBEDDED_FONT_CHAR_HEIGHT;
     /* Sweep 5: centring in int64.  The int forms overflowed for
      * extreme rects / very wide text / many lines:
      * (bottom-(font_h-top))/2 == (bottom+top-font_h)/2 and
