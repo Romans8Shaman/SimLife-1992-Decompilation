@@ -282,6 +282,24 @@ typedef struct {
     bool (*resolve_species)(void *ctx, bool plant_mode,
                             int species_index, uint8_t **proto,
                             uint8_t **inner);
+    /* Session 23 item 5 (_ProcSpeciesLab cases 0x17/0x18,
+     * 8:0x2e5c/8:0x2f10): execute pop->proto
+     * (_DoPopulation2Protoype 4:0x5e54) / proto->pop
+     * (_ModifyAnimal/PlantPopulationGenome 4:0x6c52/0x6d44)
+     * for the selected species.  MainLoop owns the equality
+     * and confirm-dialog gates; the hook owns the world. */
+    bool (*population_to_prototype)(void *ctx, bool plant_mode,
+                                    int species_index);
+    bool (*prototype_to_population)(void *ctx, bool plant_mode,
+                                    int species_index);
+    /* Session 23 item 5 (_ProcBiologyLab cases 0xc06/0xc0a,
+     * 8:0x3d4a switch): create a new species of the current
+     * kind (_CreateNewSpecies 4:0x6e30) / copy the selected
+     * species (_CopyASpecies 4:0x54c6).  MainLoop owns the
+     * validity/count gates and selection update. */
+    bool (*biolab_create_species)(void *ctx, bool plant_mode);
+    bool (*biolab_copy_species)(void *ctx, bool plant_mode,
+                                int species_index);
     void (*edited)(void *ctx);
     void *ctx;
 } MainLoopSpeciesLabHooks;
@@ -373,6 +391,10 @@ typedef struct {
     char lab_species_name[32];
     bool lab_dragging;
     uint64_t lab_popup_actions;
+    /* Session 23 item 5: BioLab buttons whose original
+     * bodies are not lifted yet (0xc02-0xc04, 0xc07, 0xc08,
+     * 0xc0b) are counted here, never faked. */
+    uint64_t biolab_ignored_clicks;
 } MainPanelState;
 void MainPanelState_init(MainPanelState *self);
 
@@ -782,7 +804,11 @@ typedef enum {
      * 0x3f0) when closing a dialog inside its tutor range. */
     MainModalPending_BagTutorial,
     MainModalPending_SavePromptQuit,
-    MainModalPending_SavePromptNewScenario
+    MainModalPending_SavePromptNewScenario,
+    /* Session 23 item 5: SpeciesLab pop<->proto confirm
+     * 0x3f0 (_ProcSpeciesLab cases 0x17/0x18). */
+    MainModalPending_SpeciesLabPopToProto,
+    MainModalPending_SpeciesLabProtoToPop
 } MainModalPending;
 
 static inline bool MainLoop_modal_open(const MainLoop *self) {

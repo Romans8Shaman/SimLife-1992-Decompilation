@@ -796,6 +796,7 @@ bool update_species_record_from_proto(SpeciesRecord *r,
 }
 
 static bool tally_members(const MemberRecordVec *members, bool animal,
+                          size_t species_count,
                           int32_t per[32], int64_t *bytes, SlString *err) {
     size_t i;
     memset(per, 0, 32 * sizeof *per);
@@ -812,6 +813,16 @@ static bool tally_members(const MemberRecordVec *members, bool animal,
         if (copy.species_index >= 32) {
             MemberRecord_free(&copy);
             return fail(err, "member species_index >= 32");
+        }
+        /* Session 23 item 4: a member naming a species past the
+         * record count tallies into a per-species slot the loader
+         * never reads (it reads only plant/animal_species slots),
+         * so the written member_bytes disagreed with the bytes
+         * read back and the save was unloadable.  Reject here;
+         * build_edited_lif_file omits such plants instead. */
+        if (copy.species_index >= species_count) {
+            MemberRecord_free(&copy);
+            return fail(err, "member species_index >= species count");
         }
         per[copy.species_index] += 1;
         *bytes += (int64_t)m->raw.size;
@@ -856,8 +867,10 @@ static bool recompute_lif_tail_inner(LifFile *f,
     }
     int64_t plant_bytes = 0, animal_bytes = 0;
     if (!tally_members(&f->plant_member_records, false,
+                       f->plant_records.size,
                        f->plant_members_per_species, &plant_bytes, error) ||
         !tally_members(&f->animal_member_records, true,
+                       f->animal_records.size,
                        f->animal_members_per_species, &animal_bytes, error))
         return false;
     if (plant_bytes > 2147483647LL || animal_bytes > 2147483647LL ||

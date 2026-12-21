@@ -39,6 +39,14 @@ void GameInputHandler_init(GameInputHandler *self, SimState *sim,
     self->space_is_cheat_path = false;
     self->active_kind = UiWindowKind_Edit;
     self->has_active_kind = false;
+    /* Session 23 item 8 (valgrind): these four were added after
+     * init was written and never initialised here, so arrow-key
+     * clamping and hit-test origin translation read stack
+     * garbage whenever the setters had not run first. */
+    self->active_origin_x = 0;
+    self->active_origin_y = 0;
+    self->cursor_surface_w = 0;
+    self->cursor_surface_h = 0;
 }
 
 void GameInputHandler_free(GameInputHandler *self) {
@@ -53,6 +61,10 @@ void GameInputHandler_free(GameInputHandler *self) {
     self->space_is_cheat_path = false;
     self->active_kind = UiWindowKind_Edit;
     self->has_active_kind = false;
+    self->active_origin_x = 0;
+    self->active_origin_y = 0;
+    self->cursor_surface_w = 0;
+    self->cursor_surface_h = 0;
 }
 
 void GameInputHandler_set_cheat_codes(GameInputHandler *self,

@@ -958,6 +958,12 @@ bool build_edited_lif_file(const LifFile *base,
             const uint8_t byte = view->layers[2].data[cell];
             long idx;
             if (!(byte & 0x80)) continue;
+            /* Session 23 item 4: plantCell species past the leaf
+             * proto count (crafted layer / edited state) cannot
+             * be represented in the save's per-species counts;
+             * omit the member like the dead/ungated cases rather
+             * than write an unloadable file. */
+            if ((byte & 0x1f) >= view->leaf_protos.size) continue;
             idx = at_cell[cell];
             if (idx < 0) continue;
             build_plant_member(&ctx, (size_t)idx,
@@ -970,6 +976,9 @@ bool build_edited_lif_file(const LifFile *base,
             const uint8_t *member =
                 view->plant_member_model.data + i * 0x26;
             if (!(member[8] & 1)) continue;
+            if (view->plant_member_species.data[i] >=
+                view->leaf_protos.size)
+                continue; /* unrepresentable: see cell-gated path */
             build_plant_member(&ctx, i, view->plant_member_species.data[i],
                                view->plant_member_cell.data[i]);
         }

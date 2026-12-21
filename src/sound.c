@@ -97,14 +97,9 @@ static SlBytes wav_wrap(int channels, int rate, int bits,
     return out;
 }
 static bool write_bytes(const char *path, const SlBytes *bytes) {
-    FILE *f;
-    bool ok;
     if (bytes->size == 0) return false;
-    f = sl_fopen(path, "wb");
-    if (!f) return false;
-    ok = fwrite(bytes->data, 1, bytes->size, f) == bytes->size;
-    ok = fclose(f) == 0 && ok;
-    return ok;
+    /* Atomic: a disk-full must not truncate an existing WAV. */
+    return sl_write_file_atomic(path, bytes->data, bytes->size);
 }
 
 /* Parsed standard/extended SoundHeader fields we need. */
@@ -551,14 +546,22 @@ void WavFileSink_init(WavFileSink *self, const char *path, int rate,
     self->sink.impl = self;
     sl_string_init(&self->path_);
     sl_string_assign(&self->path_, path);
+    sl_temp_sibling_init(&self->tmp_);
+    sl_string_init(&self->error_);
     self->rate_ = rate;
     self->channels_ = channels;
     self->file_ = NULL;
     self->frames_ = 0;
     self->closed_ok_ = false;
-    if (rate < 1 || rate > 192000 || channels < 1 || channels > 8)
-        return; /* hunt 5: INT_MAX channels overflowed wav_wrap */
-    f = sl_fopen(sl_string_cstr(&self->path_), "wb");
+    if (rate < 1 || rate > 192000 || channels < 1 || channels > 8) {
+        /* hunt 5: INT_MAX channels overflowed wav_wrap */
+        sl_io_error(&self->error_,
+                    "cannot write WAV (invalid format)", path, 0);
+        return;
+    }
+    /* Temp sibling, not path itself: opening "wb" truncated
+     * an existing WAV before the first frame was written. */
+    f = sl_temp_sibling_open(path, &self->tmp_, &self->error_);
     if (!f) return;
     /* Placeholder header (44 bytes), sizes patched in close(). */
     PcmBuffer_init(&empty);
@@ -566,9 +569,13 @@ void WavFileSink_init(WavFileSink *self, const char *path, int rate,
     empty.channels = channels;
     header = wav_bytes_pcm16(&empty);
     PcmBuffer_free(&empty);
-    if (fwrite(header.data, 1, header.size, f) != header.size) {
+    if (fwrite(header.data, 1, header.size, f) != header.size ||
+        fflush(f) != 0) {
+        sl_io_error(&self->error_, "failed writing WAV", path,
+                    errno);
         sl_bytes_free(&header);
         fclose(f);
+        sl_temp_sibling_discard(&self->tmp_);
         return;
     }
     sl_bytes_free(&header);
@@ -577,6 +584,8 @@ void WavFileSink_init(WavFileSink *self, const char *path, int rate,
 void WavFileSink_free(WavFileSink *self) {
     WavFileSink_close(self);
     sl_string_free(&self->path_);
+    sl_temp_sibling_free(&self->tmp_);
+    sl_string_free(&self->error_);
 }
 PcmSink *WavFileSink_create(const char *path, int rate, int channels) {
     WavFileSink *self = (WavFileSink *)sl_malloc(sizeof *self);
@@ -589,13 +598,20 @@ bool WavFileSink_write(WavFileSink *self, PcmFrameSpan frames) {
     SlBytes bytes;
     FILE *f;
     size_t i;
-    if (!self->file_) return false;
+    /* A latched failure stays failed: appending after a
+     * partial chunk would misalign every later sample, and
+     * the header must never claim unwritten frames. */
+    if (!self->file_ || !sl_string_empty(&self->error_))
+        return false;
     sl_bytes_init(&bytes);
     SL_VEC_RESERVE(bytes, frames.size * 2);
     for (i = 0; i < frames.size; ++i)
         put_u16le(&bytes, (uint16_t)frames.data[i]);
     f = (FILE *)self->file_;
-    if (fwrite(bytes.data, 1, bytes.size, f) != bytes.size) {
+    if (bytes.size > 0 &&
+        fwrite(bytes.data, 1, bytes.size, f) != bytes.size) {
+        sl_io_error(&self->error_, "failed writing WAV",
+                    sl_string_cstr(&self->path_), errno);
         sl_bytes_free(&bytes);
         return false;
     }
@@ -622,18 +638,51 @@ bool WavFileSink_close(WavFileSink *self) {
         uint64_t db = (uint64_t)self->frames_ *
                       (uint64_t)(self->channels_ > 0 ? self->channels_ : 0) *
                       2u;
+        if (db > 0xfffffff0u &&
+            sl_string_empty(&self->error_))
+            sl_io_error(&self->error_,
+                        "failed writing WAV (exceeds RIFF size "
+                        "limit)",
+                        sl_string_cstr(&self->path_), 0);
         data_bytes = db > 0xfffffff0u ? 0xfffffff0u : (uint32_t)db;
     }
-    ok = fseek(f, 4, SEEK_SET) == 0;
-    ok = ok && store32(f, 36 + data_bytes); /* RIFF chunk size */
-    ok = ok && fseek(f, 40, SEEK_SET) == 0;
-    ok = ok && store32(f, data_bytes); /* data chunk size */
-    ok = fclose(f) == 0 && ok;
+    ok = sl_string_empty(&self->error_);
+    if (ok) {
+        ok = fseek(f, 4, SEEK_SET) == 0;
+        ok = ok && store32(f, 36 + data_bytes); /* RIFF size */
+        ok = ok && fseek(f, 40, SEEK_SET) == 0;
+        ok = ok && store32(f, data_bytes); /* data chunk size */
+        if (ok) {
+            int sync_err = sl_temp_stream_sync(f);
+            if (sync_err != 0) {
+                errno = sync_err;
+                ok = false;
+            }
+        }
+        if (!ok)
+            sl_io_error(&self->error_, "failed writing WAV",
+                        sl_string_cstr(&self->path_), errno);
+    }
+    if (fclose(f) != 0 && ok) {
+        sl_io_error(&self->error_, "failed writing WAV",
+                    sl_string_cstr(&self->path_), errno);
+        ok = false;
+    }
+    if (ok)
+        ok = sl_temp_sibling_commit(
+            &self->tmp_, sl_string_cstr(&self->path_),
+            &self->error_);
+    if (!ok) sl_temp_sibling_discard(&self->tmp_);
     self->closed_ok_ = ok;
     return ok;
 }
 bool WavFileSink_ok(const WavFileSink *self) {
-    return self->file_ != NULL || self->closed_ok_;
+    return (self->file_ != NULL &&
+            sl_string_empty(&self->error_)) ||
+           self->closed_ok_;
+}
+const char *WavFileSink_error(const WavFileSink *self) {
+    return sl_string_cstr(&self->error_);
 }
 size_t WavFileSink_frames_written(const WavFileSink *self) {
     return self->frames_;

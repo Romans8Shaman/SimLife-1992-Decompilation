@@ -430,18 +430,13 @@ static bool save_world_lif(World *world, const CliOptions *options,
     if (!World_save_lif(world, &out, &save_options, error))
         goto done;
     {
-        /* Hunt 5: temp+rename; a short write must not corrupt
-         * an existing save, and fclose failures count. */
-        const bool write_ok = sl_write_file_atomic(
-            sl_string_cstr(&options->save_path), out.data,
-            out.size);
-        if (!write_ok) {
-            sl_string_assign(error, "failed writing '");
-            sl_string_append(error,
-                             sl_string_cstr(&options->save_path));
-            sl_string_append(error, "'");
+        /* Hunt 5 + item 7: temp+rename; a short write must
+         * not corrupt an existing save, and the error names
+         * the OS reason (disk full vs permission). */
+        if (!sl_write_file_atomic_err(
+                sl_string_cstr(&options->save_path), out.data,
+                out.size, error))
             goto done;
-        }
     }
     printf("simlife_port: saved %s (%zu bytes, checksum=%016llx)\n",
            sl_string_cstr(&options->save_path), out.size,
@@ -781,8 +776,9 @@ static bool data_log_open(DataLogState *state, World *world,
         return false;
     FILE *file = sl_fopen(path, append ? "ab" : "wb");
     if (!file) {
-        fprintf(stderr, "simlife_port: cannot open data log '%s'\n",
-                path);
+        fprintf(stderr,
+                "simlife_port: cannot open data log '%s': %s\n",
+                path, strerror(errno));
         return false;
     }
     setvbuf(file, NULL, _IONBF, 0); /* hunt 5: surface write
@@ -809,8 +805,12 @@ static bool data_log_open(DataLogState *state, World *world,
     const int note2 =
         data_log_note(state, world, sim_speed == 0 ? 2 : 4);
     if (note1 < 0 || note2 < 0) {
-        fprintf(stderr, "simlife_port: cannot write data log "
-                        "'%s'\n", path);
+        fprintf(stderr,
+                "simlife_port: cannot write data log '%s': %s\n",
+                path,
+                state->log.write_errno
+                    ? strerror(state->log.write_errno)
+                    : strerror(errno));
         fclose(file);
         state->file = NULL;
         state->open = false;
@@ -831,8 +831,12 @@ static bool data_log_open(DataLogState *state, World *world,
     const int legend = dump_species_legend(&state->log, zoo, leaf);
     if (legend > 0) state->legend_lines += (uint64_t)legend;
     if (legend < 0 || fflush(file) != 0) {
-        fprintf(stderr, "simlife_port: cannot write data log "
-                        "'%s'\n", path);
+        fprintf(stderr,
+                "simlife_port: cannot write data log '%s': %s\n",
+                path,
+                state->log.write_errno
+                    ? strerror(state->log.write_errno)
+                    : strerror(errno));
         fclose(file);
         state->file = NULL;
         state->open = false;
@@ -849,12 +853,25 @@ static bool data_log_open(DataLogState *state, World *world,
 }
 static bool data_log_close(DataLogState *state, World *world) {
     bool ok;
+    int err;
     if (!state->open) return true;
-    ok = data_log_note(state, world, 0) >= 0; /* closed */
-    ok = fclose(state->file) == 0 && ok;
+    /* Item 7: the daily writers shut the log down on a write
+     * error (world->data_log_on cleared, or the latched
+     * flag); that mid-run loss must fail the close instead
+     * of being forgiven by a successful final note. */
+    ok = world->data_log_on && !state->log.write_failed;
+    err = state->log.write_errno;
+    if (ok) ok = data_log_note(state, world, 0) >= 0; /* closed */
+    if (!ok && err == 0) err = state->log.write_errno;
+    if (fclose(state->file) != 0) {
+        if (err == 0) err = errno;
+        ok = false;
+    }
     if (!ok)
-        fprintf(stderr, "simlife_port: failed writing data log "
-                        "'%s'\n", sl_string_cstr(&state->path));
+        fprintf(stderr,
+                "simlife_port: failed writing data log '%s'%s%s\n",
+                sl_string_cstr(&state->path), err ? ": " : "",
+                err ? strerror(err) : "");
     state->file = NULL;
     state->open = false;
     state->log.on = false;
@@ -1081,6 +1098,40 @@ static bool main_lab_resolve_species(void *vctx, bool plant_mode,
 static void main_lab_edited(void *vctx) {
     main_supply_tile_bank((MainRunContext *)vctx);
 }
+/* Session 23 item 5: SpeciesLab pop<->proto and BioLab
+ * create/copy hooks onto the World operations.  Tile bank is
+ * supplied first so icon/common-colour writes land in the
+ * World bank; edited read-back happens in MainLoop. */
+static bool main_lab_pop_to_proto(void *vctx, bool plant_mode,
+                                  int species_index) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (!ctx->have_world) return false;
+    main_supply_tile_bank(ctx);
+    return World_population_to_prototype(ctx->world, !plant_mode,
+                                         (int16_t)species_index);
+}
+static bool main_lab_proto_to_pop(void *vctx, bool plant_mode,
+                                  int species_index) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (!ctx->have_world) return false;
+    main_supply_tile_bank(ctx);
+    return World_prototype_to_population(ctx->world, !plant_mode,
+                                         (int16_t)species_index);
+}
+static bool main_lab_biolab_create(void *vctx, bool plant_mode) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (!ctx->have_world) return false;
+    main_supply_tile_bank(ctx);
+    return World_create_species(ctx->world, !plant_mode);
+}
+static bool main_lab_biolab_copy(void *vctx, bool plant_mode,
+                                 int species_index) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (!ctx->have_world) return false;
+    main_supply_tile_bank(ctx);
+    return World_copy_species(ctx->world, !plant_mode,
+                              (int16_t)species_index);
+}
 static void main_install_lab_hooks(MainRunContext *ctx) {
     if (!ctx->loop) return;
     MainLoopSpeciesLabHooks hooks;
@@ -1088,6 +1139,10 @@ static void main_install_lab_hooks(MainRunContext *ctx) {
     hooks.tiles = ctx->tile_set;
     hooks.rng = ctx->have_world ? &ctx->world->rng : NULL;
     hooks.resolve_species = main_lab_resolve_species;
+    hooks.population_to_prototype = main_lab_pop_to_proto;
+    hooks.prototype_to_population = main_lab_proto_to_pop;
+    hooks.biolab_create_species = main_lab_biolab_create;
+    hooks.biolab_copy_species = main_lab_biolab_copy;
     hooks.edited = main_lab_edited;
     hooks.ctx = ctx;
     MainLoop_set_species_lab_hooks(ctx->loop, &hooks);
@@ -1384,7 +1439,12 @@ static void sync_panel_data(MainLoop *loop, World *world) {
                                       : world->animal_records.size;
     for (int i = 0; i < 32; ++i)
         present[i] = (size_t)i < species;
-    const int selected = loop->panel.bio.species_index;
+    int selected = loop->panel.bio.species_index;
+    /* _ProcBiologyLab redraw resolve: a selection with no
+     * proto (e.g. slot 0 after the 0xc05 mode toggle into an
+     * empty kind) clears to -1. */
+    if (selected >= 0 && (size_t)selected >= species)
+        selected = -1;
     MainLoop_set_panel_species(loop, plant_mode, present, selected);
     uint32_t counts[64];
     for (int i = 0; i < 64; ++i) counts[i] = 0;
@@ -1750,6 +1810,31 @@ static int run(CliOptions *options) {
     auto_find_data(options);
     const bool have_world = !sl_string_empty(&options->data_path);
     run_ctx.have_world = have_world;
+    if (have_world &&
+        sl_path_is_dir(sl_string_cstr(&options->data_path))) {
+        /* A folder holding only a disc image (the extracted
+         * .zip form of the CD-ROM Classics pressing, session
+         * 23 item 9) is that image: search_data_in returns
+         * the folder itself when it contains a game root,
+         * else the best image inside it (.cue > .iso >
+         * .bin > floppy).  Floppy folders keep the folder
+         * path so all disks merge below. */
+        SlString found;
+        sl_string_init(&found);
+        if (search_data_in(sl_string_cstr(&options->data_path),
+                           &found) &&
+            strcmp(sl_string_cstr(&found),
+                   sl_string_cstr(&options->data_path)) != 0 &&
+            sl_iso_path_is_image(sl_string_cstr(&found))) {
+            printf("simlife_port: using disc image %s inside "
+                   "%s\n",
+                   sl_string_cstr(&found),
+                   sl_string_cstr(&options->data_path));
+            sl_string_assign(&options->data_path,
+                             sl_string_cstr(&found));
+        }
+        sl_string_free(&found);
+    }
     if (have_world &&
         (sl_fat_path_is_image(sl_string_cstr(&options->data_path)) ||
          (sl_path_is_dir(sl_string_cstr(&options->data_path)) &&
@@ -2854,9 +2939,10 @@ static int run(CliOptions *options) {
     }
     if (wav_sink != NULL) {
         if (!WavFileSink_close(wav_sink)) {
-            fprintf(stderr, "simlife_port: failed to write WAV "
-                            "'%s'\n",
-                    sl_string_cstr(&options->audio_wav_path));
+            fprintf(stderr, "simlife_port: %s\n",
+                    WavFileSink_error(wav_sink)[0]
+                        ? WavFileSink_error(wav_sink)
+                        : "failed to write WAV");
             if (result == 0) result = 1;
         } else {
             printf("simlife_port: wrote %s (%zu audio frames)\n",
@@ -2870,15 +2956,18 @@ static int run(CliOptions *options) {
            (unsigned long long)Framebuffer_checksum(&framebuffer));
 
     if (!sl_string_empty(&options->dump_ppm_path)) {
-        if (!Framebuffer_write_ppm(
+        SlString ppm_error;
+        sl_string_init(&ppm_error);
+        if (!Framebuffer_write_ppm_err(
                 &framebuffer, sl_string_cstr(&options->dump_ppm_path),
-                &palette)) {
-            fprintf(stderr,
-                    "simlife_port: failed to write PPM '%s'\n",
-                    sl_string_cstr(&options->dump_ppm_path));
+                &palette, &ppm_error)) {
+            fprintf(stderr, "simlife_port: %s\n",
+                    sl_string_cstr(&ppm_error));
+            sl_string_free(&ppm_error);
             result = 1;
             goto cleanup;
         }
+        sl_string_free(&ppm_error);
         printf("simlife_port: wrote %s (%dx%d PPM)\n",
                sl_string_cstr(&options->dump_ppm_path), width, height);
     }
@@ -2900,15 +2989,17 @@ cleanup:
         out_config.animal_sound_on = sim->gAnimalSoundOn != 0;
         out_config.other_sound_on = sim->gSoundOn != 0;
         SlString text = sound_main_config_profile_text(&out_config);
-        if (!sl_write_file_atomic(
+        SlString profile_error;
+        sl_string_init(&profile_error);
+        if (!sl_write_file_atomic_err(
                 sl_string_cstr(&options->profile_path),
                 sl_string_cstr(&text),
-                strlen(sl_string_cstr(&text)))) {
-            fprintf(stderr, "simlife_port: failed to write "
-                            "profile '%s'\n",
-                    sl_string_cstr(&options->profile_path));
+                strlen(sl_string_cstr(&text)), &profile_error)) {
+            fprintf(stderr, "simlife_port: %s\n",
+                    sl_string_cstr(&profile_error));
             if (result == 0) result = 1;
         }
+        sl_string_free(&profile_error);
         sl_string_free(&text);
     }
     DataLogState_free(&data_log);

@@ -19,7 +19,6 @@
 #endif
 #include "win16_shim.h"
 
-#include <ctype.h>
 #include <time.h>
 
 #ifdef _WIN32
@@ -1009,7 +1008,7 @@ static SlString lower_str(const char *s) {
     sl_string_init(&out);
     sl_string_assign(&out, s ? s : "");
     for (i = 0; i < out.size; ++i)
-        out.data[i] = (char)tolower((unsigned char)out.data[i]);
+        out.data[i] = (char)sl_ascii_tolower((unsigned char)out.data[i]);
     return out;
 }
 static bool lower_eq(const char *a, const char *b) {
@@ -1438,7 +1437,7 @@ static SlString resolve_path(const char *path, bool for_create) {
     for (i = 0; i < p.size; ++i)
         if (p.data[i] == '\\') p.data[i] = '/';
     if (p.size >= 2 && p.data[1] == ':' &&
-        isalpha((unsigned char)p.data[0])) {
+        sl_ascii_isalpha((unsigned char)p.data[0])) {
         /* strip DOS drive; remainder is root-relative */
         memmove(p.data, p.data + 2, p.size - 1);
         p.size -= 2;
@@ -2333,7 +2332,7 @@ static const char *glyph_rows(char c) {
         {'@',"010101111100011"},{'[',"011010010010011"},
         {']',"110010010010110"},
     };
-    char up = (char)toupper((unsigned char)c);
+    char up = (char)sl_ascii_toupper((unsigned char)c);
     size_t i;
     for (i = 0; i < sizeof kGlyphs / sizeof kGlyphs[0]; ++i)
         if (kGlyphs[i].c == up) return kGlyphs[i].rows;

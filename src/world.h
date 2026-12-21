@@ -305,6 +305,33 @@ int32_t World_free_one_species(World *self, bool is_animal,
  * for menus/tests).  Randomize/populate now run because the
  * initialize hook is World-backed. */
 void World_scramble_extinct_species(World *self);
+/* Session 23 item 5: SpeciesLab/BiologyLab world operations.
+ * World_population_to_prototype: _DoPopulation2Protoype
+ * 4:0x5e54 on the selected proto (do_population2_prototype).
+ * World_prototype_to_population:
+ * _ModifyAnimalPopulationGenome 4:0x6c52 /
+ * _ModifyPlantPopulationGenome 4:0x6d44 via
+ * _ModifyOneInPopulation 4:0x6b4c + _SetConsistentState
+ * 2:0xe4ba (lifted in world.c).  Plant iteration is every
+ * live plant pointer in cell order with NO species filter,
+ * as in the original (preserved quirk).
+ * World_create_species: _CreateNewSpecies 4:0x6e30 append
+ * (initialize, blank icon tile 0x218 animal / 0x219 plant
+ * into all four species tiles, count++, icon common colour;
+ * history 0x17 + data-log species-created in the caller
+ * case are recorded here).  The blab-string default name is
+ * not extracted, so the name is left empty (labelled
+ * remainder, as in owner_copy_species).
+ * World_copy_species: _CopyASpecies 4:0x54c6 append via
+ * owner_copy_species + history 0x17.  All return false on a
+ * bad index / full kind, with no state change. */
+bool World_population_to_prototype(World *self, bool is_animal,
+                                   int16_t index);
+bool World_prototype_to_population(World *self, bool is_animal,
+                                   int16_t index);
+bool World_create_species(World *self, bool is_animal);
+bool World_copy_species(World *self, bool is_animal,
+                        int16_t index);
 /* FNV-1a 64 over a defined field list (world.c) + all layer,
  * species-record and member-record bytes; includes RNG state.
  * grid_checksum covers layers only. */

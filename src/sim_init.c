@@ -388,8 +388,14 @@ void make_physics_consistent(SimState *s, const PhysicsHooks *hooks) {
     if (s->gGrowthUnitsPerTick < 0xff) ++s->gGrowthUnitsPerTick;       // @0xd47
     s->gGrowthUnitsNoInc =
         (int16_t)(0xff - s->gGrowthUnitsPerTick);
+    /* Session 23: negative crafted gLifeSpanExp made the shift
+     * count huge (UBSan); clamp like the other physics shifts.
+     * In-game exp 0..8 unchanged. */
     s->gBgRadLongVal =
-        s->gLifeSpanExp > 8 ? 0 : 0xff << (8 - s->gLifeSpanExp);  // @0xd61
+        s->gLifeSpanExp > 8
+            ? 0
+            : (int32_t)(0xffu << clamp_shift(8 - s->gLifeSpanExp,
+                                             31));  // @0xd61
     s->gBgPlantRadLongVal = (int32_t)((int64_t)s->gBgRadLongVal *
                                       s->gDaysPerYear);
     s->gMaxNumPlants = (int32_t)(

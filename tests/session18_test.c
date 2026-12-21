@@ -782,10 +782,16 @@ static void test_species_lab_popups(void) {
     Fixture f;
     fixture_init(&f);
     MainLoop_open_panel(&f.loop, MainPanel_SpeciesLab);
+    /* Session 23 item 5: pop<->proto (cases 0x17/0x18) now
+     * execute through hooks with equality/confirm gates;
+     * with no species resolved they are counted ignored,
+     * not faked as a mode toggle.  Gate/execution coverage
+     * is in session23_item5_audit_test. */
     panel_click(&f, 0xd1a);
-    CHECK(f.loop.panel.lab_proto_mode);
+    CHECK(!f.loop.panel.lab_proto_mode);
     panel_click(&f, 0xd1b);
     CHECK(!f.loop.panel.lab_proto_mode);
+    CHECK(f.loop.panel.lab_ignored_clicks >= 2);
     panel_click(&f, 0xd30);
     CHECK(f.loop.panel.lab_icon_popup_open);
     panel_click(&f, 0xd30);

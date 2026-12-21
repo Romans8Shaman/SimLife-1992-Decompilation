@@ -213,6 +213,14 @@ void MemorySink_clear(MemorySink *self);
 typedef struct {
     PcmSink sink;
     SlString path_;
+    /* Streamed to a temp sibling and renamed over path_ only
+     * on a fully successful close, so a disk-full mid-stream
+     * cannot truncate an existing WAV (session 23 item 7).
+     * Any write failure is latched in error_: close then
+     * fails and discards the temp file instead of patching a
+     * header that claims frames never written. */
+    SlTempSibling tmp_;
+    SlString error_;
     int rate_, channels_;
     void *file_; /* FILE*, kept out of the header */
     size_t frames_;
@@ -230,6 +238,8 @@ int WavFileSink_channels(const WavFileSink *self);
 bool WavFileSink_write(WavFileSink *self, PcmFrameSpan frames);
 bool WavFileSink_close(WavFileSink *self); /* patch header; idempotent */
 bool WavFileSink_ok(const WavFileSink *self);
+/* OS reason for the latched failure, "" when none. */
+const char *WavFileSink_error(const WavFileSink *self);
 size_t WavFileSink_frames_written(const WavFileSink *self);
 
 /* Linear resample + channel remix to the sink format.  Port

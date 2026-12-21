@@ -398,14 +398,33 @@ int main(void) {
         CHECK(sl_iso_mount("iso_test_tmp.cue", &error));
         check_mounted_fs("bom cue");
         sl_iso_unmount();
-        /* Lying mode: cue mount fails, .bin sniff recovers. */
+        /* Lying mode: both the .cue and .bin mounts sniff
+         * past it.  Session 23 item 9: the real CD-ROM
+         * Classics (USA, Australia) cue says MODE2/2352
+         * over a MODE1/2352-layout .bin; that exact
+         * combination is checked first. */
+        wrap_layout(img, 2352, 16, &raw);
+        CHECK(write_bytes("iso_test_tmp.bin", raw.data,
+                          raw.size));
+        CHECK(write_text("iso_test_tmp.cue",
+                         "FILE \"iso_test_tmp.bin\" BINARY\n"
+                         "  TRACK 01 MODE2/2352\n"
+                         "    INDEX 01 00:00:00\n"));
+        CHECK(sl_iso_mount("iso_test_tmp.cue", &error));
+        check_mounted_fs("classics lying cue");
+        sl_iso_unmount();
+        wrap_layout(img, 2352, 24, &raw);
+        CHECK(write_bytes("iso_test_tmp.bin", raw.data,
+                          raw.size));
         CHECK(write_text("iso_test_tmp.cue",
                          "FILE \"iso_test_tmp.bin\" BINARY\n"
                          "  TRACK 01 MODE1/2048\n"
                          "    INDEX 01 00:00:00\n"));
-        CHECK(!sl_iso_mount("iso_test_tmp.cue", &error));
-        CHECK(sl_iso_mount("iso_test_tmp.bin", &error));
+        CHECK(sl_iso_mount("iso_test_tmp.cue", &error));
         check_mounted_fs("lying cue sniff fallback");
+        sl_iso_unmount();
+        CHECK(sl_iso_mount("iso_test_tmp.bin", &error));
+        check_mounted_fs("lying cue bin sniff fallback");
         sl_iso_unmount();
         /* Huge INDEX times: signed-overflow regression. */
         CHECK(write_text("iso_test_tmp.cue",

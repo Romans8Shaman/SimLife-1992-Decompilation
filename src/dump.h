@@ -216,6 +216,12 @@ int dump_format_conversion_count(const char *format);
 typedef struct {
     FILE *out;               /* borrowed; NULL = no file */
     bool on;                 /* seg14:0xbdda data-log active */
+    /* Latched write failure (session 23 item 7): the original
+     * shuts the log down on a write error; without the latch
+     * a mid-run disk-full was forgiven at close, which then
+     * reported success over a truncated log. */
+    bool write_failed;
+    int write_errno;
     uint32_t options;        /* DUMP_OPT_* (0xc978..0xc97a) */
     const DumpTables *tables; /* borrowed, must outlive log */
     int32_t year;            /* _gYear 14:0xb41a */

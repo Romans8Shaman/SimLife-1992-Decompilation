@@ -2,7 +2,7 @@
  * the reconstructed-chrome labelling. */
 #include "menu_ui.h"
 
-#include <ctype.h>
+#include "c_util.h" /* sl_ascii_toupper (locale-proof) */
 #include <string.h>
 
 /* Win16 VK codes not already in the shim header. */
@@ -46,7 +46,7 @@ int menu_label_mnemonic(const char *label) {
     for (const char *p = label; *p && *p != '\t'; ++p) {
         if (*p != '&') continue;
         if (p[1] == '&') { ++p; continue; }
-        if (p[1]) return toupper((unsigned char)p[1]);
+        if (p[1]) return sl_ascii_toupper((unsigned char)p[1]);
     }
     return 0;
 }

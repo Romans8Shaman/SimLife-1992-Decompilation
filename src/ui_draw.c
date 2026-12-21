@@ -567,7 +567,9 @@ void parse_win_colors(const WingalfArchive *archive,
                       bool convert_mac_palette, WinColors *out) {
     WinColors_free(out);
     out->converted = convert_mac_palette;
-    SlConstByteSpan header, table;
+    /* Initialised so -O2 -Wmaybe-uninitialized stays quiet;
+     * has_header already guards every use. */
+    SlConstByteSpan header = {NULL, 0}, table = {NULL, 0};
     const bool has_header =
         WingalfArchive_find_payload(archive, 128, 0, NULL, &header);
     if (!WingalfArchive_find_payload(archive, 129, 0, NULL, &table))

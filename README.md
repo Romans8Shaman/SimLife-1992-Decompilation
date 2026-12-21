@@ -42,9 +42,11 @@ Every known Windows release of SimLife, and how each runs:
 | Sim 3-Pack: Life, Town, Ant (1998) | compilation CD | disc image or folder; root auto-detected |
 | German ReCreation (1997), Green Pepper (1999), Dice, French/European reissues | CD | disc image or folder |
 
-The Scholastic and SZDD installer discs and every data layout
-above were tested directly; the remaining pressings run through
-the same auto-detection and formats.
+The Scholastic and SZDD installer discs, CD-ROM Classics
+(USA/Australia), the real 1993 Windows 3.1 floppy set, and
+every data layout above were tested directly; the remaining
+pressings run through the same auto-detection and formats
+(inferred).
 
 ## Build
 

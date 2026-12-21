@@ -2,7 +2,6 @@
  * for the recovered format and its evidence chain. */
 #include "dump.h"
 
-#include <ctype.h>
 #include <time.h>
 
 /* ---- string tables -------------------------------------------- */
@@ -114,9 +113,9 @@ static bool parse_conversion(const char **pp, Conversion *out) {
         }
         break;
     }
-    if (isdigit((unsigned char)*p)) {
+    if (sl_ascii_isdigit((unsigned char)*p)) {
         int width = 0;
-        while (isdigit((unsigned char)*p)) {
+        while (sl_ascii_isdigit((unsigned char)*p)) {
             width = width * 10 + (*p - '0');
             if (width > 64) return false;
             ++p;
@@ -304,6 +303,8 @@ static int emit_line(DumpLog *log, const SlString *line) {
     if (len == 0 || fwrite(line->data, 1, len, log->out) != len ||
         fflush(log->out) != 0) {
         log->on = false; /* original shuts the log down */
+        log->write_failed = true;
+        log->write_errno = errno;
         return -1;
     }
     return 1;
@@ -777,8 +778,11 @@ int dump_data_log_close(DumpDataLog *self,
     if (self->log.on)
         note_rc = dump_data_log_note(self, DUMP_NOTE_CLOSED,
                                      ctime_text);
-    /* Hunt 5: buffered write failures surface at fclose. */
-    if (fclose(self->owned_file) != 0 || note_rc < 0) {
+    /* Hunt 5: buffered write failures surface at fclose.
+     * Item 7: a latched mid-run failure also fails the
+     * close, even if the final note/fclose succeed. */
+    if (fclose(self->owned_file) != 0 || note_rc < 0 ||
+        self->log.write_failed) {
         self->owned_file = NULL;
         self->log.out = NULL;
         self->log.on = false;

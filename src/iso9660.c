@@ -12,8 +12,6 @@
  * of blocking in fopen. */
 #include "c_util.h"
 
-#include <ctype.h>
-
 #define ISO_SECTOR_DATA 2048u
 #define ISO_MAX_ENTRIES 100000u
 #define ISO_MAX_DEPTH 16
@@ -65,6 +63,20 @@ static bool iso_fail2(SlString *error, const char *a, const char *b) {
     }
     return false;
 }
+/* "what: path: <strerror>" -- permission denied, vanished
+ * file and truncated image must not read identically. */
+static bool iso_fail_errno(SlString *error, const char *what,
+                           const char *path, int err) {
+    if (error) {
+        sl_string_assign(error, what);
+        sl_string_append(error, path);
+        if (err != 0) {
+            sl_string_append(error, ": ");
+            sl_string_append(error, strerror(err));
+        }
+    }
+    return false;
+}
 
 
 /* ---- SZDD (Microsoft compress.exe LZSS, mode 'A') -------------
@@ -74,11 +86,16 @@ static bool iso_fail2(SlString *error, const char *a, const char *b) {
  * nibble + 3). Ring 4096 init 0x20, write pos 0xFF0. Verified
  * byte-identical on 134/135 payloads of the 1997-08-19
  * installer disc vs the supplied 1997-10-14 disc. */
-bool sl_szdd_is_compressed(const uint8_t *data, size_t size) {
+bool sl_szdd_has_magic(const uint8_t *data, size_t size) {
     static const uint8_t magic[8] = {'S','Z','D','D',
                                      0x88,0xF0,0x27,0x33};
-    return data && size >= 14 && memcmp(data, magic, 8) == 0 &&
-           data[8] == 'A';
+    return data && size >= 8 && memcmp(data, magic, 8) == 0;
+}
+bool sl_szdd_is_compressed(const uint8_t *data, size_t size) {
+    /* Header: magic, mode 'A', a zero byte, LE32 size.  A
+     * nonzero byte 9 is not a compress.exe header. */
+    return sl_szdd_has_magic(data, size) && size >= 14 &&
+           data[8] == 'A' && data[9] == 0;
 }
 bool sl_szdd_decompress(const uint8_t *data, size_t size,
                         SlBytes *out) {
@@ -88,6 +105,13 @@ bool sl_szdd_decompress(const uint8_t *data, size_t size,
                      ((uint32_t)data[12] << 16) |
                      ((uint32_t)data[13] << 24);
     if (usize > ISO_MAX_FILE_BYTES) return false;
+    /* Reject impossible claims before allocating: the densest
+     * legal stream is a flag byte plus eight 18-byte matches
+     * (17 bytes in, 144 out), so output beyond ~9x the input
+     * cannot be produced.  A 14-byte header claiming 64 MiB
+     * previously allocated (and zeroed) 64 MiB before failing. */
+    if ((uint64_t)usize > (uint64_t)(size - 14) * 9u + 144u)
+        return false;
     uint8_t ring[4096];
     memset(ring, 0x20, sizeof ring);
     size_t rpos = 0xFF0, i = 14;
@@ -145,18 +169,40 @@ static uint32_t le32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* Seek+read exactly n bytes at absolute offset. */
+/* Read exactly n bytes at absolute offset, bypassing stdio
+ * buffering: with fread, truncating the image file after
+ * mounting was masked by the FILE buffer for recently read
+ * sectors, so a vanished tail still "read" successfully
+ * (session 23 item 7).  pread/_read go to the OS each time,
+ * so a truncated or replaced image fails cleanly. */
 static bool read_at(uint64_t offset, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
     if (offset > g_iso.file_size || n > g_iso.file_size - offset)
         return false;
+    while (n > 0) {
 #ifdef _WIN32
-    if (_fseeki64(g_iso.file, (int64_t)offset, SEEK_SET) != 0)
-        return false;
+        int fd = _fileno(g_iso.file);
+        int got;
+        if (_lseeki64(fd, (int64_t)offset, SEEK_SET) < 0)
+            return false;
+        got = _read(fd, p, (unsigned)(n > 0x7fffffffu
+                                          ? 0x7fffffffu
+                                          : n));
+        if (got <= 0) return false;
+        p += got;
+        offset += (uint64_t)got;
+        n -= (size_t)got;
 #else
-    if (fseeko(g_iso.file, (off_t)offset, SEEK_SET) != 0)
-        return false;
+        ssize_t got = pread(fileno(g_iso.file), p, n,
+                            (off_t)offset);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        p += got;
+        offset += (uint64_t)got;
+        n -= (size_t)got;
 #endif
-    return n == 0 || fread(buf, 1, n, g_iso.file) == n;
+    }
+    return true;
 }
 
 /* Read the 2048 user-data bytes of ISO sector lba. */
@@ -173,25 +219,37 @@ static bool pvd_ok(void) {
            memcmp(pvd + 1, "CD001", 5) == 0 && pvd[6] == 1;
 }
 
-static void entries_clear(void) {
-    for (size_t i = 0; i < g_iso.entry_count; ++i) {
-        sl_string_free(&g_iso.entries[i].path);
-        sl_bytes_free(&g_iso.entries[i].fat_data);
+static void image_dispose(IsoImage *img) {
+    for (size_t i = 0; i < img->entry_count; ++i) {
+        sl_string_free(&img->entries[i].path);
+        sl_bytes_free(&img->entries[i].fat_data);
     }
-    free(g_iso.entries);
-    free(g_iso.hash_slots);
-    g_iso.entries = NULL;
-    g_iso.hash_slots = NULL;
-    g_iso.entry_count = g_iso.entry_cap = g_iso.hash_cap = 0;
-    g_iso.dir_bytes_used = 0;
-    g_iso.records_used = 0;
-    g_iso.path_bytes_used = 0;
+    free(img->entries);
+    free(img->hash_slots);
+    if (img->file) fclose(img->file);
+    memset(img, 0, sizeof *img);
 }
 
-void sl_iso_unmount(void) {
-    entries_clear();
-    if (g_iso.file) fclose(g_iso.file);
+void sl_iso_unmount(void) { image_dispose(&g_iso); }
+
+/* Mount transaction (session 23 item 7): a failed mount of a
+ * truncated/corrupt image must not destroy a previously
+ * mounted, working image.  mount_begin sets the current
+ * mount aside; mount_finish disposes it on success, or
+ * disposes the failed attempt and restores it on failure. */
+static void mount_begin(IsoImage *saved) {
+    *saved = g_iso;
     memset(&g_iso, 0, sizeof g_iso);
+}
+static bool mount_finish(IsoImage *saved, bool ok) {
+    if (ok) {
+        image_dispose(saved);
+    } else {
+        image_dispose(&g_iso);
+        g_iso = *saved;
+        memset(saved, 0, sizeof *saved);
+    }
+    return ok;
 }
 
 bool sl_iso_mounted(void) {
@@ -577,7 +635,8 @@ static bool parse_cue(const char *cue_path, SlString *bin_path,
     sl_string_init(&unsupported);
     if (!sl_path_is_regular_file(cue_path) ||
         !sl_read_file(cue_path, &text)) {
-        iso_fail2(error, "cannot read cue sheet: ", cue_path);
+        iso_fail_errno(error, "cannot read cue sheet: ",
+                       cue_path, errno);
         goto done;
     }
     sl_bytes_push(&text, 0);
@@ -737,10 +796,12 @@ static bool open_image_file(const char *path, SlString *error) {
     /* Regular files only: fopen on a FIFO blocks until a
      * writer appears, and a device has no meaningful size. */
     if (!sl_path_is_regular_file(path))
-        return iso_fail2(error, "cannot open disc image: ", path);
+        return iso_fail_errno(error, "cannot open disc image: ",
+                              path, errno);
     g_iso.file = sl_fopen(path, "rb");
     if (!g_iso.file)
-        return iso_fail2(error, "cannot open disc image: ", path);
+        return iso_fail_errno(error, "cannot open disc image: ",
+                              path, errno);
 #ifdef _WIN32
     if (_fseeki64(g_iso.file, 0, SEEK_END) != 0) goto bad;
     {
@@ -758,25 +819,59 @@ static bool open_image_file(const char *path, SlString *error) {
 #endif
     return true;
 bad:
-    return iso_fail2(error, "cannot size disc image: ", path);
+    return iso_fail_errno(error, "cannot size disc image: ",
+                          path, errno);
 }
 
 bool sl_iso_mount(const char *image_path, SlString *error) {
     SlString bin_path;
+    IsoImage saved;
     bool ok = false;
-    sl_iso_unmount();
     if (image_path == NULL)
         return iso_fail(error, "no disc image path given");
+    mount_begin(&saved);
     sl_string_init(&bin_path);
     if (has_ext_ci(image_path, ".cue")) {
         if (!parse_cue(image_path, &bin_path, error)) goto done;
         if (!open_image_file(sl_string_cstr(&bin_path), error))
             goto done;
         if (!pvd_ok()) {
-            iso_fail(error,
-                     "cue track layout does not match the .bin "
-                     "(no ISO9660 descriptor at sector 16)");
-            goto done;
+            /* Lying cue sheet: the CD-ROM Classics (USA,
+             * Australia) pressing's .cue says MODE2/2352 but
+             * its .bin is MODE1/2352 layout (session 23
+             * item 9, verified against the real pressing).
+             * The .bin path already sniffed past a lying
+             * sibling cue; do the same here, first at the
+             * cue's INDEX 01 offset, then at sector 0.  The
+             * CD001 check at sector 16 keeps a false layout
+             * match implausible. */
+            static const struct {
+                uint32_t sector_size, data_offset;
+            } layouts[] = {{2048, 0}, {2352, 24}, {2352, 16},
+                           {2336, 8}};
+            uint32_t cue_start = g_iso.track_start;
+            bool recovered = false;
+            for (int pass = 0; pass < 2 && !recovered; ++pass) {
+                uint32_t start = pass == 0 ? cue_start : 0;
+                if (pass == 1 && cue_start == 0) break;
+                for (size_t i = 0;
+                     i < sizeof layouts / sizeof layouts[0];
+                     ++i) {
+                    if (try_layout(layouts[i].sector_size,
+                                   layouts[i].data_offset,
+                                   start)) {
+                        recovered = true;
+                        break;
+                    }
+                }
+            }
+            if (!recovered) {
+                iso_fail(error,
+                         "cue track layout does not match the "
+                         ".bin (no ISO9660 descriptor at sector "
+                         "16, sniffed layouts included)");
+                goto done;
+            }
         }
     } else if (has_ext_ci(image_path, ".bin")) {
         /* Prefer a sibling .cue for the exact track layout.
@@ -838,8 +933,7 @@ bool sl_iso_mount(const char *image_path, SlString *error) {
     ok = build_index(error);
 done:
     sl_string_free(&bin_path);
-    if (!ok) sl_iso_unmount();
-    return ok;
+    return mount_finish(&saved, ok);
 }
 
 /* Normalise a virtual path to "/A/B/C" form in out.
@@ -926,6 +1020,11 @@ bool sl_iso_read(const char *vpath, SlBytes *out) {
     } else if (!read_extent(e->extent, e->size, out)) {
         return false;
     }
+    if (sl_szdd_has_magic(out->data, out->size) &&
+        !sl_szdd_is_compressed(out->data, out->size)) {
+        sl_bytes_clear(out);
+        return false; /* truncated/malformed SZDD header */
+    }
     if (sl_szdd_is_compressed(out->data, out->size)) {
         SlBytes plain;
         sl_bytes_init(&plain);
@@ -980,7 +1079,25 @@ bool sl_iso_list(const char *vdir,
     return exists;
 }
 
-/* ---- FAT12/16 floppy images (session 22) -------------------- */
+/* ---- FAT12/16 floppy images (session 22) --------------------
+ * Session 23 item 7 fault injection hardened this reader:
+ * BPB region arithmetic is 64-bit and validated against the
+ * claimed volume size (nfats*fat_size previously overflowed
+ * 32 bits and wrapped the root directory back inside the
+ * image, mounting garbage; a volume size smaller than the
+ * data region underflowed the cluster count and read past
+ * the claimed volume).  Subdirectory chains are read whole
+ * (previously capped at 64 clusters and silently partial),
+ * a truncated subdirectory, excessive nesting, or the entry
+ * budget fails the mount instead of silently dropping
+ * files, names with control bytes or path separators are
+ * skipped as in the ISO reader, and a folder of floppy
+ * images is all-or-nothing: one truncated/bad disk fails
+ * the mount naming that disk, instead of silently mounting
+ * the rest (the error string was set but success returned,
+ * so callers never showed it).  A single file whose chain
+ * is truncated/looping still mounts as unsupported and
+ * fails cleanly on read, as with ISO file extents. */
 bool sl_fat_path_is_image(const char *path) {
     return path != NULL &&
            (has_ext_ci(path, ".img") || has_ext_ci(path, ".ima"));
@@ -991,47 +1108,99 @@ static uint16_t fat_le16(const uint8_t *p) {
 typedef struct {
     const uint8_t *img;
     size_t img_size;
-    uint32_t bps, spc, fat_off, root_off, root_bytes, data_off;
+    uint32_t bps, spc;
+    uint64_t fat_off, root_off, root_bytes, data_off;
     uint32_t clusters;
     bool fat12;
 } FatVol;
+static uint32_t fat_eoc(const FatVol *v) {
+    return v->fat12 ? 0xFF8u : 0xFFF8u;
+}
+static uint32_t fat_reserved(const FatVol *v) {
+    /* Reserved/bad cluster markers below the EOC range. */
+    return v->fat12 ? 0xFF0u : 0xFFF0u;
+}
+static bool fat_cluster_ok(const FatVol *v, uint32_t cl) {
+    return cl >= 2 && cl < v->clusters + 2 &&
+           cl < fat_reserved(v);
+}
 static uint32_t fat_next(const FatVol *v, uint32_t cl) {
+    size_t off;
     if (v->fat12) {
-        size_t off = v->fat_off + cl + cl / 2;
+        off = (size_t)v->fat_off + cl + cl / 2;
         if (off + 2 > v->img_size) return 0xFFF;
         uint16_t w = fat_le16(v->img + off);
         return (cl & 1) ? (w >> 4) : (w & 0xFFF);
     }
-    size_t off = v->fat_off + cl * 2;
+    off = (size_t)v->fat_off + (size_t)cl * 2;
     if (off + 2 > v->img_size) return 0xFFFF;
     return fat_le16(v->img + off);
 }
+/* Read exactly size bytes following the chain from cl.
+ * False (out cleared) on a truncated, looping, reserved or
+ * out-of-volume chain: never partial content. */
 static bool fat_read_chain(const FatVol *v, uint32_t cl,
                            uint32_t size, SlBytes *out) {
-    uint32_t eoc = v->fat12 ? 0xFF8 : 0xFFF8;
     size_t want = size;
     uint32_t guard = 0;
     sl_bytes_clear(out);
     if (size > ISO_MAX_FILE_BYTES) return false;
     while (want > 0) {
-        size_t off, chunk;
-        if (cl < 2 || cl >= v->clusters + 2 || cl >= eoc)
+        uint64_t off;
+        size_t chunk;
+        if (!fat_cluster_ok(v, cl) || ++guard > v->clusters + 2) {
+            sl_bytes_clear(out);
             return false;
-        if (++guard > v->clusters + 2) return false;
-        off = v->data_off + (size_t)(cl - 2) * v->spc * v->bps;
+        }
+        off = v->data_off +
+              (uint64_t)(cl - 2) * v->spc * v->bps;
         chunk = (size_t)v->spc * v->bps;
         if (chunk > want) chunk = want;
-        if (off + chunk > v->img_size) return false;
+        if (off + chunk > v->img_size) {
+            sl_bytes_clear(out);
+            return false;
+        }
         sl_bytes_append(out, v->img + off, chunk);
         want -= chunk;
         if (want > 0) cl = fat_next(v, cl);
     }
     return true;
 }
+/* Read a whole subdirectory chain (directories have no size
+ * field; the chain ends at an EOC marker).  False on a
+ * truncated/looping chain or a directory over the ISO
+ * reader's per-directory budget. */
+static bool fat_read_dir_chain(const FatVol *v, uint32_t cl,
+                               SlBytes *out) {
+    uint32_t guard = 0;
+    sl_bytes_clear(out);
+    for (;;) {
+        uint64_t off;
+        size_t chunk = (size_t)v->spc * v->bps;
+        if (!fat_cluster_ok(v, cl) || ++guard > v->clusters + 2 ||
+            out->size + chunk > ISO_MAX_DIR_BYTES) {
+            sl_bytes_clear(out);
+            return false;
+        }
+        off = v->data_off +
+              (uint64_t)(cl - 2) * v->spc * v->bps;
+        if (off + chunk > v->img_size) {
+            sl_bytes_clear(out);
+            return false;
+        }
+        sl_bytes_append(out, v->img + off, chunk);
+        cl = fat_next(v, cl);
+        if (cl >= fat_eoc(v)) return true;
+    }
+}
 static bool fat_walk(const FatVol *v, const uint8_t *dir,
                      size_t dir_bytes, const char *prefix,
-                     int depth) {
-    if (depth > 8) return false;
+                     int depth, const char *img_path,
+                     SlString *error) {
+    if (depth > ISO_MAX_DEPTH)
+        return iso_fail2(error,
+                         "floppy directories nested too deep: ",
+                         img_path);
     for (size_t i = 0; i + 32 <= dir_bytes; i += 32) {
         const uint8_t *e = dir + i;
         char name[16];
@@ -1039,6 +1208,7 @@ static bool fat_walk(const FatVol *v, const uint8_t *dir,
         SlString child;
         uint8_t attr;
         uint32_t cl, size;
+        bool bad_name = false;
         if (e[0] == 0x00) break;
         if (e[0] == 0xE5) continue;
         attr = e[11];
@@ -1051,8 +1221,20 @@ static bool fat_walk(const FatVol *v, const uint8_t *dir,
                 name[n++] = (char)e[k];
         }
         name[n] = 0;
-        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        if (n == 0 || strcmp(name, ".") == 0 ||
+            strcmp(name, "..") == 0)
             continue;
+        /* Control bytes (incl. an embedded NUL truncating the
+         * name into a collision) and path separators (a
+         * phantom subdirectory) make the entry unusable;
+         * skip it rather than mounting a misnamed entry,
+         * as in the ISO reader. */
+        for (size_t k = 0; k < n; ++k) {
+            unsigned char c = (unsigned char)name[k];
+            if (c < 0x20 || c == 0x7f || c == '/' || c == '\\')
+                bad_name = true;
+        }
+        if (bad_name) continue;
         sl_string_init(&child);
         sl_string_assign(&child, prefix);
         if (child.size > 1) sl_string_push(&child, '/');
@@ -1060,22 +1242,48 @@ static bool fat_walk(const FatVol *v, const uint8_t *dir,
         cl = fat_le16(e + 26);
         size = le32(e + 28);
         if (attr & 0x10) {
-            SlBytes sub;
-            sl_bytes_init(&sub);
-            entry_add(sl_string_cstr(&child), true, false, 0, 0);
-            if (fat_read_chain(v, cl,
-                               v->spc * v->bps * 64, &sub) ||
-                sub.size > 0) {
-                /* Directory size field is 0; read whole chain
-                 * by asking for a large size and tolerating
-                 * the short final cluster via sub.size. */
-                fat_walk(v, sub.data, sub.size,
-                         sl_string_cstr(&child), depth + 1);
+            int added = entry_add(sl_string_cstr(&child), true,
+                                  false, 0, 0);
+            if (added < 0) {
+                sl_string_free(&child);
+                return iso_fail2(error,
+                                 "too many files in floppy "
+                                 "image: ",
+                                 img_path);
             }
-            sl_bytes_free(&sub);
+            if (added > 0) {
+                /* Duplicates keep the first and are not
+                 * re-walked (merged multi-disk sets). */
+                SlBytes sub;
+                bool ok;
+                sl_bytes_init(&sub);
+                ok = fat_read_dir_chain(v, cl, &sub) &&
+                     fat_walk(v, sub.data, sub.size,
+                              sl_string_cstr(&child), depth + 1,
+                              img_path, error);
+                sl_bytes_free(&sub);
+                if (!ok) {
+                    if (error && sl_string_empty(error))
+                        iso_fail2(error,
+                                  "floppy subdirectory "
+                                  "unreadable (truncated "
+                                  "image?): ",
+                                  img_path);
+                    sl_string_free(&child);
+                    return false;
+                }
+            }
         } else {
-            if (entry_add(sl_string_cstr(&child), false, false, 0,
-                          size) == 1) {
+            int added = entry_add(sl_string_cstr(&child), false,
+                                  false, 0, size);
+            if (added < 0) {
+                sl_string_free(&child);
+                return iso_fail2(error,
+                                 "too many files in floppy "
+                                 "image: ",
+                                 img_path);
+            }
+            if (added == 1) {
                 size_t idx =
                     entry_find(sl_string_cstr(&child));
                 SlBytes content;
@@ -1084,6 +1292,8 @@ static bool fat_walk(const FatVol *v, const uint8_t *dir,
                     g_iso.entries[idx].fat_data = content;
                     g_iso.entries[idx].has_fat_data = true;
                 } else {
+                    /* Truncated/looping chain: listed but
+                     * unreadable, clean failure on read. */
                     sl_bytes_free(&content);
                     g_iso.entries[idx].unsupported = true;
                 }
@@ -1098,9 +1308,17 @@ static bool fat_mount_one(const char *path, SlString *error) {
     FatVol v;
     uint32_t total, fat_size;
     sl_bytes_init(&img);
-    if (!sl_read_file(path, &img) || img.size < 512) {
+    if (!sl_read_file(path, &img)) {
+        int e = errno;
         sl_bytes_free(&img);
-        return iso_fail2(error, "cannot read floppy image: ", path);
+        return iso_fail_errno(error, "cannot read floppy image: ",
+                              path, e);
+    }
+    if (img.size < 512) {
+        sl_bytes_free(&img);
+        return iso_fail2(error,
+                         "cannot read floppy image (truncated): ",
+                         path);
     }
     memset(&v, 0, sizeof v);
     v.img = img.data;
@@ -1111,39 +1329,64 @@ static bool fat_mount_one(const char *path, SlString *error) {
         uint32_t reserved = fat_le16(img.data + 14);
         uint32_t nfats = img.data[16];
         uint32_t root_entries = fat_le16(img.data + 17);
+        uint64_t total_bytes, root_sectors;
         total = fat_le16(img.data + 19);
         if (total == 0) total = le32(img.data + 32);
         fat_size = fat_le16(img.data + 22);
+        total_bytes = (uint64_t)total * v.bps;
+        /* One missing final sector is tolerated (some images
+         * drop trailing padding); files in it then fail
+         * cleanly on read.  Everything structural must lie
+         * inside both the claimed volume and the image. */
         if ((v.bps != 512 && v.bps != 1024 && v.bps != 2048) ||
             v.spc == 0 || (v.spc & (v.spc - 1)) != 0 ||
+            (uint64_t)v.spc * v.bps > 65536 ||
             reserved == 0 || nfats == 0 || root_entries == 0 ||
             fat_size == 0 || total == 0 ||
-            (uint64_t)total * v.bps > img.size + v.bps) {
+            total_bytes > img.size + v.bps) {
             sl_bytes_free(&img);
             return iso_fail2(error, "not a FAT12/16 floppy image: ",
                              path);
         }
-        v.fat_off = reserved * v.bps;
-        v.root_off = v.fat_off + nfats * fat_size * v.bps;
-        v.root_bytes = root_entries * 32;
-        v.data_off = v.root_off + v.root_bytes;
-        if (v.data_off >= img.size) {
+        v.fat_off = (uint64_t)reserved * v.bps;
+        v.root_off = v.fat_off +
+                     (uint64_t)nfats * fat_size * v.bps;
+        root_sectors =
+            ((uint64_t)root_entries * 32 + v.bps - 1) / v.bps;
+        v.root_bytes = (uint64_t)root_entries * 32;
+        v.data_off = v.root_off + root_sectors * v.bps;
+        if (v.root_off > img.size ||
+            v.data_off > img.size ||
+            v.data_off >= total_bytes) {
             sl_bytes_free(&img);
-            return iso_fail2(error, "floppy image truncated: ",
+            return iso_fail2(error,
+                             "floppy image truncated or BPB "
+                             "inconsistent: ",
                              path);
         }
-        v.clusters =
-            (total * v.bps - v.data_off) / (v.spc * v.bps);
+        v.clusters = (uint32_t)((total_bytes - v.data_off) /
+                                ((uint64_t)v.spc * v.bps));
+        if (v.clusters == 0) {
+            sl_bytes_free(&img);
+            return iso_fail2(error,
+                             "floppy image truncated or BPB "
+                             "inconsistent: ",
+                             path);
+        }
         v.fat12 = v.clusters < 4085;
     }
-    entry_add("/", true, false, 0, 0);
-    fat_walk(&v, img.data + v.root_off,
-             v.root_bytes <= img.size - v.root_off
-                 ? v.root_bytes
-                 : img.size - v.root_off,
-             "/", 0);
-    sl_bytes_free(&img);
-    return true;
+    if (entry_add("/", true, false, 0, 0) < 0) {
+        sl_bytes_free(&img);
+        return iso_fail2(error, "too many files in floppy image: ",
+                         path);
+    }
+    {
+        bool ok = fat_walk(&v, img.data + v.root_off,
+                           (size_t)v.root_bytes, "/", 0, path,
+                           error);
+        sl_bytes_free(&img);
+        return ok;
+    }
 }
 typedef struct {
     SlString *names;
@@ -1163,12 +1406,14 @@ static void fat_collect_cb(const char *name, bool is_dir,
     v->size++;
 }
 bool sl_fat_mount(const char *path, SlString *error) {
-    sl_iso_unmount();
+    IsoImage saved;
+    bool ok = false;
     if (path == NULL)
         return iso_fail(error, "no floppy image path given");
+    if (error) sl_string_clear(error);
+    mount_begin(&saved);
     if (sl_path_is_dir(path)) {
         FatNameVec v;
-        bool ok = false;
         memset(&v, 0, sizeof v);
         sl_list_dir(path, fat_collect_cb, &v);
         for (size_t i = 1; i < v.size; i++) {
@@ -1182,28 +1427,24 @@ bool sl_fat_mount(const char *path, SlString *error) {
                 j--;
             }
         }
-        for (size_t i = 0; i < v.size; i++) {
+        /* All-or-nothing: a truncated or corrupt disk in the
+         * set fails the mount naming that disk, rather than
+         * silently mounting a partial game. */
+        ok = v.size > 0;
+        for (size_t i = 0; ok && i < v.size; i++) {
             SlString full;
             sl_string_init(&full);
             sl_join_entry(path, sl_string_cstr(&v.names[i]), &full);
-            if (fat_mount_one(sl_string_cstr(&full), error))
-                ok = true;
+            ok = fat_mount_one(sl_string_cstr(&full), error);
             sl_string_free(&full);
         }
         for (size_t i = 0; i < v.size; i++)
             sl_string_free(&v.names[i]);
         free(v.names);
-        if (!ok) {
-            sl_iso_unmount();
-            if (error && sl_string_empty(error))
-                iso_fail(error,
-                         "no .img/.ima floppy images in folder");
-        }
-        return ok;
+        if (!ok && error && sl_string_empty(error))
+            iso_fail(error, "no .img/.ima floppy images in folder");
+    } else {
+        ok = fat_mount_one(path, error);
     }
-    if (!fat_mount_one(path, error)) {
-        sl_iso_unmount();
-        return false;
-    }
-    return true;
+    return mount_finish(&saved, ok);
 }

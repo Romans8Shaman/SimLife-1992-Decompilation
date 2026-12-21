@@ -29,16 +29,20 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
+#include <fcntl.h>
 #include <io.h>
 #include <process.h>
 #include <sys/stat.h>
 #include <wchar.h>
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -392,7 +396,16 @@ static inline bool sl_read_file(const char *path, SlBytes *out) {
     fclose(f);
     if (!ok) { sl_bytes_clear(out); return false; }
     /* SZDD installer payloads decompress transparently, so an
-     * extracted installer directory works like the disc image. */
+     * extracted installer directory works like the disc image.
+     * A file carrying the full SZDD magic but a truncated or
+     * malformed header is a damaged installer payload, not a
+     * plain file: fail instead of handing raw header bytes to
+     * the parsers (session 23 item 7). */
+    if (sl_szdd_has_magic(out->data, out->size) &&
+        !sl_szdd_is_compressed(out->data, out->size)) {
+        sl_bytes_clear(out);
+        return false;
+    }
     if (sl_szdd_is_compressed(out->data, out->size)) {
         SlBytes plain;
         sl_bytes_init(&plain);
@@ -402,12 +415,30 @@ static inline bool sl_read_file(const char *path, SlBytes *out) {
     }
     return ok;
 }
+/* ASCII-only case folding (DOS filenames, INI keys and menu
+ * mnemonics are ASCII).  The ctype.h functions must not be used
+ * for these: the SDL window backend calls setlocale(LC_ALL, ""),
+ * and under e.g. tr_TR.UTF-8 glibc toupper('i') == 'i' and
+ * tolower('I') == 'I', so ".lif" stopped matching ".LIF" and
+ * "SIMLIFE" stopped matching "SimLife" (session 23 item 8,
+ * locale matrix).  Bytes >= 0x80 pass through unchanged. */
+static inline unsigned char sl_ascii_tolower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+}
+static inline unsigned char sl_ascii_toupper(unsigned char c) {
+    return (c >= 'a' && c <= 'z') ? (unsigned char)(c - 32) : c;
+}
+static inline bool sl_ascii_isalpha(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+static inline bool sl_ascii_isdigit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
 /* ASCII case-insensitive equality (DOS filenames are ASCII). */
 static inline bool sl_ascii_ieq(const char *a, const char *b) {
     for (;; ++a, ++b) {
-        unsigned char ca = (unsigned char)*a, cb = (unsigned char)*b;
-        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
-        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        unsigned char ca = sl_ascii_tolower((unsigned char)*a);
+        unsigned char cb = sl_ascii_tolower((unsigned char)*b);
         if (ca != cb) return false;
         if (ca == 0) return true;
     }
@@ -796,56 +827,372 @@ static inline bool sl_find_game_root(const char *start,
     return found;
 }
 
-/* Write via a temp file in the same directory + rename, so a
+/* ---- Atomic file replacement (hunt 5; session 23 item 7) ----
+ * Write via a temp file in the same directory + rename, so a
  * short write / disk-full / killed process cannot truncate or
- * corrupt an existing file at path (hunt 5: the save path used
- * fopen("wb") directly; RLIMIT_FSIZE left an 8 KiB stub where a
- * good save had been).  fclose is checked (buffered failures
- * surface there).  On failure the temp file is removed and any
- * existing file at path is untouched.  Notes: rename replaces a
- * symlink at path itself rather than following it; on Windows
- * rename cannot overwrite, so the destination is removed first
- * (a brief non-atomic window there, still no partial content). */
-static inline bool sl_write_file_atomic(const char *path,
-                                        const void *p, size_t n) {
-    SlString tmp;
-    if (sl_iso_is_virtual(path)) return false; /* read-only */
+ * corrupt an existing file at path (the save path once used
+ * fopen("wb") directly; RLIMIT_FSIZE left an 8 KiB stub where
+ * a good save had been).
+ *
+ * Item 7 fault injection found the temp name itself was the
+ * weak point: it was the predictable "<path>.sl-tmp-<pid>"
+ * opened with fopen("wb"), so a pre-planted symlink at that
+ * name was followed (its target truncated and overwritten,
+ * and the save then became a symlink to the victim), a
+ * pre-existing temp file was truncated, and the replaced
+ * file's permissions were lost (0600 save came back 0660).
+ * The temp file is now created O_EXCL under a unique name
+ * (pre-planted names are skipped, never followed or
+ * truncated), the destination's permission bits are carried
+ * over before any data is written, the data is flushed and
+ * fsynced before the rename (delayed-allocation ENOSPC
+ * surfaces while the old file is still intact), and the
+ * temp path is verified to still be the file we created
+ * before committing or discarding it (a temp swapped or
+ * removed mid-write fails cleanly instead of renaming a
+ * stranger's file over the save).  Errors carry the OS
+ * reason (disk full vs permission vs vanished directory),
+ * not just the path.
+ *
+ * Refusals, by design: a destination that exists and is not
+ * a regular file (device such as /dev/full, fifo, directory,
+ * symlink) is never renamed over -- name the real path.
+ * On Windows rename cannot overwrite, so the destination is
+ * removed first (a brief non-atomic window there, still no
+ * partial content) and permission bits/ACLs are not carried
+ * over.  The parent directory is fsynced after the rename
+ * on POSIX, best-effort (some filesystems refuse). */
+static inline void sl_io_error(SlString *error, const char *what,
+                               const char *path, int err) {
+    if (!error) return;
+    sl_string_assign(error, what);
+    sl_string_append(error, " '");
+    sl_string_append(error, path ? path : "");
+    sl_string_append(error, "'");
+    if (err != 0) {
+        sl_string_append(error, ": ");
+        sl_string_append(error, strerror(err));
+    }
+}
+
+/* A temp sibling created by sl_temp_sibling_open.  dev/ino
+ * identify the created file on POSIX (0 on Windows, where
+ * the check is skipped); path is owned by the caller. */
+typedef struct {
+    SlString path;
+    uint64_t dev;
+    uint64_t ino;
+} SlTempSibling;
+static inline void sl_temp_sibling_init(SlTempSibling *t) {
+    sl_string_init(&t->path);
+    t->dev = 0;
+    t->ino = 0;
+}
+static inline void sl_temp_sibling_free(SlTempSibling *t) {
+    sl_string_free(&t->path);
+    t->dev = 0;
+    t->ino = 0;
+}
+
+/* Create a unique temp file beside path (same directory, so
+ * the commit rename stays on one filesystem) and open it
+ * for binary writing.  NULL on failure with *error set
+ * (error may be NULL).  The caller closes the FILE, then
+ * either sl_temp_sibling_commit or _discard. */
+static inline FILE *sl_temp_sibling_open(const char *path,
+                                         SlTempSibling *tmp,
+                                         SlString *error) {
+    static unsigned counter = 0;
+    bool dest_exists = false;
 #ifndef _WIN32
-    /* Refuse to rename over an existing non-regular file
-     * (device, fifo, directory, symlink): rename would replace
-     * the node itself.  A symlink save target must be named by
-     * its real path. */
+    mode_t dest_mode = 0;
+    struct stat st;
+    if (sl_iso_is_virtual(path)) {
+        sl_io_error(error, "cannot write to disc image path",
+                    path, 0);
+        return NULL;
+    }
+    if (lstat(path, &st) == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            sl_io_error(error,
+                        "refusing to replace non-regular file",
+                        path, 0);
+            return NULL;
+        }
+        dest_exists = true;
+        dest_mode = st.st_mode & 07777;
+    } else if (errno != ENOENT && errno != ENOTDIR) {
+        sl_io_error(error, "cannot inspect destination", path,
+                    errno);
+        return NULL;
+    }
+#else
+    if (sl_iso_is_virtual(path)) {
+        sl_io_error(error, "cannot write to disc image path",
+                    path, 0);
+        return NULL;
+    }
+    {
+        wchar_t *wpath = sl_utf8_to_wide(path);
+        struct _stat st;
+        if (wpath && _wstat(wpath, &st) == 0) {
+            if ((st.st_mode & _S_IFMT) != _S_IFREG) {
+                free(wpath);
+                sl_io_error(error,
+                            "refusing to replace non-regular "
+                            "file",
+                            path, 0);
+                return NULL;
+            }
+            dest_exists = true;
+        }
+        free(wpath);
+    }
+#endif
+    if (counter == 0) {
+        /* Seed so temp names are not trivially predictable;
+         * O_EXCL is the actual protection. */
+        counter = (unsigned)time(NULL) * 2654435761u ^
+#ifdef _WIN32
+                  (unsigned)_getpid() * 40503u;
+#else
+                  (unsigned)getpid() * 40503u;
+#endif
+        if (counter == 0) counter = 1;
+    }
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        char suffix[64];
+        int fd;
+        snprintf(suffix, sizeof suffix, ".sl-tmp-%ld-%u",
+#ifdef _WIN32
+                 (long)_getpid(),
+#else
+                 (long)getpid(),
+#endif
+                 counter++);
+        sl_string_assign(&tmp->path, path);
+        sl_string_append(&tmp->path, suffix);
+#ifdef _WIN32
+        {
+            wchar_t *wtmp =
+                sl_utf8_to_wide(sl_string_cstr(&tmp->path));
+            fd = wtmp ? _wopen(wtmp,
+                               _O_CREAT | _O_EXCL | _O_WRONLY |
+                                   _O_BINARY,
+                               _S_IREAD | _S_IWRITE)
+                      : -1;
+            free(wtmp);
+        }
+#else
+        fd = open(sl_string_cstr(&tmp->path),
+                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+#endif
+        if (fd < 0) {
+            if (errno == EEXIST) continue; /* pre-planted name */
+            sl_io_error(error,
+                        "cannot create temporary file beside",
+                        path, errno);
+            return NULL;
+        }
+#ifndef _WIN32
+        {
+            struct stat tst;
+            if (fstat(fd, &tst) != 0) {
+                int e = errno;
+                close(fd);
+                sl_remove(sl_string_cstr(&tmp->path));
+                sl_io_error(error,
+                            "cannot inspect temporary file for",
+                            path, e);
+                return NULL;
+            }
+            tmp->dev = (uint64_t)tst.st_dev;
+            tmp->ino = (uint64_t)tst.st_ino;
+            /* Carry the old file's permissions over before
+             * writing any data into the temp file. */
+            if (dest_exists && fchmod(fd, dest_mode) != 0) {
+                int e = errno;
+                close(fd);
+                sl_remove(sl_string_cstr(&tmp->path));
+                sl_io_error(error,
+                            "cannot set permissions on "
+                            "temporary file for",
+                            path, e);
+                return NULL;
+            }
+        }
+#else
+        (void)dest_exists;
+        tmp->dev = 0;
+        tmp->ino = 0;
+#endif
+        {
+            FILE *f =
+#ifdef _WIN32
+                _fdopen(fd, "wb");
+#else
+                fdopen(fd, "wb");
+#endif
+            if (!f) {
+                int e = errno;
+#ifdef _WIN32
+                _close(fd);
+#else
+                close(fd);
+#endif
+                sl_remove(sl_string_cstr(&tmp->path));
+                sl_io_error(error,
+                            "cannot open temporary file for",
+                            path, e);
+                return NULL;
+            }
+            return f;
+        }
+    }
+    sl_io_error(error,
+                "cannot create temporary file beside (too many "
+                "name collisions)",
+                path, EEXIST);
+    return NULL;
+}
+
+/* True when the temp path still names the file we created
+ * (POSIX); always true on Windows (no inode check there). */
+static inline bool sl_temp_sibling_intact(
+    const SlTempSibling *tmp) {
+#ifdef _WIN32
+    (void)tmp;
+    return true;
+#else
+    struct stat st;
+    return lstat(sl_string_cstr(&tmp->path), &st) == 0 &&
+           S_ISREG(st.st_mode) &&
+           (uint64_t)st.st_dev == tmp->dev &&
+           (uint64_t)st.st_ino == tmp->ino;
+#endif
+}
+
+/* Remove the temp file, but only if it is still ours: a
+ * swapped-in stranger's file is left alone. */
+static inline void sl_temp_sibling_discard(
+    const SlTempSibling *tmp) {
+    if (sl_temp_sibling_intact(tmp))
+        sl_remove(sl_string_cstr(&tmp->path));
+}
+
+/* Rename the (closed) temp file over path.  False with
+ * *error set on failure; the temp file is left in place
+ * for the caller to discard, and any existing file at path
+ * is untouched (except the Windows remove-first window). */
+static inline bool sl_temp_sibling_commit(
+    const SlTempSibling *tmp, const char *path,
+    SlString *error) {
+    if (!sl_temp_sibling_intact(tmp)) {
+        sl_io_error(error,
+                    "temporary file vanished or was replaced "
+                    "while writing",
+                    path, 0);
+        return false;
+    }
+#ifndef _WIN32
     {
         struct stat st;
-        if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode))
+        if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) {
+            sl_io_error(error,
+                        "refusing to replace non-regular file",
+                        path, 0);
             return false;
+        }
     }
-#endif
-    FILE *f;
-    bool ok;
-    char suffix[40];
-    sl_string_init(&tmp);
-    sl_string_assign(&tmp, path);
-#ifdef _WIN32
-    snprintf(suffix, sizeof suffix, ".sl-tmp-%ld", (long)_getpid());
 #else
-    snprintf(suffix, sizeof suffix, ".sl-tmp-%ld", (long)getpid());
-#endif
-    sl_string_append(&tmp, suffix);
-    f = sl_fopen(sl_string_cstr(&tmp), "wb");
-    if (!f) { sl_string_free(&tmp); return false; }
-    ok = n == 0 || fwrite(p, 1, n, f) == n;
-    if (fclose(f) != 0) ok = false;
-    if (ok) {
-#ifdef _WIN32
-        sl_remove(path);
-#endif
-        ok = sl_rename(sl_string_cstr(&tmp), path) == 0;
+    /* _wrename cannot overwrite an existing file. */
+    if (sl_path_exists(path) && sl_remove(path) != 0) {
+        sl_io_error(error, "cannot replace", path, errno);
+        return false;
     }
-    if (!ok) sl_remove(sl_string_cstr(&tmp));
-    sl_string_free(&tmp);
-    return ok;
+#endif
+    if (sl_rename(sl_string_cstr(&tmp->path), path) != 0) {
+        sl_io_error(error, "cannot replace", path, errno);
+        return false;
+    }
+#ifndef _WIN32
+    /* Best-effort directory fsync so the rename itself is
+     * durable; failure here does not undo a completed
+     * replace, so it is not reported as a write failure. */
+    {
+        SlString parent;
+        sl_string_init(&parent);
+        sl_parent_dir(path, &parent);
+        if (sl_string_empty(&parent))
+            sl_string_assign(&parent, "/");
+        int dfd = open(sl_string_cstr(&parent),
+                       O_RDONLY | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)fsync(dfd);
+            close(dfd);
+        }
+        sl_string_free(&parent);
+    }
+#endif
+    return true;
 }
+
+/* Flush + fsync a temp stream before closing it, so a
+ * disk-full that delayed allocation would otherwise report
+ * after the rename is caught while the old file is intact.
+ * Returns 0 or the errno.  Filesystems that cannot fsync
+ * (EINVAL/ENOTSUP) are not a write failure. */
+static inline int sl_temp_stream_sync(FILE *f) {
+    if (fflush(f) != 0) return errno;
+#ifdef _WIN32
+    if (_commit(_fileno(f)) != 0) return errno;
+#else
+    if (fsync(fileno(f)) != 0 &&
+        errno != EINVAL && errno != ENOTSUP &&
+        errno != EOPNOTSUPP)
+        return errno;
+#endif
+    return 0;
+}
+
+static inline bool sl_write_file_atomic_err(const char *path,
+                                            const void *p,
+                                            size_t n,
+                                            SlString *error) {
+    SlTempSibling tmp;
+    FILE *f;
+    int err = 0;
+    sl_temp_sibling_init(&tmp);
+    f = sl_temp_sibling_open(path, &tmp, error);
+    if (!f) {
+        sl_temp_sibling_free(&tmp);
+        return false;
+    }
+    if (n > 0 && fwrite(p, 1, n, f) != n) err = errno;
+    if (err == 0) err = sl_temp_stream_sync(f);
+    if (fclose(f) != 0 && err == 0) err = errno;
+    if (err != 0) {
+        sl_io_error(error, "failed writing", path, err);
+        sl_temp_sibling_discard(&tmp);
+        sl_temp_sibling_free(&tmp);
+        return false;
+    }
+    if (!sl_temp_sibling_commit(&tmp, path, error)) {
+        sl_temp_sibling_discard(&tmp);
+        sl_temp_sibling_free(&tmp);
+        return false;
+    }
+    sl_temp_sibling_free(&tmp);
+    return true;
+}
+static inline bool sl_write_file_atomic(const char *path,
+                                        const void *p, size_t n) {
+    return sl_write_file_atomic_err(path, p, n, NULL);
+}
+/* Direct (non-atomic) write: truncates path immediately, so
+ * a disk-full mid-write destroys the previous content.
+ * Only for scratch/test files; user artefacts (save, PPM,
+ * WAV, profile) go through the atomic path above. */
 static inline bool sl_write_file(const char *path, const void *p, size_t n) {
     FILE *f;
     if (sl_iso_is_virtual(path)) return false; /* read-only */

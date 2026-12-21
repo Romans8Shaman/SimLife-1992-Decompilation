@@ -1,7 +1,6 @@
 // See world.h and notes/world_loading.md (evidence vs hypothesis).
 #include "world.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -746,7 +745,8 @@ static bool has_lif_extension(const char *name) {
     size_t i;
     if (strlen(e) != 4) return false;
     for (i = 0; i < 4; ++i)
-        if (toupper((unsigned char)e[i]) != want[i]) return false;
+        if (sl_ascii_toupper((unsigned char)e[i]) != (unsigned char)want[i])
+            return false;
     return true;
 }
 typedef struct {
@@ -3787,6 +3787,293 @@ void World_scramble_extinct_species(World *self) {
     DailyIoOwner_free(&owner);
     /* Species counts are bumped by randomize_tail's is_new
      * path, exactly as in the daily-block call. */
+}
+
+
+/* ---- Session 23 item 5: SpeciesLab/BiologyLab operations ---- */
+static uint16_t lab_word(const uint8_t *p, size_t off) {
+    return (uint16_t)(p[off] | (p[off + 1] << 8));
+}
+/* _SetConsistentState 2:0xe4ba: threshold recompute, age and
+ * energy clamps, fathers-stuff/gestation clearing, then
+ * _SetCommonState (set_common_state).  inner NULL for plants
+ * (member genome pointer null in the original). */
+static void lab_set_consistent_state(DailyIoOwner *owner,
+                                     uint8_t *member,
+                                     uint8_t *inner, int32_t cell,
+                                     const CellLayers *layers,
+                                     const EngineLoopHooks *hooks) {
+    World *w = owner->w;
+    EngineLoopState *ls = &w->loop_state;
+    if (inner) {
+        static const struct {
+            uint8_t cap_off, hi_gene, lo_gene, hi_off, lo_off;
+        } kThresh[3] = {
+            {0x1e, 0x22, 0x25, 0x0e, 0x10}, /* health */
+            {0x1c, 0x20, 0x23, 0x0a, 0x0c}, /* food */
+            {0x1d, 0x21, 0x24, 0x06, 0x08}, /* water */
+        };
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t hi =
+                (uint32_t)member[kThresh[i].cap_off] *
+                inner[kThresh[i].hi_gene];
+            uint32_t lo = (hi >> 8) * inner[kThresh[i].lo_gene];
+            put_word(inner, kThresh[i].hi_off, (uint16_t)hi);
+            put_word(inner, kThresh[i].lo_off, (uint16_t)lo);
+            if (lo == hi) {
+                if (lo == 0)
+                    put_word(inner, kThresh[i].hi_off,
+                             (uint16_t)(lab_word(
+                                            inner,
+                                            kThresh[i].hi_off) +
+                                        1));
+                else
+                    put_word(inner, kThresh[i].lo_off,
+                             (uint16_t)(lab_word(
+                                            inner,
+                                            kThresh[i].lo_off) -
+                                        1));
+            }
+        }
+        const uint32_t gest_cap =
+            ((uint32_t)inner[0x26] + 1) * 2;
+        if (gest_cap < lab_word(inner, 4))
+            put_word(inner, 4, (uint16_t)gest_cap);
+        uint32_t base = (uint32_t)member[0x21]
+                        << (ls->life_span_exp & 0x1f);
+        if (base == 0)
+            base = (1u << (ls->life_span_exp & 0x1f)) + 4;
+        const uint32_t max_age = base * 14 / 10;
+        if (max_age < lab_word(member, 0x16))
+            put_word(member, 0x16, (uint16_t)max_age);
+        const int gender = inner[0x28] & 3;
+        if ((lab_word(inner, 0x1a) != 0 ||
+             lab_word(inner, 0x1c) != 0) &&
+            (gender != 1 || lab_word(inner, 4) == 0))
+            owner_forget_fathers_member(owner, member);
+        if (gender != 1 && gender != 2)
+            put_word(inner, 4, 0);
+    }
+    if (((uint32_t)member[0x1c] << 8) < lab_word(member, 0xc))
+        put_word(member, 0xc, (uint16_t)(member[0x1c] << 8));
+    if (((uint32_t)member[0x1d] << 8) < lab_word(member, 0x10))
+        put_word(member, 0x10, (uint16_t)(member[0x1d] << 8));
+    if (((uint32_t)member[0x1e] << 8) < lab_word(member, 0xa))
+        put_word(member, 0xa, (uint16_t)(member[0x1e] << 8));
+    if (member[0x1f] < member[0x15])
+        put_word(member, 0x14, (uint16_t)(member[0x1f] << 8));
+    set_common_state(ls, member, inner, cell, layers, &w->rng,
+                     hooks);
+}
+/* _ModifyOneInPopulation 4:0x6b4c: _gMutationExp saved, set
+ * to 6, restored; asexual genetics from the proto genome;
+ * stage/gender fixups; _SetConsistentState. */
+static void lab_modify_one(DailyIoOwner *owner, int32_t cell,
+                           bool is_animal, uint8_t *proto,
+                           uint8_t *proto_inner, uint8_t *member,
+                           uint8_t *inner,
+                           const CellLayers *layers,
+                           const EngineLoopHooks *hooks) {
+    World *w = owner->w;
+    EngineLoopState *ls = &w->loop_state;
+    const int16_t saved_mutation = ls->mutation_exp;
+    ls->mutation_exp = 6;
+    if (!is_animal) {
+        uint8_t genes[10];
+        memcpy(genes, proto + 0x44, sizeof genes);
+        mutate_plant_genome(ls, genes, proto[0x31], &w->rng);
+        memcpy(member + 0x1c, genes, sizeof genes);
+        const uint8_t stage = proto[0x4a] & 0xc0;
+        if (stage == 0x40 || stage == 0x80) {
+            member[0x22] &= 0x3f;
+            member[0x22] |=
+                (SimRng_q_random(&w->rng) & 1) == 0 ? 0x80 : 0x40;
+        }
+    } else {
+        uint8_t genes[34];
+        memcpy(genes, proto + 0x44, 10);
+        memcpy(genes + 10, proto_inner + 0x1e, 24);
+        mutate_animal_genome(ls, genes, proto[0x31], &w->rng);
+        memcpy(member + 0x1c, genes, 10);
+        memcpy(inner + 0x1e, genes + 10, 24);
+        if (w->state.gTheSelectedScenario == 5) {
+            DisasterState ds;
+            DisasterState_init(&ds);
+            ds.create_immortal = w->state.gCreateImmortalMutants;
+            ds.create_filter = w->state.gCreateFilterMutants;
+            ds.create_carnivore =
+                w->state.gCreateCarnivoreMutants;
+            ds.use_alternate_ga = w->state.gUseAlternateGA;
+            ds.selected_scenario = w->state.gTheSelectedScenario;
+            ds.num_animal_species = w->state.gNumAnimalSpecies;
+            ds.num_plant_species = w->state.gNumPlantSpecies;
+            touch_up_mutant_genes(member, inner, &ds, &w->rng);
+        }
+        check_animal_mutation(member, inner, proto, hooks);
+        if ((get_gender_gene_val(proto_inner) & 2) == 0) {
+            inner[0x28] &= 0xfc;
+            const int female_pct =
+                get_female_pct_gene_val(proto + 0x28);
+            if ((SimRng_random(&w->rng) & 0x7f) <
+                (female_pct << 3))
+                inner[0x28] |= 1;
+        }
+    }
+    lab_set_consistent_state(owner, member, inner, cell, layers,
+                             hooks);
+    ls->mutation_exp = saved_mutation;
+}
+bool World_population_to_prototype(World *self, bool is_animal,
+                                   int16_t index) {
+    Proto1012Vec *protos;
+    if (!self || World_num_cells(self) <= 0) return false;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    if (index < 0 || (size_t)index >= protos->size) return false;
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    /* Original argument at 8:0x2edb is (_gBlabAnimals == 0);
+     * the lifted callee takes is_animal. */
+    do_population2_prototype(&owner.io,
+                             protos->data[index].bytes, is_animal);
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return true;
+}
+bool World_prototype_to_population(World *self, bool is_animal,
+                                   int16_t index) {
+    Proto1012Vec *protos;
+    uint8_t *proto, *proto_inner = NULL;
+    if (!self || World_num_cells(self) <= 0) return false;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    if (index < 0 || (size_t)index >= protos->size) return false;
+    proto = protos->data[index].bytes;
+    if (is_animal) {
+        if (self->zoo_proto_inner.size <
+            ((size_t)index + 1) * 58)
+            return false;
+        proto_inner = self->zoo_proto_inner.data + (size_t)index * 58;
+    }
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    CellLayers layers;
+    DailyIoOwner_layers(&owner, &layers);
+    EngineLoopHooks hooks;
+    DailyIoOwner_kill_hooks(&owner, &hooks);
+    if (is_animal) {
+        /* _ModifyAnimalPopulationGenome 4:0x6c52: member
+         * blocks of the selected species, alive bit only;
+         * cell reconstructed from inner x/y and _gColsExp. */
+        for (size_t i = 0; i < self->animal_member_species.size;
+             ++i) {
+            uint8_t *member =
+                self->animal_member_model.data + i * 0x26;
+            uint8_t *inner =
+                self->animal_inner_model.data + i * 58;
+            if (self->animal_member_species.data[i] !=
+                    (uint16_t)index ||
+                !(member[8] & 1))
+                continue;
+            const int32_t cell =
+                (int32_t)(inner[2] << self->loop_state.cols_exp) +
+                (inner[0] | (inner[1] << 8));
+            lab_modify_one(&owner, cell, true, proto, proto_inner,
+                           member, inner, &layers, &hooks);
+        }
+    } else {
+        /* _ModifyPlantPopulationGenome 4:0x6d44: every cell's
+         * plant pointer, in cell order, with no species
+         * check in the original -- preserved quirk: all
+         * plant species are rewritten from the selected
+         * proto. */
+        const int32_t n = World_num_cells(self);
+        for (int32_t cell = 0; cell < n; ++cell) {
+            uint8_t *member = owner.plant_ptrs[cell];
+            if (!member) continue;
+            lab_modify_one(&owner, cell, false, proto, NULL,
+                           member, NULL, &layers, &hooks);
+        }
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return true;
+}
+bool World_create_species(World *self, bool is_animal) {
+    Proto1012Vec *protos;
+    SpeciesRecordVec *records;
+    if (!self || World_num_cells(self) <= 0) return false;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    records =
+        is_animal ? &self->animal_records : &self->plant_records;
+    if (protos->size >= 32) return false;
+    const int16_t index = (int16_t)protos->size;
+    /* _CreateNewSpecies 4:0x6e30: initialize at the next slot
+     * (blab-string name not extracted; left empty), blank
+     * icon tile into all four species tiles, count++ (in
+     * World_initialize_species append duty), icon common
+     * colour. */
+    uint8_t *proto =
+        World_initialize_species(self, is_animal, index, NULL);
+    if (!proto) return false;
+    if (records->size == (size_t)index) {
+        SpeciesRecord blank;
+        SpeciesRecord_init(&blank);
+        SL_VEC_PUSH(*records, blank);
+    }
+    if (self->species_tile_bank.data) {
+        const int blank_tile = is_animal ? 0x218 : 0x219;
+        const int dst_base =
+            ((int)index + (is_animal ? 0x40 : 0xc0)) * 4;
+        if (blank_tile < self->species_tile_bank_tiles &&
+            dst_base + 4 <= self->species_tile_bank_tiles) {
+            uint8_t blank[128];
+            memcpy(blank,
+                   self->species_tile_bank.data +
+                       (size_t)blank_tile * 128,
+                   sizeof blank);
+            for (int part = 0; part < 4; ++part)
+                memcpy(self->species_tile_bank.data +
+                           (size_t)(dst_base + part) * 128,
+                       blank, sizeof blank);
+            genome_store_icon_common_color(
+                self->species_tile_bank.data,
+                self->species_tile_bank_tiles, is_animal, index,
+                proto);
+        }
+    }
+    /* _ProcBiologyLab case 0xc06 tail: history 0x17 (kind
+     * 0 animal / 1 plant) and data-log species-created. */
+    if (self->has_bio)
+        record_history(&self->bio, &self->state, true,
+                       (uint8_t)index, is_animal ? 0 : 1, 0x17,
+                       NULL);
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    (void)daily_data_log_species_created(&owner.io, proto,
+                                         is_animal);
+    DailyIoOwner_free(&owner);
+    return true;
+}
+bool World_copy_species(World *self, bool is_animal,
+                        int16_t index) {
+    Proto1012Vec *protos;
+    if (!self || World_num_cells(self) <= 0) return false;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    if (index < 0 || (size_t)index >= protos->size ||
+        protos->size >= 32)
+        return false;
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    const int16_t dst = owner_copy_species(&owner, is_animal, index);
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    if (dst < 0) return false;
+    /* _ProcBiologyLab case 0xc0a: history 0x17 for the source
+     * selection. */
+    if (self->has_bio)
+        record_history(&self->bio, &self->state, true,
+                       (uint8_t)index, is_animal ? 0 : 1, 0x17,
+                       NULL);
+    return true;
 }
 
 /* FNV-1a (was a local struct with methods). */

@@ -38,7 +38,9 @@ bool sl_iso_is_virtual(const char *path);
 bool sl_iso_path_is_image(const char *path);
 /* Mount image_path as the (single) virtual filesystem.
  * On failure returns false and sets error (initialised by
- * caller) to a human-readable reason. */
+ * caller) to a human-readable reason, and any previously
+ * mounted image stays mounted (a failed mount of a
+ * truncated/corrupt image must not destroy a working one). */
 bool sl_iso_mount(const char *image_path, SlString *error);
 void sl_iso_unmount(void);
 bool sl_iso_mounted(void);
@@ -64,6 +66,11 @@ bool sl_iso_read(const char *vpath, SlBytes *out);
  * sl_szdd_decompress: strict, bounded (64 MiB out cap),
  * false on malformed input with *out cleared. */
 bool sl_szdd_is_compressed(const uint8_t *data, size_t size);
+/* True when the full 8-byte SZDD magic is present, even if
+ * the header is then truncated/malformed: such a file is a
+ * damaged installer payload and must fail to read, not be
+ * handed to parsers as raw bytes. */
+bool sl_szdd_has_magic(const uint8_t *data, size_t size);
 bool sl_szdd_decompress(const uint8_t *data, size_t size,
                         SlBytes *out);
 bool sl_iso_list(const char *vdir,

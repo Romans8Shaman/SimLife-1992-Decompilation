@@ -2,7 +2,6 @@
 #include "sound_main.h"
 #include "engine_loops.h" /* LoopSound adapter (session 13) */
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,7 +190,8 @@ static bool starts_with_ci(const char *p, const char *line_end,
                            const char *word) {
     while (*word) {
         if (p >= line_end ||
-            tolower((unsigned char)*p) != tolower((unsigned char)*word))
+            sl_ascii_tolower((unsigned char)*p) !=
+                sl_ascii_tolower((unsigned char)*word))
             return false;
         ++p;
         ++word;

@@ -323,7 +323,20 @@ void reaper(ReaperIO *io, SimRng *rng) {
         int64_t excess =
             (int64_t)(io->animal_population) -
             io->max_num_animals;
-        while (excess > 0) {
+        /* Session 23 item 4: a crafted save whose population
+         * globals exceed the occupied cells (e.g. extreme proto
+         * population dwords, no members) otherwise retries
+         * forever for a cell that does not exist.  Cap excess at
+         * the occupied count (exact when population and
+         * occupancy agree, so shipped trajectories unchanged),
+         * with an attempts backstop for a kill hook that does
+         * not clear the cell. */
+        int64_t occupied = 0;
+        for (int32_t c = 0; c < io->num_cells; ++c)
+            if (io->animal_cell[c] & 0x80) ++occupied;
+        if (excess > occupied) excess = occupied;
+        int64_t attempts = 0;
+        while (excess > 0 && ++attempts <= (1 << 18)) {
             const int32_t cell = reaper_random_cell(io, rng);
             if (cell >= io->num_cells ||
                 !(io->animal_cell[cell] & 0x80))
@@ -344,7 +357,12 @@ void reaper(ReaperIO *io, SimRng *rng) {
         int64_t excess =
             (int64_t)(io->plant_population) -
             io->max_num_plants;
-        while (excess > 0) {
+        int64_t occupied = 0; /* cap: see animal loop above */
+        for (int32_t c = 0; c < io->num_cells; ++c)
+            if (io->plant_cell[c] & 0x80) ++occupied;
+        if (excess > occupied) excess = occupied;
+        int64_t attempts = 0;
+        while (excess > 0 && ++attempts <= (1 << 18)) {
             const int32_t cell = reaper_random_cell(io, rng);
             if (cell >= io->num_cells || !(io->plant_cell[cell] & 0x80))
                 continue;
@@ -1163,7 +1181,9 @@ int32_t dirty_log64x(uint32_t value) {
         78,  82,  85,  88,  91,  94,  97,  100, 102, 105, 107,
         109, 111, 113, 115, 117, 119, 121, 123, 124, 126};
     int32_t e = 0;
-    while ((value >> (e + 1)) != 0) ++e;  // floor(log2(value))
+    /* Session 23: value >= 2^31 reached e=31 and shifted by 32
+     * (UBSan); floor(log2) for u32 caps at 31. */
+    while (e < 31 && (value >> (e + 1)) != 0) ++e;
     // Original 32-bit shift loops wrap identically: shifting
     // 0xffffffff left by e+5 (>= 32 when e >= 27) yields the
     // truncated result below, and value<<5 truncates too.
@@ -4047,7 +4067,7 @@ static int daily_dump_species_data_fallback(DailyWorldIO *io,
     char name[32];
     memcpy(name, proto + 0xc, 31);
     name[31] = 0;
-    fprintf(io->data_log_file,
+    if (fprintf(io->data_log_file,
             "# simlife species dump (reconstructed format)\n"
             "%s %s %s index=%u generation=%u year=%ld day=%ld "
             "pop=%ld seeds=%ld snapshot=%u biomass=%u "
@@ -4070,8 +4090,11 @@ static int daily_dump_species_data_fallback(DailyWorldIO *io,
                 proto, (daily ? 0x37c : 0x250) +
                            (size_t)index * 2),
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4],
-            bytes[5], bytes[6], (unsigned long)weight);
-    if (fflush(io->data_log_file) != 0) {
+            bytes[5], bytes[6], (unsigned long)weight) < 0 ||
+        fflush(io->data_log_file) != 0) {
+        /* Item 7: fflush on the unbuffered log stream returns
+         * success even when the write itself failed; the
+         * fprintf result must be checked too. */
         io->data_log_on = false;
         return -1;
     }

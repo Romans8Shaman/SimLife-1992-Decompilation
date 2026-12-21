@@ -175,18 +175,30 @@ void Framebuffer_ppm_bytes(const Framebuffer *self, const Palette *palette,
     }
 }
 
-bool Framebuffer_write_ppm(const Framebuffer *self, const char *path,
-                           const Palette *palette) {
+bool Framebuffer_write_ppm_err(const Framebuffer *self,
+                               const char *path,
+                               const Palette *palette,
+                               SlString *error) {
     SlBytes bytes;
     sl_bytes_init(&bytes);
     Framebuffer_ppm_bytes(self, palette, &bytes);
     if (bytes.size == 0) {
         sl_bytes_free(&bytes);
+        sl_io_error(error, "cannot write PPM (empty framebuffer)",
+                    path, 0);
         return false;
     }
-    const bool ok = sl_write_file(path, bytes.data, bytes.size);
+    /* Atomic (session 23 item 7): the direct write truncated
+     * an existing PPM before a disk-full was discovered. */
+    const bool ok =
+        sl_write_file_atomic_err(path, bytes.data, bytes.size,
+                                 error);
     sl_bytes_free(&bytes);
     return ok;
+}
+bool Framebuffer_write_ppm(const Framebuffer *self, const char *path,
+                           const Palette *palette) {
+    return Framebuffer_write_ppm_err(self, path, palette, NULL);
 }
 
 int draw_grid(Framebuffer *fb, const GridView *grid) {

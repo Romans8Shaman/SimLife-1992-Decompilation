@@ -1099,7 +1099,7 @@ void death_in_species(uint8_t* species, int16_t cause,
     int32_t category = word_at(species, 0x146);
     size_t off = (size_t)(
         0x4e + ((category * 6 + cause) * 4));
-    if (off + 4 <= 1012) set_i32(species, off, i32_at(species, off) + 1);
+    if (off + 4 <= 1012) set_i32(species, off, (int32_t)((uint32_t)i32_at(species, off) + 1u));
     size_t census1 =
         (size_t)(0x37c + species[0x3e1] * 2);
     if (census1 + 2 <= 1012)
@@ -1114,7 +1114,7 @@ void death_in_species(uint8_t* species, int16_t cause,
         size_t off4 =
             (size_t)(0xc6 + extra * 4);
         if (off4 + 4 <= 1012)
-            set_i32(species, off4, i32_at(species, off4) + 1);
+            set_i32(species, off4, (int32_t)((uint32_t)i32_at(species, off4) + 1u));
     }
 }
 
@@ -1645,7 +1645,12 @@ void plant_metabolism(EngineLoopState *s, int32_t cell,
     int32_t evap = (int32_t)(
         shl32_loop((uint32_t)(gene23),
                    s->plant_evap_factor));
-    water = (evap >= water) ? 0 : water - evap;
+    /* Session 23: evap can wrap negative (crafted evap factor
+     * shift), making water-evap overflow i32; original 32-bit
+     * wrap subtraction. */
+    water = (evap >= water)
+                ? 0
+                : (int32_t)((uint32_t)water - (uint32_t)evap);
     // Sun energy.
     uint16_t sun_word =
         s->nabes_land ? s->sun_factor : s->water_sun_factor;
@@ -1716,7 +1721,8 @@ void plant_metabolism(EngineLoopState *s, int32_t cell,
             value = (uint16_t)(plant[0x1d] << 8);
         else
             value = w16((uint32_t)(sar32_loop(
-                water << 7, s->days_per_year_exp)));
+                (int32_t)((uint32_t)water << 7),
+                s->days_per_year_exp))); /* water may wrap < 0 */
         set_word_at(plant, 0x10, value);
     }
     // Growth toward height cap.
@@ -2613,7 +2619,7 @@ static void add_word(uint8_t* p, size_t off, uint16_t v) {
 static void pred_stat(uint8_t* species, int16_t eater) {
     if (!species || eater < 0 || eater >= 32) return;
     size_t off = 0xc6 + (size_t)(eater) * 4;
-    set_i32(species, off, i32_at(species, off) + 1);
+    set_i32(species, off, (int32_t)((uint32_t)i32_at(species, off) + 1u));
 }
 static void death_extra(EngineLoopState *s, uint8_t* species,
                  int16_t cause, int16_t extra,
@@ -2646,8 +2652,8 @@ static void place_one(EngineLoopState *s, int32_t cell, bool is_plant,
     else
         CellLayerView_set(&layers->animal_cell, cell, byte);
     if (species) {
-        set_i32(species, 4, i32_at(species, 4) + 1);
-        if (is_plant) set_i32(species, 8, i32_at(species, 8) + 1);
+        set_i32(species, 4, (int32_t)((uint32_t)i32_at(species, 4) + 1u));
+        if (is_plant) set_i32(species, 8, (int32_t)((uint32_t)i32_at(species, 8) + 1u));
     }
     CellLayerView_set(&layers->cell_lo, 
         cell, (uint8_t)(
@@ -2670,7 +2676,7 @@ static void bring_orgot_to_life(EngineLoopState *s, uint8_t* member,
         else /* unsigned wrap: id+1 overflowed at INT32_MAX */
             set_i32(species, 0x1c, (int32_t)((uint32_t)id + 1u));
     }
-    s->world_population += 1;
+    s->world_population = (int32_t)((uint32_t)s->world_population + 1u);
     if (hooks->forget_pollen.fn) hooks->forget_pollen.fn(hooks->forget_pollen.ctx, member);
     if (is_animal) {
         uint8_t* inner =
@@ -2687,11 +2693,11 @@ static void bring_orgot_to_life(EngineLoopState *s, uint8_t* member,
             if (c2 + 2 <= 1012)
                 set_word_at(species, c2, w16(word_at(species, c2) + 1));
         }
-        s->animal_population += 1;
+        s->animal_population = (int32_t)((uint32_t)s->animal_population + 1u);
     } else {
         if (hooks->forget_fathers_member.fn)
             hooks->forget_fathers_member.fn(hooks->forget_fathers_member.ctx, member);
-        s->plant_population += 1;
+        s->plant_population = (int32_t)((uint32_t)s->plant_population + 1u);
         member[8] = (uint8_t)(member[8] | 0x10);
     }
 }
@@ -3010,7 +3016,10 @@ void eat_filter_food(EngineLoopState *s, uint8_t* member,
     }
     if (s->sim_tick_species_index >= 0 &&
         s->sim_tick_species_index < 32)
-        s->krill_pred_stats[s->sim_tick_species_index] += 1;
+        s->krill_pred_stats[s->sim_tick_species_index] =
+            (int32_t)((uint32_t)
+                      s->krill_pred_stats[s->sim_tick_species_index]
+                      + 1u); /* 32-bit wrap, as original */
     CellLayerView_set(&layers->cell_lo, cell, (uint8_t)(
                                  (old & 0xc7) | (remaining & 0x38)));
 }
@@ -4026,7 +4035,16 @@ void mutate_animal_genome(EngineLoopState *s, uint8_t* genes,
             continue;
         }
         uint8_t original = *gene;
-        for (;;) {
+        /* Session 23 item 4: bounded retry.  With a saturating
+         * threshold (crafted gMutationExp large: threshold >=
+         * 2^24, every bit flips every attempt) an originally
+         * valid gene flips to an invalid species index and is
+         * restored forever -- a deterministic hang (seed 23007).
+         * The original loops likewise; the port guards crafted
+         * hangs elsewhere (choose_nabes_direction).  1024
+         * attempts is unreachable at shipped thresholds; on
+         * exhaustion the original (valid) gene is kept. */
+        for (int attempt = 0; attempt < 1024; ++attempt) {
             mutate_bits(s, gene, threshold, 0, 8, rng);
             if (((*gene & 0x20) ? s->num_animal_species : s->num_plant_species) == 0) {
                 *gene = 0;

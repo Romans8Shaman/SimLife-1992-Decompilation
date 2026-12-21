@@ -699,3 +699,91 @@ if(BUILD_TESTING)
   add_test(NAME session22_szdd_test COMMAND session22_szdd_test)
   set_tests_properties(session22_szdd_test PROPERTIES TIMEOUT 60)
 endif()
+
+# Session-23 item 4: structure-aware/stateful fuzzing (synthetic
+# extreme worlds/species via port writers + long MainLoop event
+# sequences with save/load probes).  ctest mode is short; the long
+# campaign is gated behind SIMLIFE_S23_* environment variables.
+if(BUILD_TESTING)
+  add_executable(session23_item4_fuzz_test
+      tests/session23_item4_fuzz_test.c)
+  target_link_libraries(session23_item4_fuzz_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session23_item4_fuzz_test)
+  add_test(NAME session23_item4_fuzz_test
+           COMMAND session23_item4_fuzz_test)
+  set_tests_properties(session23_item4_fuzz_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session-23 item 5: whole-body lift audit remainder
+# (SpeciesLab/BiologyLab procs, gene mapping, kill/free,
+# sound trigger table).  Disc checks run when available.
+if(BUILD_TESTING)
+  add_executable(session23_item5_audit_test
+      tests/session23_item5_audit_test.c)
+  target_link_libraries(session23_item5_audit_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session23_item5_audit_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session23_item5_audit_test
+             COMMAND session23_item5_audit_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session23_item5_audit_test
+             COMMAND session23_item5_audit_test)
+  endif()
+  set_tests_properties(session23_item5_audit_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session-23 item 6: cross-version + edited/created-species soaks.
+# Synthetic by default; disc checks when available; the long
+# 100k-tick campaign is env-gated (SIMLIFE_S23I6_TICKS) and takes an
+# optional second argument: a cross-version data root (DOS pressing
+# extracted locally, verification only, never committed).
+if(BUILD_TESTING)
+  add_executable(session23_item6_soak_test
+      tests/session23_item6_soak_test.c)
+  target_link_libraries(session23_item6_soak_test
+      PRIVATE simlife_core)
+  simlife_warnings(session23_item6_soak_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session23_item6_soak_test
+             COMMAND session23_item6_soak_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session23_item6_soak_test
+             COMMAND session23_item6_soak_test)
+  endif()
+  set_tests_properties(session23_item6_soak_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session-23 item 7: fault injection (disk-full, read-only and
+# vanishing save folders, /dev/full, truncated ISO/FAT/SZDD).
+# Synthetic only, no disc data.
+if(BUILD_TESTING)
+  add_executable(session23_item7_faults_test
+      tests/session23_item7_faults_test.c)
+  target_link_libraries(session23_item7_faults_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session23_item7_faults_test)
+  add_test(NAME session23_item7_faults_test
+           COMMAND session23_item7_faults_test)
+  set_tests_properties(session23_item7_faults_test
+      PROPERTIES TIMEOUT 120)
+endif()
+
+# Session-23 item 8: tooling sweep (valgrind/cppcheck/CodeQL/
+# clang analyzer/32-bit/locale+timezone matrix).  Synthetic
+# regressions for the two bugs it proved: locale-dependent
+# ctype case folding and uninitialised GameInputHandler fields.
+if(BUILD_TESTING)
+  add_executable(session23_item8_tooling_test
+      tests/session23_item8_tooling_test.c)
+  target_link_libraries(session23_item8_tooling_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session23_item8_tooling_test)
+  add_test(NAME session23_item8_tooling_test
+           COMMAND session23_item8_tooling_test)
+  set_tests_properties(session23_item8_tooling_test
+      PROPERTIES TIMEOUT 60)
+endif()

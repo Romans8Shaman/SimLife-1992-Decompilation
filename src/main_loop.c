@@ -39,6 +39,8 @@ static bool main_loop_lab_resolve(MainLoop *self, uint8_t **proto,
 static void main_loop_lab_save_gauges(MainLoop *self);
 static void main_loop_lab_edited(MainLoop *self);
 static bool main_loop_lab_apply_picture(MainLoop *self);
+static bool main_loop_lab_execute_pop_proto(MainLoop *self,
+                                            bool pop_to_proto);
 static bool main_loop_modal_present(MainLoop *self, int kind, int code,
                                     int news_index, int news_event,
                                     int style, int pending);
@@ -1496,45 +1498,47 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                     &self->panel.lab_editor, hook, &draw_stats,
                     &stats, hits);
                 if (self->panel.lab_icon_popup_open) {
-                    /* Icon popup grid (case 0x2d): reconstructed
-                     * 16x16 choice grid over the canvas part
-                     * rect; original popup pixels unrecovered
-                     * (notes/session21_sweep2.md).  Pick
-                     * semantics unchanged (canvas click). */
+                    /* Icon popup grid (case 0x2d): animal
+                     * 8x8 / plant 4x8 library icons
+                     * (_win_DrawIconSelectWindow 8:0x0000,
+                     * 18 px cells; session 23 item 5).  Drawn
+                     * over the canvas part rect; exact popup
+                     * pixels/position remain reconstructed. */
                     RectI canvas;
                     RectI_init(&canvas);
                     if (main_loop_panel_object_rect(
                             self, panel, 0xd24, &canvas) &&
                         canvas.right - canvas.left >= 15 &&
                         canvas.bottom - canvas.top >= 15) {
-                        int gx = ox + canvas.left;
-                        int gy = oy + canvas.top;
-                        int cw = (canvas.right - canvas.left +
-                                  1) /
-                                 16;
-                        int chh = (canvas.bottom - canvas.top +
-                                   1) /
-                                  16;
-                        Framebuffer_fill_rect(fb, gx, gy,
-                                              cw * 16, chh * 16,
-                                              15);
-                        for (int i = 0; i <= 16; ++i) {
+                        const int cols =
+                            self->panel.bio.plant_mode ? 4 : 8;
+                        const int gx = ox + canvas.left;
+                        const int gy = oy + canvas.top;
+                        const int cw = (canvas.right - canvas.left +
+                                        1) /
+                                       cols;
+                        const int chh = (canvas.bottom - canvas.top +
+                                         1) /
+                                        8;
+                        Framebuffer_fill_rect(fb, gx, gy, cw * cols,
+                                              chh * 8, 15);
+                        for (int i = 0; i <= cols; ++i)
                             Framebuffer_fill_rect(
-                                fb, gx + i * cw, gy, 1,
-                                chh * 16, 0);
+                                fb, gx + i * cw, gy, 1, chh * 8, 0);
+                        for (int i = 0; i <= 8; ++i)
                             Framebuffer_fill_rect(
-                                fb, gx, gy + i * chh, cw * 16,
-                                1, 0);
-                        }
+                                fb, gx, gy + i * chh, cw * cols, 1,
+                                0);
                         if (self->panel.lab_icon_choice >= 0) {
-                            int cx = self->panel.lab_icon_choice %
-                                     16;
-                            int cy = self->panel.lab_icon_choice /
-                                     16;
-                            Framebuffer_fill_rect(
-                                fb, gx + cx * cw + 1,
-                                gy + cy * chh + 1, cw - 1,
-                                chh - 1, 12);
+                            const int cx =
+                                self->panel.lab_icon_choice % cols;
+                            const int cy =
+                                self->panel.lab_icon_choice / cols;
+                            if (cy < 8)
+                                Framebuffer_fill_rect(
+                                    fb, gx + cx * cw + 1,
+                                    gy + cy * chh + 1, cw - 1,
+                                    chh - 1, 12);
                         }
                     }
                 }
@@ -1776,6 +1780,81 @@ static bool main_loop_lab_apply_picture(MainLoop *self) {
     }
     return any;
 }
+
+/* Session 23 item 5: _ProcSpeciesLab cases 0x17 (pop->proto,
+ * 8:0x2e5c) and 0x18 (proto->pop, 8:0x2f10).  Both gate on
+ * proto dword +4 == dword +8 (live population == seed count,
+ * i.e. no non-seed members): general dialog 0x3ec, no work.
+ * Otherwise _gMessagesOn (seg14:0xa934) gates confirm dialog
+ * 0x3f0; a No result aborts.  Execution is the caller's hook
+ * (_DoPopulation2Protoype 4:0x5e54 /
+ * _ModifyAnimalPopulationGenome 4:0x6c52 /
+ * _ModifyPlantPopulationGenome 4:0x6d44); without a hook the
+ * click is counted ignored, never faked as a mode toggle
+ * (the pre-item-5 behaviour).  Proto->pop fires tutor
+ * producer 0x4ec on every path (8:0x2ff0 tail, including the
+ * equality and confirm-No paths); pop->proto has no tutor.
+ * Census gene-pool/orgot-variable window refresh and
+ * _gRedrawPhenotype (seg14:0xb600) are presentation state the
+ * port redraws per frame, so they need no port action. */
+static bool main_loop_lab_execute_pop_proto(MainLoop *self,
+                                            bool pop_to_proto) {
+    bool (*hook)(void *, bool, int) =
+        pop_to_proto
+            ? self->panel.lab_hooks.population_to_prototype
+            : self->panel.lab_hooks.prototype_to_population;
+    if (!hook || !hook(self->panel.lab_hooks.ctx,
+                       self->panel.bio.plant_mode,
+                       self->panel.bio.species_index)) {
+        ++self->panel.lab_ignored_clicks;
+        return false;
+    }
+    self->panel.lab_proto_mode = pop_to_proto;
+    ++self->panel.lab_popup_actions;
+    /* Original redraws SpeciesLab after the transfer; reload
+     * picture/gauges/editor from the (possibly rewritten)
+     * proto. */
+    MainLoop_species_lab_reload(self);
+    main_loop_lab_edited(self);
+    return true;
+}
+static bool main_loop_lab_pop_proto_click(MainLoop *self,
+                                          bool pop_to_proto) {
+    uint8_t *proto, *inner;
+    if (!main_loop_lab_resolve(self, &proto, &inner)) {
+        /* Original dereferences the selected proto; the port
+         * guards an unresolvable selection. */
+        ++self->panel.lab_ignored_clicks;
+        if (!pop_to_proto)
+            MainLoop_tutor_response(self, 0x4ec, 0x96);
+        return false;
+    }
+    const uint32_t pop = (uint32_t)proto[4] |
+                         ((uint32_t)proto[5] << 8) |
+                         ((uint32_t)proto[6] << 16) |
+                         ((uint32_t)proto[7] << 24);
+    const uint32_t seeds = (uint32_t)proto[8] |
+                           ((uint32_t)proto[9] << 8) |
+                           ((uint32_t)proto[10] << 16) |
+                           ((uint32_t)proto[11] << 24);
+    if (pop == seeds) {
+        const bool shown = MainLoop_show_general_dialog(
+            self, 0x3ec, MainModalPending_None);
+        if (!pop_to_proto)
+            MainLoop_tutor_response(self, 0x4ec, 0x96);
+        return shown;
+    }
+    if (self->sim->gMessagesOn != 0)
+        return MainLoop_show_general_dialog(
+            self, 0x3f0,
+            pop_to_proto ? MainModalPending_SpeciesLabPopToProto
+                         : MainModalPending_SpeciesLabProtoToPop);
+    const bool done =
+        main_loop_lab_execute_pop_proto(self, pop_to_proto);
+    if (!pop_to_proto)
+        MainLoop_tutor_response(self, 0x4ec, 0x96);
+    return done;
+}
 /* Picture cycler object -> (part, delta, max value), current
  * mode only; false for other objects. */
 static bool main_loop_lab_cycler(const MainLoop *self, int object_id,
@@ -1983,9 +2062,24 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
         MainLoop_restart_simulation(self);
     }
     self->modal.last_return = return_value;
-    if (pending == MainModalPending_SpeciesLabPictureApply &&
+    if (pending == MainModalPending_SpeciesLabPictureApply) {
+        /* _ProcSpeciesLab case 0x16: tutor producer 0x4ea at
+         * 8:0x2e4e runs after the apply/decline path either
+         * way (session 23 item 5; was fired before the
+         * confirm). */
+        if (return_value != 0)
+            main_loop_lab_apply_picture(self);
+        MainLoop_tutor_response(self, 0x4ea, 0x96);
+    }
+    if (pending == MainModalPending_SpeciesLabPopToProto &&
         return_value != 0)
-        main_loop_lab_apply_picture(self);
+        main_loop_lab_execute_pop_proto(self, true);
+    if (pending == MainModalPending_SpeciesLabProtoToPop) {
+        if (return_value != 0)
+            main_loop_lab_execute_pop_proto(self, false);
+        /* Producer 0x4ec on every proto->pop path (8:0x2ff0). */
+        MainLoop_tutor_response(self, 0x4ec, 0x96);
+    }
     if (pending == MainModalPending_BagTutorial) {
         /* Dialog close confirm: Yes bags the tutorial
          * (_BagTheTutorial restores menu 0 via tutor hooks);
@@ -2710,7 +2804,85 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
     const int click_y = ev->y + self->panel.origin_y;
     switch (panel) {
         case MainPanel_BioLab:
-            if (ev->object_id == 0xc0c) {
+            if (ev->object_id == 0xc05) {
+                /* _ProcBiologyLab case 0xc05 (8:0x459a):
+                 * _gBlabAnimals = (old < 1), selection reset
+                 * to slot 0; the redraw resolves slot 0 and
+                 * clears the selection to -1 when that kind
+                 * has no species (main.c sync does the -1
+                 * fixup once presence follows the new mode).
+                 * Session 23 item 5: was unhandled. */
+                self->panel.bio.plant_mode =
+                    !self->panel.bio.plant_mode;
+                self->panel.bio.species_index = 0;
+                changed = true;
+            } else if (ev->object_id == 0xc06 ||
+                       ev->object_id == 0xc0a) {
+                /* _ProcBiologyLab create (0xc06,
+                 * _CreateNewSpecies 4:0x6e30) / copy (0xc0a,
+                 * _CopyASpecies 4:0x54c6), session 23 item 5.
+                 * Copy first checks _CheckValidSpecies
+                 * 8:0x3ce8; both show dialog 0x3ec at the
+                 * 32-species cap.  Selection becomes the new
+                 * last index.  Without a hook the click is
+                 * counted ignored. */
+                int count = 0;
+                for (int i = 0; i < 32; ++i)
+                    if (self->panel.bio.species_present[i])
+                        ++count;
+                const int sel = self->panel.bio.species_index;
+                const bool valid =
+                    sel >= 0 && sel < 32 &&
+                    self->panel.bio.species_present[sel];
+                if (ev->object_id == 0xc0a && !valid) {
+                    changed = MainLoop_show_general_dialog(
+                        self, 0x3ec, MainModalPending_None);
+                } else if (count >= 32) {
+                    changed = MainLoop_show_general_dialog(
+                        self, 0x3ec, MainModalPending_None);
+                } else {
+                    bool done = false;
+                    if (ev->object_id == 0xc06 &&
+                        self->panel.lab_hooks
+                            .biolab_create_species)
+                        done = self->panel.lab_hooks
+                                   .biolab_create_species(
+                                       self->panel.lab_hooks.ctx,
+                                       self->panel.bio
+                                           .plant_mode);
+                    if (ev->object_id == 0xc0a &&
+                        self->panel.lab_hooks
+                            .biolab_copy_species)
+                        done = self->panel.lab_hooks
+                                   .biolab_copy_species(
+                                       self->panel.lab_hooks.ctx,
+                                       self->panel.bio.plant_mode,
+                                       sel);
+                    if (done) {
+                        self->panel.bio.species_present[count] =
+                            true;
+                        self->panel.bio.species_index = count;
+                        changed = true;
+                    } else {
+                        ++self->panel.biolab_ignored_clicks;
+                    }
+                }
+            } else if (ev->object_id == 0xc02 ||
+                       ev->object_id == 0xc03 ||
+                       ev->object_id == 0xc04 ||
+                       ev->object_id == 0xc07 ||
+                       ev->object_id == 0xc08 ||
+                       ev->object_id == 0xc0b) {
+                /* Remaining _ProcBiologyLab buttons (save/
+                 * delete-all/load species set 0xc02-0xc04,
+                 * load/save one species 0xc07/0xc08, delete
+                 * species 0xc0b): bodies not lifted yet
+                 * (file dialogs, species-file writer,
+                 * _DeleteASpecies 4:0x4be8 semantics).
+                 * Counted, never faked (session 23 item 5
+                 * audit remainder). */
+                ++self->panel.biolab_ignored_clicks;
+            } else if (ev->object_id == 0xc0c) {
                 RectI grid;
                 if (main_loop_panel_object_rect(self, panel, 0xc0c,
                                                 &grid)) {
@@ -2723,9 +2895,13 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                      * opens SpeciesLab for the selection. */
                     if (changed &&
                         (ev->event_word & kEventLeftDblClk) != 0) {
-                        /* _ProcBiologyLab dblclick: plant mode
-                         * producer 0x4e7 (8:0x5b93). */
-                        if (self->panel.bio.plant_mode)
+                        /* _ProcBiologyLab dblclick: producer
+                         * 0x4e7 at 8:0x5b93 fires only in
+                         * animal mode (8:0x5b83 compares
+                         * _gBlabAnimals with 0 and skips in
+                         * plant mode; session 23 item 5 fix --
+                         * was inverted). */
+                        if (!self->panel.bio.plant_mode)
                             MainLoop_tutor_response(self, 0x4e7,
                                                     0x96);
                         changed = MainLoop_open_panel(
@@ -2737,7 +2913,14 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                  * (valid selection; the invalid path shows
                  * general dialog 0x3ec).  Session 15 replaces
                  * the reconstructed 0xc0f main-tile navigation. */
+                /* _CheckValidSpecies 8:0x3ce8 also requires
+                 * index < species count; presence in the port
+                 * is derived from the count (main.c sync), and
+                 * the index must be bounds-checked before
+                 * indexing species_present[32] (session 23
+                 * item 5: crafted index >= 32 read OOB). */
                 if (self->panel.bio.species_index >= 0 &&
+                    self->panel.bio.species_index < 32 &&
                     self->panel.bio.species_present
                         [self->panel.bio.species_index])
                     changed = MainLoop_open_panel(
@@ -2775,32 +2958,29 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                     changed = true;
                 }
             } else if (object_id == 0xd1b) {
-                /* proto->pop (case 0x18): producer 0x4ec. */
-                MainLoop_tutor_response(self, 0x4ec, 0x96);
-                self->panel.lab_proto_mode = false;
-                ++self->panel.lab_popup_actions;
-                changed = true;
+                /* proto->pop (case 0x18, 8:0x2f10). */
+                changed =
+                    main_loop_lab_pop_proto_click(self, false);
             } else if (object_id == 0xd19) {
-                /* _ProcSpeciesLab case 0x16: producer 0x4ea. */
-                MainLoop_tutor_response(self, 0x4ea, 0x96);
-                /* Apply: confirm 0x3f0 when messages are on
-                 * (deferred through the modal), immediate
-                 * otherwise, exactly the _ProcSpeciesLab
-                 * case 0x16 gate. */
-                bool any_dirty = false;
-                for (int p = 0; p < 3; ++p)
-                    any_dirty = any_dirty ||
-                                self->panel.lab_picture_dirty[p];
-                if (any_dirty && self->sim->gMessagesOn != 0) {
+                /* _ProcSpeciesLab case 0x16 (8:0x2ccc): the
+                 * confirm dialog 0x3f0 shows whenever
+                 * _gMessagesOn is set, regardless of the
+                 * dirty flags 0x6136/0x6138/0x613a -- those
+                 * are only consulted after the gate (session
+                 * 23 item 5 fix; was suppressed when nothing
+                 * was dirty).  Tutor producer 0x4ea runs at
+                 * 8:0x2e4e after the apply/decline path. */
+                if (self->sim->gMessagesOn != 0) {
                     changed = MainLoop_show_general_dialog(
                         self, 0x3f0,
                         MainModalPending_SpeciesLabPictureApply);
                     if (changed)
                         action = PanelAction_PictureApplied;
-                } else if (any_dirty) {
+                } else {
                     changed = main_loop_lab_apply_picture(self);
                     if (changed)
                         action = PanelAction_PictureApplied;
+                    MainLoop_tutor_response(self, 0x4ea, 0x96);
                 }
             } else if (object_id == 0xd1d) {
                 /* Close -> BioLab (gauges saved by open_panel);
@@ -2811,7 +2991,15 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 if (changed) action = PanelAction_LabClosed;
             } else if (object_id >= 0xd24 && object_id <= 0xd27) {
                 const int want = object_id - 0xd24;
-                if (self->panel.lab_editor_loaded) {
+                if (want == self->panel.bio.selected_part &&
+                    (!self->panel.lab_editor_loaded ||
+                     want ==
+                         self->panel.lab_editor.selected_part)) {
+                    /* Cases 0x21-0x24 return immediately when
+                     * the part is already selected (session
+                     * 23 item 5). */
+                    ++self->panel.lab_ignored_clicks;
+                } else if (self->panel.lab_editor_loaded) {
                     if (species_lab_editor_select_part(
                             &self->panel.lab_editor, want)) {
                         self->panel.bio.selected_part = want;
@@ -2844,14 +3032,46 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 }
             } else if (object_id == 0xd2f &&
                        self->panel.lab_icon_popup_open) {
-                /* Icon grid pick: cell = icon index. */
+                /* Icon-select pick (case 0x2d, 8:0x35aa;
+                 * _win_DrawIconSelectWindow 8:0x0000): 18 px
+                 * cells, animal 8 cols x 8 rows = 64 icons,
+                 * plant 4 x 8 = 32.  A valid pick saves the
+                 * full undo snapshot, installs the library
+                 * icon tiles (animal src (choice+0xc0)*2 with
+                 * flipped parts 1/3; plant src
+                 * (choice+0xe0)*4 into dst (species+0xc0)*4,
+                 * 8:0x38e5/8:0x38f6), reloads the editor
+                 * scratch and redraws.  Session 23 item 5:
+                 * was a 16x16 choice record with no install.
+                 * NULL proto: case 0x2d writes no proto bytes
+                 * (no +0x3f3 / common-colour store). */
                 if (main_loop_panel_object_rect(self, panel,
                                                 0xd2f, &rect)) {
-                    int cx, cy;
-                    if (species_lab_canvas_hit(rect, click_x,
-                                               click_y, &cx, &cy))
+                    const int cols =
+                        self->panel.bio.plant_mode ? 4 : 8;
+                    const int w = rect.right - rect.left + 1;
+                    const int h = rect.bottom - rect.top + 1;
+                    if (w > 0 && h > 0 && click_x >= rect.left &&
+                        click_x <= rect.right &&
+                        click_y >= rect.top &&
+                        click_y <= rect.bottom) {
+                        int cx = (click_x - rect.left) * cols / w;
+                        int cy = (click_y - rect.top) * 8 / h;
+                        if (cx >= cols) cx = cols - 1;
+                        if (cy >= 8) cy = 7;
                         self->panel.lab_icon_choice =
-                            cy * 16 + cx;
+                            cy * cols + cx;
+                        if (self->panel.lab_editor_loaded &&
+                            self->panel.lab_hooks.tiles &&
+                            species_lab_editor_install_library_icon(
+                                &self->panel.lab_editor,
+                                self->panel.lab_hooks.tiles, NULL,
+                                self->panel.lab_icon_choice)) {
+                            ++self->panel.lab_commits;
+                            main_loop_lab_edited(self);
+                            action = PanelAction_IconPainted;
+                        }
+                    }
                 }
                 self->panel.lab_icon_popup_open = false;
                 ++self->panel.lab_popup_actions;
@@ -2911,12 +3131,9 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 action = PanelAction_GaugeSet;
                 changed = true;
             } else if (object_id == 0xd1a) {
-                /* pop->proto (_DoPopulation2Protoype, case
-                 * 0x17): mode toggle; genome copy rides the
-                 * existing commit path. */
-                self->panel.lab_proto_mode = true;
-                ++self->panel.lab_popup_actions;
-                changed = true;
+                /* pop->proto (case 0x17, 8:0x2e5c). */
+                changed =
+                    main_loop_lab_pop_proto_click(self, true);
             } else if (object_id == 0xd1e) {
                 /* Genome editor (case 0x1b): _OpenAnimalGenome
                  * / _OpenPlantGenome by mode. */
@@ -2961,6 +3178,16 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                          "%s", self->panel.lab_species_name);
                 ++self->panel.lab_popup_actions;
                 changed = true;
+            } else if (object_id >= 0xd03 && object_id <= 0xd37) {
+                /* A real _ProcSpeciesLab object with no live
+                 * port action: the 11 default/no-op cases
+                 * (0xd05, 0xd0a-0xd11, 0xd1f, 0xd20, 0xd33),
+                 * wrong-mode picture cyclers, and 0xd1c
+                 * (case 0x19, 8:0x2ffc: press-and-hold debug
+                 * object / WinHelp; presentation unlifted).
+                 * Consumed and counted; must not fall through
+                 * to part/colour geometry (session 23 item 5). */
+                ++self->panel.lab_ignored_clicks;
             } else {
                 /* Geometry fallback (synthetic events without a
                  * proc object id): part rects / colour grid. */

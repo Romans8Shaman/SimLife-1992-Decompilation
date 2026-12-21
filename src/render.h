@@ -131,6 +131,13 @@ void Framebuffer_ppm_bytes(const Framebuffer *self, const Palette *palette,
                            SlBytes *out);
 bool Framebuffer_write_ppm(const Framebuffer *self, const char *path,
                            const Palette *palette);
+/* As above, with the OS reason in *error (initialised by
+ * caller) on failure.  The write is atomic: a disk-full
+ * cannot truncate an existing PPM. */
+bool Framebuffer_write_ppm_err(const Framebuffer *self,
+                               const char *path,
+                               const Palette *palette,
+                               SlString *error);
 
 /* Rectangular grid of palette indices to draw as solid cells.
  * cells row-major cols*rows; cell_count is the caller's actual
