@@ -80,6 +80,7 @@ typedef struct {
     int music_timbre;         /* --music-timbre gm|fm|all (session 20) */
     PlatformBackend backend;
     bool backend_chosen;
+    SlString exe_dir; /* for no---data search beside the exe */
 } CliOptions;
 
 static void CliOptions_init(CliOptions *self) {
@@ -97,6 +98,7 @@ static void CliOptions_init(CliOptions *self) {
     sl_string_init(&self->data_log_path);
     sl_string_init(&self->profile_path);
     sl_string_init(&self->help_file_path);
+    sl_string_init(&self->exe_dir);
     self->help_topic = -2;
     self->title_song = -1;
     self->backend = default_backend();
@@ -113,6 +115,7 @@ static void CliOptions_free(CliOptions *self) {
     sl_string_free(&self->data_log_path);
     sl_string_free(&self->profile_path);
     sl_string_free(&self->help_file_path);
+    sl_string_free(&self->exe_dir);
 }
 
 static void print_help(const char *argv0) {
@@ -130,9 +133,15 @@ static void print_help(const char *argv0) {
         "  --seed N            seed for the synthetic pattern (and the\n"
         "                      recorded QRand seed); default: SIMINIT's\n"
         "  --dump-ppm PATH     write the final frame as a binary PPM\n"
-        "  --data PATH         load a .LIF file, data directory,\n"
-        "                      or disc image (.iso/.bin/.cue) of\n"
-        "                      your own SimLife data and render it\n"
+        "  --data PATH         your SimLife data, any Windows\n"
+        "                      pressing: disc image (.iso/.bin/.cue),\n"
+        "                      floppy image(s) (.img/.ima), installed\n"
+        "                      or extracted folder (any layout),\n"
+        "                      SIMLIFEW.EXE, or a .LIF world.  A bare\n"
+        "                      PATH argument (drag-and-drop) works\n"
+        "                      too.  With no --data, the current\n"
+        "                      folder and the folder beside this\n"
+        "                      program are searched.\n"
         "  --ticks N           engine ticks to run on the loaded\n"
         "                      world before rendering (default 0)\n"
         "  --save PATH         save the loaded world as a .LIF file\n"
@@ -385,6 +394,9 @@ static bool parse_options(int argc, char **argv, CliOptions *options) {
                 return false;
             }
             options->backend_chosen = true;
+        } else if (arg[0] != '-' && sl_string_empty(&options->data_path)) {
+            /* Drag-and-drop / bare path = --data. */
+            sl_string_assign(&options->data_path, arg);
         } else {
             fprintf(stderr, "simlife_port: unknown option '%s'\n", arg);
             return false;
@@ -486,7 +498,13 @@ static void wingalf_dir_push(WingalfDirVec *dirs, const char *path) {
 static void wingalf_dirs(const CliOptions *options, const World *world,
                          WingalfDirVec *dirs) {
     if (!sl_string_empty(&options->data_path)) {
-        SlString simlife_dir;
+        SlString simlife_dir, root;
+        sl_string_init(&root);
+        if (sl_find_game_root(sl_string_cstr(&options->data_path),
+                              &root))
+            SL_VEC_PUSH(*dirs, root);
+        else
+            sl_string_free(&root);
         wingalf_dir_push(dirs, sl_string_cstr(&options->data_path));
         sl_string_init(&simlife_dir);
         sl_join_ci(sl_string_cstr(&options->data_path),
@@ -1588,6 +1606,67 @@ static void print_world_summary(const World *world) {
     WorldSummary_free(&summary);
 }
 
+
+/* No---data search (session 22): current folder, then folder
+ * beside the exe.  A folder qualifies when it is/contains a
+ * game root, or holds a disc/floppy image. */
+typedef struct {
+    SlString best;
+    int rank; /* 1 cue, 2 iso, 3 bin, 4 img/ima */
+} ImageFindCtx;
+static void image_find_cb(const char *name, bool is_dir, void *ctx_) {
+    ImageFindCtx *ctx = (ImageFindCtx *)ctx_;
+    int rank = 0;
+    if (is_dir) return;
+    if (sl_name_has_ext_ci(name, ".cue")) rank = 1;
+    else if (sl_name_has_ext_ci(name, ".iso")) rank = 2;
+    else if (sl_name_has_ext_ci(name, ".bin")) rank = 3;
+    else if (sl_fat_path_is_image(name)) rank = 4;
+    if (rank && (ctx->rank == 0 || rank < ctx->rank ||
+                 (rank == ctx->rank &&
+                  strcmp(name, sl_string_cstr(&ctx->best)) < 0))) {
+        ctx->rank = rank;
+        sl_string_assign(&ctx->best, name);
+    }
+}
+static bool search_data_in(const char *dir, SlString *out) {
+    SlString root;
+    ImageFindCtx ctx;
+    bool found = false;
+    if (!dir || !*dir || !sl_path_is_dir(dir)) return false;
+    sl_string_init(&root);
+    if (sl_find_game_root(dir, &root)) {
+        sl_string_assign(out, dir);
+        found = true;
+    }
+    sl_string_free(&root);
+    if (found) return true;
+    memset(&ctx, 0, sizeof ctx);
+    sl_string_init(&ctx.best);
+    sl_list_dir(dir, image_find_cb, &ctx);
+    if (ctx.rank) {
+        sl_join_entry(dir, sl_string_cstr(&ctx.best), out);
+        found = true;
+    }
+    sl_string_free(&ctx.best);
+    return found;
+}
+static void auto_find_data(CliOptions *options) {
+    SlString found;
+    if (!sl_string_empty(&options->data_path)) return;
+    sl_string_init(&found);
+    if (search_data_in(".", &found) ||
+        search_data_in(sl_string_cstr(&options->exe_dir), &found)) {
+        printf("simlife_port: found SimLife data at %s "
+               "(searched current folder and beside the "
+               "program; use --data to choose another)\n",
+               sl_string_cstr(&found));
+        sl_string_assign(&options->data_path,
+                         sl_string_cstr(&found));
+    }
+    sl_string_free(&found);
+}
+
 static int run(CliOptions *options) {
     SimState state;
     SimRng rng;
@@ -1668,8 +1747,44 @@ static int run(CliOptions *options) {
      * rendering.  Rendering uses the raw cellLo layer with the
      * placeholder palette -- _DrawTheMap/_GetMapColors are not yet
      * lifted, so colours are not 1:1 yet (notes/port_architecture.md). */
+    auto_find_data(options);
     const bool have_world = !sl_string_empty(&options->data_path);
     run_ctx.have_world = have_world;
+    if (have_world &&
+        (sl_fat_path_is_image(sl_string_cstr(&options->data_path)) ||
+         (sl_path_is_dir(sl_string_cstr(&options->data_path)) &&
+          sl_game_root_score(
+              sl_string_cstr(&options->data_path)) <= 0))) {
+        /* Floppy image, or a folder of floppy images with no
+         * extracted game root: mount merged FAT.  Only when
+         * the folder actually holds images. */
+        SlString error;
+        bool is_img = sl_fat_path_is_image(
+            sl_string_cstr(&options->data_path));
+        ImageFindCtx probe;
+        memset(&probe, 0, sizeof probe);
+        sl_string_init(&probe.best);
+        if (!is_img)
+            sl_list_dir(sl_string_cstr(&options->data_path),
+                        image_find_cb, &probe);
+        if (is_img || probe.rank == 4) {
+            sl_string_init(&error);
+            if (!sl_fat_mount(sl_string_cstr(&options->data_path),
+                              &error)) {
+                fprintf(stderr, "simlife_port: floppy image: %s\n",
+                        sl_string_cstr(&error));
+                sl_string_free(&error);
+                sl_string_free(&probe.best);
+                result = 1;
+                goto cleanup;
+            }
+            printf("simlife_port: mounted floppy image(s) %s\n",
+                   sl_string_cstr(&options->data_path));
+            sl_string_assign(&options->data_path, SL_ISO_ROOT);
+            sl_string_free(&error);
+        }
+        sl_string_free(&probe.best);
+    }
     if (have_world &&
         sl_iso_path_is_image(sl_string_cstr(&options->data_path))) {
         /* Disc image: mount it and address the data through
@@ -2056,6 +2171,34 @@ static int run(CliOptions *options) {
                 if (read_file_bytes(sl_string_cstr(&exe_path),
                                     &exe)) {
                     int dialogs = 0;
+                    /* EXE identity: recognised build is
+                     * 718336 bytes, "Ver 1.00z Apr  2 1993"
+                     * (1997 CDs + SZDD installer, verified).
+                     * An unrecognised build still runs from
+                     * its data; only EXE-derived accelerator/
+                     * dialog tables are skipped. */
+                    bool recognised = exe.size == 718336;
+                    if (recognised) {
+                        recognised = false;
+                        for (size_t k = 0; k + 21 <= exe.size; k++) {
+                            if (memcmp(exe.data + k,
+                                       "Ver 1.00z Apr  2 1993",
+                                       21) == 0) {
+                                recognised = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!recognised) {
+                        printf("simlife_port: SIMLIFEW.EXE is "
+                               "not the recognised 1.00z build "
+                               "(%zu bytes); continuing from "
+                               "data files, EXE-derived tables "
+                               "skipped\n", exe.size);
+                        sl_bytes_free(&exe);
+                        sl_string_free(&exe_path);
+                        break;
+                    }
                     const Haccel accel = shim_load_ne_ui_resources(
                         shim_byte_span(exe.data, exe.size),
                         &dialogs);
@@ -2800,6 +2943,37 @@ static int simlife_main(int argc, char **argv) {
         CliOptions_free(&options);
         return 2;
     }
+    sl_parent_dir(argv[0], &options.exe_dir);
+    if (sl_string_empty(&options.exe_dir))
+        sl_string_assign(&options.exe_dir, ".");
+#ifdef _WIN32
+    {
+        /* Beside-the-exe search needs the real module path. */
+        __declspec(dllimport) unsigned long __stdcall
+        GetModuleFileNameW(void *, wchar_t *, unsigned long);
+        wchar_t wbuf[4096];
+        unsigned long n =
+            GetModuleFileNameW(NULL, wbuf, 4096);
+        if (n > 0 && n < 4096) {
+            SlString exe_path;
+            sl_string_init(&exe_path);
+            if (sl_wide_to_utf8(wbuf, &exe_path))
+                sl_parent_dir(sl_string_cstr(&exe_path),
+                              &options.exe_dir);
+            sl_string_free(&exe_path);
+        }
+    }
+#else
+    {
+        char exe_buf[4096];
+        ssize_t n = readlink("/proc/self/exe", exe_buf,
+                             sizeof exe_buf - 1);
+        if (n > 0) {
+            exe_buf[n] = 0;
+            sl_parent_dir(exe_buf, &options.exe_dir);
+        }
+    }
+#endif
     if (options.help) {
         print_help(argv[0]);
         CliOptions_free(&options);

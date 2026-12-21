@@ -33,6 +33,8 @@ typedef struct {
     bool unsupported; /* multi-extent / interleaved */
     uint32_t extent;  /* LBA of first sector */
     uint32_t size;
+    SlBytes fat_data; /* floppy files: content held in memory */
+    bool has_fat_data;
 } IsoEntry;
 
 typedef struct {
@@ -62,6 +64,64 @@ static bool iso_fail2(SlString *error, const char *a, const char *b) {
         sl_string_append(error, b);
     }
     return false;
+}
+
+
+/* ---- SZDD (Microsoft compress.exe LZSS, mode 'A') -------------
+ * Header 14 bytes: "SZDD" 88 F0 27 33, mode 'A', 00,
+ * uncompressed size LE32 at +10. Stream: flag bytes LSB-first;
+ * bit=1 literal, bit=0 match (offset 12 bits, length low
+ * nibble + 3). Ring 4096 init 0x20, write pos 0xFF0. Verified
+ * byte-identical on 134/135 payloads of the 1997-08-19
+ * installer disc vs the supplied 1997-10-14 disc. */
+bool sl_szdd_is_compressed(const uint8_t *data, size_t size) {
+    static const uint8_t magic[8] = {'S','Z','D','D',
+                                     0x88,0xF0,0x27,0x33};
+    return data && size >= 14 && memcmp(data, magic, 8) == 0 &&
+           data[8] == 'A';
+}
+bool sl_szdd_decompress(const uint8_t *data, size_t size,
+                        SlBytes *out) {
+    sl_bytes_clear(out);
+    if (!sl_szdd_is_compressed(data, size)) return false;
+    uint32_t usize = (uint32_t)data[10] | ((uint32_t)data[11] << 8) |
+                     ((uint32_t)data[12] << 16) |
+                     ((uint32_t)data[13] << 24);
+    if (usize > ISO_MAX_FILE_BYTES) return false;
+    uint8_t ring[4096];
+    memset(ring, 0x20, sizeof ring);
+    size_t rpos = 0xFF0, i = 14;
+    sl_bytes_resize(out, usize);
+    size_t produced = 0;
+    while (produced < usize) {
+        if (i >= size) { sl_bytes_clear(out); return false; }
+        uint8_t flags = data[i++];
+        for (int bit = 0; bit < 8 && produced < usize; bit++) {
+            if (flags & (1u << bit)) {
+                if (i >= size) { sl_bytes_clear(out); return false; }
+                uint8_t b = data[i++];
+                out->data[produced++] = b;
+                ring[rpos] = b;
+                rpos = (rpos + 1) & 0xFFF;
+            } else {
+                if (i + 2 > size) { sl_bytes_clear(out); return false; }
+                size_t off = data[i] | ((data[i + 1] & 0xF0) << 4);
+                size_t len = (data[i + 1] & 0x0F) + 3;
+                i += 2;
+                if (len > usize - produced) {
+                    sl_bytes_clear(out);
+                    return false;
+                }
+                for (size_t j = 0; j < len; j++) {
+                    uint8_t b = ring[(off + j) & 0xFFF];
+                    out->data[produced++] = b;
+                    ring[rpos] = b;
+                    rpos = (rpos + 1) & 0xFFF;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 bool sl_iso_is_virtual(const char *path) {
@@ -114,8 +174,10 @@ static bool pvd_ok(void) {
 }
 
 static void entries_clear(void) {
-    for (size_t i = 0; i < g_iso.entry_count; ++i)
+    for (size_t i = 0; i < g_iso.entry_count; ++i) {
         sl_string_free(&g_iso.entries[i].path);
+        sl_bytes_free(&g_iso.entries[i].fat_data);
+    }
     free(g_iso.entries);
     free(g_iso.hash_slots);
     g_iso.entries = NULL;
@@ -132,7 +194,9 @@ void sl_iso_unmount(void) {
     memset(&g_iso, 0, sizeof g_iso);
 }
 
-bool sl_iso_mounted(void) { return g_iso.file != NULL; }
+bool sl_iso_mounted(void) {
+    return g_iso.file != NULL || g_iso.entry_count > 0;
+}
 
 /* Case-insensitive FNV-1a over an entry path. */
 static size_t hash_path(const char *path) {
@@ -205,6 +269,8 @@ static int entry_add(const char *path, bool is_dir,
     e->unsupported = unsupported;
     e->extent = extent;
     e->size = size;
+    sl_bytes_init(&e->fat_data);
+    e->has_fat_data = false;
     {
         size_t mask = g_iso.hash_cap - 1;
         size_t i = hash_path(path) & mask;
@@ -803,11 +869,24 @@ static const IsoEntry *lookup(const char *vpath) {
     SlString norm;
     const IsoEntry *found = NULL;
     size_t idx;
-    if (!g_iso.file || !sl_iso_is_virtual(vpath)) return NULL;
+    if (!sl_iso_mounted() || !sl_iso_is_virtual(vpath)) return NULL;
     sl_string_init(&norm);
     if (normalize(vpath, &norm)) {
         idx = entry_find(sl_string_cstr(&norm));
         if (idx != g_iso.entry_count) found = &g_iso.entries[idx];
+        if (!found) {
+            /* SZDD installer naming: first basename letter
+             * replaced with '_' (_INGALF.DAT for WINGALF.DAT). */
+            char *base = strrchr(norm.data, '/');
+            if (base && base[1] && base[1] != '_') {
+                char saved = base[1];
+                base[1] = '_';
+                idx = entry_find(sl_string_cstr(&norm));
+                if (idx != g_iso.entry_count)
+                    found = &g_iso.entries[idx];
+                base[1] = saved;
+            }
+        }
     }
     sl_string_free(&norm);
     return found;
@@ -817,7 +896,24 @@ bool sl_iso_stat(const char *vpath, bool *is_dir, uint32_t *size) {
     const IsoEntry *e = lookup(vpath);
     if (!e) return false;
     if (is_dir) *is_dir = e->is_dir;
-    if (size) *size = e->size;
+    if (size) {
+        *size = e->size;
+        if (!e->is_dir && e->size >= 14 && e->size <= ISO_MAX_FILE_BYTES) {
+            SlBytes head;
+            sl_bytes_init(&head);
+            if (e->has_fat_data)
+                sl_bytes_append(&head, e->fat_data.data, 14);
+            if ((e->has_fat_data ||
+                 read_extent(e->extent, 14, &head)) &&
+                sl_szdd_is_compressed(head.data, head.size)) {
+                *size = (uint32_t)head.data[10] |
+                        ((uint32_t)head.data[11] << 8) |
+                        ((uint32_t)head.data[12] << 16) |
+                        ((uint32_t)head.data[13] << 24);
+            }
+            sl_bytes_free(&head);
+        }
+    }
     return true;
 }
 
@@ -825,7 +921,20 @@ bool sl_iso_read(const char *vpath, SlBytes *out) {
     const IsoEntry *e = lookup(vpath);
     sl_bytes_clear(out);
     if (!e || e->is_dir || e->unsupported) return false;
-    return read_extent(e->extent, e->size, out);
+    if (e->has_fat_data) {
+        sl_bytes_append(out, e->fat_data.data, e->fat_data.size);
+    } else if (!read_extent(e->extent, e->size, out)) {
+        return false;
+    }
+    if (sl_szdd_is_compressed(out->data, out->size)) {
+        SlBytes plain;
+        sl_bytes_init(&plain);
+        bool ok = sl_szdd_decompress(out->data, out->size, &plain);
+        sl_bytes_free(out);
+        *out = plain;
+        return ok;
+    }
+    return true;
 }
 
 bool sl_iso_list(const char *vdir,
@@ -834,7 +943,7 @@ bool sl_iso_list(const char *vdir,
                  void *ctx) {
     SlString norm;
     bool exists = false;
-    if (!g_iso.file || !sl_iso_is_virtual(vdir)) return false;
+    if (!sl_iso_mounted() || !sl_iso_is_virtual(vdir)) return false;
     sl_string_init(&norm);
     if (!normalize(vdir, &norm)) {
         sl_string_free(&norm);
@@ -869,4 +978,232 @@ bool sl_iso_list(const char *vdir,
     }
     sl_string_free(&norm);
     return exists;
+}
+
+/* ---- FAT12/16 floppy images (session 22) -------------------- */
+bool sl_fat_path_is_image(const char *path) {
+    return path != NULL &&
+           (has_ext_ci(path, ".img") || has_ext_ci(path, ".ima"));
+}
+static uint16_t fat_le16(const uint8_t *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+typedef struct {
+    const uint8_t *img;
+    size_t img_size;
+    uint32_t bps, spc, fat_off, root_off, root_bytes, data_off;
+    uint32_t clusters;
+    bool fat12;
+} FatVol;
+static uint32_t fat_next(const FatVol *v, uint32_t cl) {
+    if (v->fat12) {
+        size_t off = v->fat_off + cl + cl / 2;
+        if (off + 2 > v->img_size) return 0xFFF;
+        uint16_t w = fat_le16(v->img + off);
+        return (cl & 1) ? (w >> 4) : (w & 0xFFF);
+    }
+    size_t off = v->fat_off + cl * 2;
+    if (off + 2 > v->img_size) return 0xFFFF;
+    return fat_le16(v->img + off);
+}
+static bool fat_read_chain(const FatVol *v, uint32_t cl,
+                           uint32_t size, SlBytes *out) {
+    uint32_t eoc = v->fat12 ? 0xFF8 : 0xFFF8;
+    size_t want = size;
+    uint32_t guard = 0;
+    sl_bytes_clear(out);
+    if (size > ISO_MAX_FILE_BYTES) return false;
+    while (want > 0) {
+        size_t off, chunk;
+        if (cl < 2 || cl >= v->clusters + 2 || cl >= eoc)
+            return false;
+        if (++guard > v->clusters + 2) return false;
+        off = v->data_off + (size_t)(cl - 2) * v->spc * v->bps;
+        chunk = (size_t)v->spc * v->bps;
+        if (chunk > want) chunk = want;
+        if (off + chunk > v->img_size) return false;
+        sl_bytes_append(out, v->img + off, chunk);
+        want -= chunk;
+        if (want > 0) cl = fat_next(v, cl);
+    }
+    return true;
+}
+static bool fat_walk(const FatVol *v, const uint8_t *dir,
+                     size_t dir_bytes, const char *prefix,
+                     int depth) {
+    if (depth > 8) return false;
+    for (size_t i = 0; i + 32 <= dir_bytes; i += 32) {
+        const uint8_t *e = dir + i;
+        char name[16];
+        size_t n = 0;
+        SlString child;
+        uint8_t attr;
+        uint32_t cl, size;
+        if (e[0] == 0x00) break;
+        if (e[0] == 0xE5) continue;
+        attr = e[11];
+        if (attr == 0x0F || (attr & 0x08)) continue; /* LFN/label */
+        for (int k = 0; k < 8 && e[k] != ' '; k++)
+            name[n++] = (char)e[k];
+        if (e[8] != ' ') {
+            name[n++] = '.';
+            for (int k = 8; k < 11 && e[k] != ' '; k++)
+                name[n++] = (char)e[k];
+        }
+        name[n] = 0;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+            continue;
+        sl_string_init(&child);
+        sl_string_assign(&child, prefix);
+        if (child.size > 1) sl_string_push(&child, '/');
+        sl_string_append(&child, name);
+        cl = fat_le16(e + 26);
+        size = le32(e + 28);
+        if (attr & 0x10) {
+            SlBytes sub;
+            sl_bytes_init(&sub);
+            entry_add(sl_string_cstr(&child), true, false, 0, 0);
+            if (fat_read_chain(v, cl,
+                               v->spc * v->bps * 64, &sub) ||
+                sub.size > 0) {
+                /* Directory size field is 0; read whole chain
+                 * by asking for a large size and tolerating
+                 * the short final cluster via sub.size. */
+                fat_walk(v, sub.data, sub.size,
+                         sl_string_cstr(&child), depth + 1);
+            }
+            sl_bytes_free(&sub);
+        } else {
+            if (entry_add(sl_string_cstr(&child), false, false, 0,
+                          size) == 1) {
+                size_t idx =
+                    entry_find(sl_string_cstr(&child));
+                SlBytes content;
+                sl_bytes_init(&content);
+                if (fat_read_chain(v, cl, size, &content)) {
+                    g_iso.entries[idx].fat_data = content;
+                    g_iso.entries[idx].has_fat_data = true;
+                } else {
+                    sl_bytes_free(&content);
+                    g_iso.entries[idx].unsupported = true;
+                }
+            }
+        }
+        sl_string_free(&child);
+    }
+    return true;
+}
+static bool fat_mount_one(const char *path, SlString *error) {
+    SlBytes img;
+    FatVol v;
+    uint32_t total, fat_size;
+    sl_bytes_init(&img);
+    if (!sl_read_file(path, &img) || img.size < 512) {
+        sl_bytes_free(&img);
+        return iso_fail2(error, "cannot read floppy image: ", path);
+    }
+    memset(&v, 0, sizeof v);
+    v.img = img.data;
+    v.img_size = img.size;
+    v.bps = fat_le16(img.data + 11);
+    v.spc = img.data[13];
+    {
+        uint32_t reserved = fat_le16(img.data + 14);
+        uint32_t nfats = img.data[16];
+        uint32_t root_entries = fat_le16(img.data + 17);
+        total = fat_le16(img.data + 19);
+        if (total == 0) total = le32(img.data + 32);
+        fat_size = fat_le16(img.data + 22);
+        if ((v.bps != 512 && v.bps != 1024 && v.bps != 2048) ||
+            v.spc == 0 || (v.spc & (v.spc - 1)) != 0 ||
+            reserved == 0 || nfats == 0 || root_entries == 0 ||
+            fat_size == 0 || total == 0 ||
+            (uint64_t)total * v.bps > img.size + v.bps) {
+            sl_bytes_free(&img);
+            return iso_fail2(error, "not a FAT12/16 floppy image: ",
+                             path);
+        }
+        v.fat_off = reserved * v.bps;
+        v.root_off = v.fat_off + nfats * fat_size * v.bps;
+        v.root_bytes = root_entries * 32;
+        v.data_off = v.root_off + v.root_bytes;
+        if (v.data_off >= img.size) {
+            sl_bytes_free(&img);
+            return iso_fail2(error, "floppy image truncated: ",
+                             path);
+        }
+        v.clusters =
+            (total * v.bps - v.data_off) / (v.spc * v.bps);
+        v.fat12 = v.clusters < 4085;
+    }
+    entry_add("/", true, false, 0, 0);
+    fat_walk(&v, img.data + v.root_off,
+             v.root_bytes <= img.size - v.root_off
+                 ? v.root_bytes
+                 : img.size - v.root_off,
+             "/", 0);
+    sl_bytes_free(&img);
+    return true;
+}
+typedef struct {
+    SlString *names;
+    size_t size, cap;
+} FatNameVec;
+static void fat_collect_cb(const char *name, bool is_dir,
+                           void *ctx_) {
+    FatNameVec *v = (FatNameVec *)ctx_;
+    if (is_dir || !sl_fat_path_is_image(name)) return;
+    if (v->size == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 8;
+        v->names = (SlString *)sl_realloc(v->names,
+                                          v->cap * sizeof *v->names);
+    }
+    sl_string_init(&v->names[v->size]);
+    sl_string_assign(&v->names[v->size], name);
+    v->size++;
+}
+bool sl_fat_mount(const char *path, SlString *error) {
+    sl_iso_unmount();
+    if (path == NULL)
+        return iso_fail(error, "no floppy image path given");
+    if (sl_path_is_dir(path)) {
+        FatNameVec v;
+        bool ok = false;
+        memset(&v, 0, sizeof v);
+        sl_list_dir(path, fat_collect_cb, &v);
+        for (size_t i = 1; i < v.size; i++) {
+            size_t j = i;
+            while (j > 0 &&
+                   strcmp(sl_string_cstr(&v.names[j - 1]),
+                          sl_string_cstr(&v.names[j])) > 0) {
+                SlString tmp = v.names[j - 1];
+                v.names[j - 1] = v.names[j];
+                v.names[j] = tmp;
+                j--;
+            }
+        }
+        for (size_t i = 0; i < v.size; i++) {
+            SlString full;
+            sl_string_init(&full);
+            sl_join_entry(path, sl_string_cstr(&v.names[i]), &full);
+            if (fat_mount_one(sl_string_cstr(&full), error))
+                ok = true;
+            sl_string_free(&full);
+        }
+        for (size_t i = 0; i < v.size; i++)
+            sl_string_free(&v.names[i]);
+        free(v.names);
+        if (!ok) {
+            sl_iso_unmount();
+            if (error && sl_string_empty(error))
+                iso_fail(error,
+                         "no .img/.ima floppy images in folder");
+        }
+        return ok;
+    }
+    if (!fat_mount_one(path, error)) {
+        sl_iso_unmount();
+        return false;
+    }
+    return true;
 }

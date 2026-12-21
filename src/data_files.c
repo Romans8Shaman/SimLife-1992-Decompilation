@@ -943,6 +943,12 @@ static bool recompute_lif_tail_inner(LifFile *f,
 
     // MacBinary header + padding.
     if (options->original_windows) {
+        /* Session 22 interchange audit: species colours were
+         * remapped with the base header's colour flag
+         * (build_species), so the emitted header must carry that
+         * same flag or the original loader applies the wrong
+         * palette interpretation. Default to the base flag, not 0. */
+        const uint8_t base_color_flag = f->header.color_flag;
         memset(f->header.raw, 0, sizeof f->header.raw);
         const SlString *name_src = options->mac_name.has
                                        ? &options->mac_name.value
@@ -956,8 +962,9 @@ static bool recompute_lif_tail_inner(LifFile *f,
         memcpy(f->header.raw + 2, name, len);
         memcpy(f->header.raw + 65, "SLZO", 4);
         memcpy(f->header.raw + 69, "SMLS", 4);
-        f->header.raw[74] =
-            options->color_flag.has ? options->color_flag.value : 0;
+        f->header.raw[74] = options->color_flag.has
+                                ? options->color_flag.value
+                                : base_color_flag;
         put_be32(f->header.raw + 83,
                  (uint32_t)(fork_len));
         put_be32(f->header.raw + 87, 0);
@@ -978,8 +985,14 @@ static bool recompute_lif_tail_inner(LifFile *f,
         put_be32(f->header.raw + 83,
                  (uint32_t)(fork_len));
         f->header.data_fork_len = (uint32_t)(fork_len);
-        if (options->mac_name.has) {
-            const SlString *name = &options->mac_name.value;
+        /* Session 22: original loader prefers MacBinary name over
+         * Bio name (7:0x5adc) and original saver writes title to
+         * both; a preserve-mode rename must sync both or the
+         * original shows (and re-saves) the old name. */
+        if (options->mac_name.has || options->world_name.has) {
+            const SlString *name = options->mac_name.has
+                                       ? &options->mac_name.value
+                                       : &options->world_name.value;
             const size_t len = name->size < 63 ? name->size : 63;
             memset(f->header.raw + 1, 0, 64);
             f->header.raw[1] = (uint8_t)len;

@@ -236,9 +236,9 @@ typedef struct {
     // the original copies strlen unbounded).  Unset: preserve the
     // existing name field (preserve mode) / empty (original mode).
     struct { bool has; SlString value; } world_name;
-    // MacBinary name (+1 Pascal, capped 63).  Unset: preserve
-    // (preserve mode) / world_name (original mode, as the original
-    // writes _gWorldNameStr into both).
+    // MacBinary name (+1 Pascal, capped 63).  Unset: world_name
+    // if set (session 22: original loader prefers Mac name;
+    // rename must sync both), else preserve (preserve mode).
     struct { bool has; SlString value; } mac_name;
     // Mac-epoch timestamp for chunk +12 and MacBinary dates.
     // Unset: preserve chunk timestamp and header dates (preserve
@@ -246,8 +246,9 @@ typedef struct {
     // unix_time + 2082844800 (Mac epoch offset).
     struct { bool has; uint32_t value; } timestamp;
     // MacBinary colour flag (+74).  Unset: preserve header byte
-    // (preserve mode) / 0 (original mode; the original writes a
-    // runtime byte, _egargb+6).
+    // (preserve mode) / base header flag (original mode;
+    // session 22: records are remapped with the base flag, so
+    // the header must carry it or colours shift in original).
     struct { bool has; uint8_t value; } color_flag;
 } LifSaveOptions;
 void LifSaveOptions_init(LifSaveOptions *self);

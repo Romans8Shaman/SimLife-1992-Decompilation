@@ -390,7 +390,16 @@ static inline bool sl_read_file(const char *path, SlBytes *out) {
     }
     if (ferror(f) != 0) ok = false;
     fclose(f);
-    if (!ok) sl_bytes_clear(out);
+    if (!ok) { sl_bytes_clear(out); return false; }
+    /* SZDD installer payloads decompress transparently, so an
+     * extracted installer directory works like the disc image. */
+    if (sl_szdd_is_compressed(out->data, out->size)) {
+        SlBytes plain;
+        sl_bytes_init(&plain);
+        ok = sl_szdd_decompress(out->data, out->size, &plain);
+        sl_bytes_free(out);
+        *out = plain;
+    }
     return ok;
 }
 /* ASCII case-insensitive equality (DOS filenames are ASCII). */
@@ -433,6 +442,11 @@ static inline void sl_iso_join_cb(const char *entry, bool is_dir,
                 strcmp(entry, sl_string_cstr(&ctx->best)) < 0)) {
         sl_string_assign(&ctx->best, entry);
         ctx->found = true;
+    } else if (!ctx->found && entry[0] == '_' && ctx->name[0] &&
+               sl_ascii_ieq(entry + 1, ctx->name + 1)) {
+        /* SZDD installer naming (_INGALF.DAT). */
+        sl_string_assign(&ctx->best, entry);
+        ctx->found = true;
     }
 }
 static inline bool sl_join_ci_iso(const char *dir, const char *name,
@@ -450,6 +464,12 @@ static inline bool sl_join_ci_iso(const char *dir, const char *name,
                      ctx.found ? sl_string_cstr(&ctx.best) : name);
     sl_string_free(&ctx.best);
     return ctx.found;
+}
+/* SZDD installer naming match: _INGALF.DAT for WINGALF.DAT. */
+static inline bool sl_szdd_name_match(const char *entry,
+                                      const char *name) {
+    return entry[0] == '_' && name[0] != 0 &&
+           sl_ascii_ieq(entry + 1, name + 1);
 }
 static inline bool sl_join_ci(const char *dir, const char *name,
                               SlString *out) {
@@ -495,6 +515,11 @@ static inline bool sl_join_ci(const char *dir, const char *name,
                             sl_string_cstr(&best)) < 0)) {
                     sl_string_assign(&best, sl_string_cstr(&entry));
                     found = true;
+                } else if (!found &&
+                           sl_szdd_name_match(
+                               sl_string_cstr(&entry), name)) {
+                    sl_string_assign(&best, sl_string_cstr(&entry));
+                    found = true;
                 }
                 sl_string_free(&entry);
             } while (_wfindnext(h, &fd) == 0);
@@ -517,6 +542,10 @@ static inline bool sl_join_ci(const char *dir, const char *name,
                      strcmp(e->d_name, sl_string_cstr(&best)) < 0)) {
                     sl_string_assign(&best, e->d_name);
                     found = true;
+                } else if (!found &&
+                           sl_szdd_name_match(e->d_name, name)) {
+                    sl_string_assign(&best, e->d_name);
+                    found = true;
                 }
             }
             closedir(d);
@@ -533,6 +562,240 @@ static inline bool sl_join_ci(const char *dir, const char *name,
     sl_string_free(&best);
     return found;
 }
+
+/* ---- Game-root auto-detection (session 22, any Windows pressing)
+ * A game root is a directory holding WINGALF.DAT (or the SZDD
+ * _INGALF.DAT), SIMLIFEW.EXE/_IMLIFEW.EXE, and/or .LIF worlds
+ * (directly or in GAMES/).  sl_find_game_root searches downward
+ * (BFS, depth <= 4, <= 1024 dirs) from a real or virtual (disc
+ * image / floppy) directory, so nested/flat/installer layouts
+ * all resolve with zero manual extraction.  Best score wins;
+ * ties break shallowest, then lexicographic, for determinism. */
+typedef void (*SlDirEntryCb)(const char *name, bool is_dir,
+                             void *ctx);
+static inline bool sl_list_dir(const char *dir, SlDirEntryCb cb,
+                               void *ctx) {
+    if (sl_iso_is_virtual(dir)) return sl_iso_list(dir, cb, ctx);
+#ifdef _WIN32
+    {
+        SlString pattern;
+        struct _wfinddata_t fd;
+        intptr_t h;
+        wchar_t *wpattern;
+        bool any = false;
+        sl_string_init(&pattern);
+        sl_string_assign(&pattern, dir);
+        sl_string_append(&pattern, "/*");
+        wpattern = sl_utf8_to_wide(sl_string_cstr(&pattern));
+        sl_string_free(&pattern);
+        h = wpattern ? _wfindfirst(wpattern, &fd) : -1;
+        free(wpattern);
+        if (h == -1) return false;
+        do {
+            SlString entry;
+            sl_string_init(&entry);
+            if (sl_wide_to_utf8(fd.name, &entry) &&
+                strcmp(sl_string_cstr(&entry), ".") != 0 &&
+                strcmp(sl_string_cstr(&entry), "..") != 0) {
+                cb(sl_string_cstr(&entry),
+                   (fd.attrib & _A_SUBDIR) != 0, ctx);
+                any = true;
+            }
+            sl_string_free(&entry);
+        } while (_wfindnext(h, &fd) == 0);
+        _findclose(h);
+        return any;
+    }
+#else
+    {
+        DIR *d = opendir(dir);
+        struct dirent *e;
+        if (!d) return false;
+        while ((e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, ".") == 0 ||
+                strcmp(e->d_name, "..") == 0)
+                continue;
+            SlString full;
+            sl_string_init(&full);
+            sl_string_assign(&full, dir);
+            if (full.size && full.data[full.size - 1] != '/')
+                sl_string_push(&full, '/');
+            sl_string_append(&full, e->d_name);
+            cb(e->d_name, sl_path_is_dir(sl_string_cstr(&full)),
+               ctx);
+            sl_string_free(&full);
+        }
+        closedir(d);
+        return true;
+    }
+#endif
+}
+static inline bool sl_name_has_ext_ci(const char *name,
+                                      const char *ext) {
+    size_t n = strlen(name), e = strlen(ext);
+    return n > e && sl_ascii_ieq(name + n - e, ext);
+}
+typedef struct {
+    int score;
+    bool has_games_dir;
+} SlRootScoreCtx;
+static inline void sl_root_score_cb(const char *name, bool is_dir,
+                                    void *ctx_) {
+    SlRootScoreCtx *ctx = (SlRootScoreCtx *)ctx_;
+    if (is_dir) {
+        if (sl_ascii_ieq(name, "GAMES")) ctx->has_games_dir = true;
+        return;
+    }
+    if (sl_ascii_ieq(name, "WINGALF.DAT") ||
+        sl_ascii_ieq(name, "_INGALF.DAT"))
+        ctx->score += 4;
+    else if (sl_ascii_ieq(name, "WINGALF.NDX") ||
+             sl_ascii_ieq(name, "_INGALF.NDX"))
+        ctx->score += 2;
+    else if (sl_ascii_ieq(name, "SIMLIFEW.EXE") ||
+             sl_ascii_ieq(name, "_IMLIFEW.EXE"))
+        ctx->score += 2;
+    else if (sl_name_has_ext_ci(name, ".LIF"))
+        ctx->score += 1;
+}
+static inline int sl_game_root_score(const char *dir) {
+    SlRootScoreCtx ctx;
+    ctx.score = 0;
+    ctx.has_games_dir = false;
+    if (!sl_list_dir(dir, sl_root_score_cb, &ctx)) return -1;
+    if (ctx.has_games_dir) {
+        SlString games;
+        SlRootScoreCtx sub;
+        sl_string_init(&games);
+        sl_join_ci(dir, "GAMES", &games);
+        sub.score = 0;
+        sub.has_games_dir = false;
+        if (sl_list_dir(sl_string_cstr(&games), sl_root_score_cb,
+                        &sub) &&
+            sub.score > 0)
+            ctx.score += 2;
+        sl_string_free(&games);
+    }
+    return ctx.score;
+}
+typedef struct {
+    SlString *names;
+    bool *is_dirs;
+    size_t size, cap;
+} SlEntryVec;
+static inline void sl_entry_vec_cb(const char *name, bool is_dir,
+                                   void *ctx_) {
+    SlEntryVec *v = (SlEntryVec *)ctx_;
+    if (v->size == v->cap) {
+        v->cap = v->cap ? v->cap * 2 : 16;
+        v->names = (SlString *)sl_realloc(
+            v->names, v->cap * sizeof *v->names);
+        v->is_dirs =
+            (bool *)sl_realloc(v->is_dirs, v->cap * sizeof *v->is_dirs);
+    }
+    sl_string_init(&v->names[v->size]);
+    sl_string_assign(&v->names[v->size], name);
+    v->is_dirs[v->size] = is_dir;
+    v->size++;
+}
+static inline void sl_entry_vec_free(SlEntryVec *v) {
+    for (size_t i = 0; i < v->size; i++) sl_string_free(&v->names[i]);
+    free(v->names);
+    free(v->is_dirs);
+    v->names = NULL;
+    v->is_dirs = NULL;
+    v->size = v->cap = 0;
+}
+/* Join dir + entry name (entry as listed). */
+static inline void sl_join_entry(const char *dir, const char *name,
+                                 SlString *out) {
+    sl_string_assign(out, dir);
+    if (out->size && out->data[out->size - 1] != '/' &&
+        out->data[out->size - 1] != '\\')
+        sl_string_push(out, '/');
+    sl_string_append(out, name);
+}
+static inline bool sl_find_game_root(const char *start,
+                                     SlString *out) {
+    /* BFS queue of (path, depth). */
+    SlString *queue = NULL;
+    int *depths = NULL;
+    size_t qsize = 0, qcap = 0, qhead = 0;
+    int best_score = 0, best_depth = 99;
+    bool found = false;
+    sl_string_clear(out);
+    if (!sl_path_is_dir(start)) return false;
+#define SL_ROOT_PUSH(p, d)                                              \
+    do {                                                                \
+        if (qsize == qcap) {                                            \
+            qcap = qcap ? qcap * 2 : 32;                                \
+            queue = (SlString *)sl_realloc(queue,                       \
+                                           qcap * sizeof *queue);       \
+            depths = (int *)sl_realloc(depths, qcap * sizeof *depths);  \
+        }                                                               \
+        sl_string_init(&queue[qsize]);                                  \
+        sl_string_assign(&queue[qsize], (p));                           \
+        depths[qsize] = (d);                                            \
+        qsize++;                                                        \
+    } while (0)
+    SL_ROOT_PUSH(start, 0);
+    while (qhead < qsize && qhead < 1024) {
+        const char *dir = sl_string_cstr(&queue[qhead]);
+        int depth = depths[qhead];
+        int score = sl_game_root_score(dir);
+        if (score > 0 &&
+            (score > best_score ||
+             (score == best_score && depth < best_depth) ||
+             (score == best_score && depth == best_depth &&
+              strcmp(dir, sl_string_cstr(out)) < 0))) {
+            best_score = score;
+            best_depth = depth;
+            sl_string_assign(out, dir);
+            found = true;
+        }
+        if (depth < 4) {
+            SlEntryVec entries;
+            memset(&entries, 0, sizeof entries);
+            if (sl_list_dir(dir, sl_entry_vec_cb, &entries)) {
+                /* Deterministic order: simple insertion sort. */
+                for (size_t i = 1; i < entries.size; i++) {
+                    size_t j = i;
+                    while (j > 0 &&
+                           strcmp(sl_string_cstr(
+                                      &entries.names[j - 1]),
+                                  sl_string_cstr(
+                                      &entries.names[j])) > 0) {
+                        SlString tmp = entries.names[j - 1];
+                        bool td = entries.is_dirs[j - 1];
+                        entries.names[j - 1] = entries.names[j];
+                        entries.is_dirs[j - 1] = entries.is_dirs[j];
+                        entries.names[j] = tmp;
+                        entries.is_dirs[j] = td;
+                        j--;
+                    }
+                }
+                for (size_t i = 0; i < entries.size; i++) {
+                    if (!entries.is_dirs[i]) continue;
+                    SlString child;
+                    sl_string_init(&child);
+                    sl_join_entry(dir,
+                                  sl_string_cstr(&entries.names[i]),
+                                  &child);
+                    SL_ROOT_PUSH(sl_string_cstr(&child), depth + 1);
+                    sl_string_free(&child);
+                }
+            }
+            sl_entry_vec_free(&entries);
+        }
+        qhead++;
+    }
+#undef SL_ROOT_PUSH
+    for (size_t i = 0; i < qsize; i++) sl_string_free(&queue[i]);
+    free(queue);
+    free(depths);
+    return found;
+}
+
 /* Write via a temp file in the same directory + rename, so a
  * short write / disk-full / killed process cannot truncate or
  * corrupt an existing file at path (hunt 5: the save path used

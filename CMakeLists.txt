@@ -679,4 +679,23 @@ if(BUILD_TESTING)
     add_test(NAME session21_sweep5_test COMMAND session21_sweep5_test)
   endif()
   set_tests_properties(session21_sweep5_test PROPERTIES TIMEOUT 300)
+  add_executable(session22_save_interchange_test
+      tests/session22_save_interchange_test.c)
+  target_link_libraries(session22_save_interchange_test
+      PRIVATE simlife_core)
+  simlife_warnings(session22_save_interchange_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session22_save_interchange_test
+             COMMAND session22_save_interchange_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session22_save_interchange_test
+             COMMAND session22_save_interchange_test)
+  endif()
+  set_tests_properties(session22_save_interchange_test
+      PROPERTIES TIMEOUT 300)
+  add_executable(session22_szdd_test tests/session22_szdd_test.c)
+  target_link_libraries(session22_szdd_test PRIVATE simlife_core)
+  simlife_warnings(session22_szdd_test)
+  add_test(NAME session22_szdd_test COMMAND session22_szdd_test)
+  set_tests_properties(session22_szdd_test PROPERTIES TIMEOUT 60)
 endif()

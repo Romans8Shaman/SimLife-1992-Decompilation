@@ -831,8 +831,23 @@ static bool find_first_lif(const char *dir, SlString *out_path) {
     }
 #endif
     if (found.size > 0) {
+        /* Prefer BREMSBIZ (the shipped default world; on the
+         * SZDD installer disc it is _REMSBIZ.LIF and plain
+         * sorting would pick _ALMONRU instead). */
+        size_t pick = 0;
+        bool have_pick = false;
         qsort(found.data, found.size, sizeof *found.data, cmp_slstring);
-        path_join_str(out_path, dir, sl_string_cstr(&found.data[0]));
+        for (i = 0; i < found.size; ++i) {
+            const char *n = sl_string_cstr(&found.data[i]);
+            if (sl_ascii_ieq(n, "BREMSBIZ.LIF") ||
+                (n[0] == '_' && sl_ascii_ieq(n + 1, "REMSBIZ.LIF"))) {
+                pick = i;
+                have_pick = true;
+                break;
+            }
+        }
+        (void)have_pick;
+        path_join_str(out_path, dir, sl_string_cstr(&found.data[pick]));
         ok = true;
     }
     for (i = 0; i < found.size; ++i) sl_string_free(&found.data[i]);
@@ -1112,6 +1127,20 @@ bool load_world(const char *path, World *out, SlString *error,
     SlBytes data;
     SlString lif_path;
     bool load_wingalf = !options || options->load_wingalf;
+    if (path_is_regular_file(path) &&
+        (sl_name_has_ext_ci(path, ".EXE") ||
+         strstr(path, "_IMLIFEW") != NULL)) {
+        /* --data SIMLIFEW.EXE (or drag-dropped exe): the game
+         * root is its directory. */
+        SlString parent;
+        bool ok;
+        sl_string_init(&parent);
+        sl_parent_dir(path, &parent);
+        if (sl_string_empty(&parent)) sl_string_assign(&parent, ".");
+        ok = load_world(sl_string_cstr(&parent), out, error, options);
+        sl_string_free(&parent);
+        return ok;
+    }
     if (path_is_regular_file(path)) {
         sl_bytes_init(&data);
         if (!read_file_bytes(path, &data, error)) {
@@ -1131,16 +1160,25 @@ bool load_world(const char *path, World *out, SlString *error,
             error, "path is neither a .LIF file nor a data directory: ",
             path, NULL);
 
+    /* Auto-detect the game root downward (any Windows pressing
+     * layout: nested SIMLIFE/, flat installer root, extracted
+     * folders).  Falls back to the given path. */
+    SlString root;
+    sl_string_init(&root);
+    if (!sl_find_game_root(path, &root))
+        sl_string_assign(&root, path);
     // Find the first .LIF (sorted by filename) in the documented spots.
     sl_string_init(&lif_path);
     {
         SlString dir;
         int di;
         sl_string_init(&dir);
-        for (di = 0; di < 3 && lif_path.size == 0; ++di) {
+        for (di = 0; di < 4 && lif_path.size == 0; ++di) {
             if (di == 0) {
-                sl_string_assign(&dir, path);
+                sl_join_ci(sl_string_cstr(&root), "GAMES", &dir);
             } else if (di == 1) {
+                sl_string_assign(&dir, sl_string_cstr(&root));
+            } else if (di == 2) {
                 sl_join_ci(path, "GAMES", &dir);
             } else {
                 SlString simlife_dir;
@@ -1157,8 +1195,13 @@ bool load_world(const char *path, World *out, SlString *error,
     }
     if (lif_path.size == 0) {
         sl_string_free(&lif_path);
-        return fail_cat(error, "no .LIF file found under data directory: ",
-                        path, NULL);
+        sl_string_free(&root);
+        return fail_cat(
+            error,
+            "no SimLife data found: searched downward from '", path,
+            "' for WINGALF.DAT/SIMLIFEW.EXE/GAMES/*.LIF; point "
+            "--data at the disc image, installed folder, "
+            "SIMLIFEW.EXE, or a .LIF world");
     }
 
     sl_bytes_init(&data);
@@ -1185,12 +1228,14 @@ bool load_world(const char *path, World *out, SlString *error,
         sl_string_init(&grandparent);
         path_parent(&parent, sl_string_cstr(&lif_path));
         path_parent(&grandparent, sl_string_cstr(&parent));
-        for (di = 0; di < 3; ++di) {
+        for (di = 0; di < 4; ++di) {
             WingalfSummary sum;
             bool dat_found, ndx_found;
             if (di == 0) {
-                sl_string_assign(&dir, path);
+                sl_string_assign(&dir, sl_string_cstr(&root));
             } else if (di == 1) {
+                sl_string_assign(&dir, path);
+            } else if (di == 2) {
                 sl_join_ci(path, "SIMLIFE", &dir);
             } else {
                 sl_string_assign(&dir, sl_string_cstr(&grandparent));
@@ -1213,6 +1258,7 @@ bool load_world(const char *path, World *out, SlString *error,
                 sl_string_free(&parent);
                 sl_string_free(&grandparent);
                 sl_string_free(&lif_path);
+                sl_string_free(&root);
                 return false;
             }
             WingalfSummary_init(&sum);
@@ -1224,6 +1270,7 @@ bool load_world(const char *path, World *out, SlString *error,
                 sl_string_free(&parent);
                 sl_string_free(&grandparent);
                 sl_string_free(&lif_path);
+                sl_string_free(&root);
                 return false;
             }
             out->wingalf.has = true;
@@ -1237,6 +1284,7 @@ bool load_world(const char *path, World *out, SlString *error,
         sl_string_free(&grandparent);
     }
     sl_string_free(&lif_path);
+    sl_string_free(&root);
     return true;
 }
 

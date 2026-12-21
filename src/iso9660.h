@@ -42,6 +42,13 @@ bool sl_iso_path_is_image(const char *path);
 bool sl_iso_mount(const char *image_path, SlString *error);
 void sl_iso_unmount(void);
 bool sl_iso_mounted(void);
+/* FAT12/16 floppy images (.img/.ima, session 22): the 1993
+ * Windows 3.1 release shipped on 3x720K floppies.  Mount one
+ * image, or a directory of images merged into one virtual
+ * filesystem (later disks add their files; duplicates keep
+ * the first).  Same sliso:/ namespace, SZDD still applies. */
+bool sl_fat_path_is_image(const char *path);
+bool sl_fat_mount(const char *path, SlString *error);
 /* Stat a virtual path.  False when not mounted / not found. */
 bool sl_iso_stat(const char *vpath, bool *is_dir, uint32_t *size);
 /* Read a whole virtual file into out (cleared first).
@@ -50,6 +57,15 @@ bool sl_iso_read(const char *vpath, SlBytes *out);
 /* List immediate children of a virtual directory: cb(name,
  * is_dir, ctx) per entry, name without path.  False when the
  * directory does not exist. */
+/* Microsoft SZDD installer compression (session 22): the
+ * 1997-08-19 installer disc stores payloads SZDD-compressed
+ * with the first filename letter replaced by '_'. Transparent
+ * decompression on read; lookup falls back to the '_' name.
+ * sl_szdd_decompress: strict, bounded (64 MiB out cap),
+ * false on malformed input with *out cleared. */
+bool sl_szdd_is_compressed(const uint8_t *data, size_t size);
+bool sl_szdd_decompress(const uint8_t *data, size_t size,
+                        SlBytes *out);
 bool sl_iso_list(const char *vdir,
                  void (*cb)(const char *name, bool is_dir,
                             void *ctx),
