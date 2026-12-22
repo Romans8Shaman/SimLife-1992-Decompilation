@@ -707,7 +707,9 @@ static void draw_box(Framebuffer *fb, RectI r) {
 bool MenuUi_draw(MenuUi *self, const MenuBar *bar,
                  const MenuState *state, Framebuffer *fb,
                  DrawContext *ctx) {
-    if (!self->engaged || !bar_ok(bar) || !fb) return false;
+    /* Session 25: the bar is always visible (original main
+     * window); engagement only highlights/opens dropdowns. */
+    if (!bar_ok(bar) || !fb) return false;
     self->surface_w = fb->width;
     self->surface_h = fb->height;
     ResolvedFont font = embedded_font();
@@ -724,8 +726,9 @@ bool MenuUi_draw(MenuUi *self, const MenuBar *bar,
     for (size_t m = 0; m < bar->menus.size; ++m) {
         const int x = MenuUi_title_x(bar, fp, (int)m);
         const int w = MenuUi_title_width(bar, fp, (int)m);
-        const bool hot = (int)m == self->title ||
-                         (int)m == self->open_menu;
+        const bool hot = self->engaged &&
+                         ((int)m == self->title ||
+                          (int)m == self->open_menu);
         if (hot)
             Framebuffer_fill_rect(fb, x, 0, w, MENU_UI_BAR_HEIGHT - 1,
                                   kColHighlight);

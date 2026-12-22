@@ -801,3 +801,17 @@ if(BUILD_TESTING)
   set_tests_properties(session24_readable_test
       PROPERTIES TIMEOUT 60)
 endif()
+
+# Session 25: main-screen visual regressions (always-visible menu
+# bar, composite offset, terrain palette, map-cell bounds).
+if(BUILD_TESTING)
+  add_executable(session25_main_screen_test
+      tests/session25_main_screen_test.c)
+  target_link_libraries(session25_main_screen_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session25_main_screen_test)
+  add_test(NAME session25_main_screen_test
+           COMMAND session25_main_screen_test)
+  set_tests_properties(session25_main_screen_test
+      PROPERTIES TIMEOUT 60)
+endif()

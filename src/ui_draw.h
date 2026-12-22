@@ -461,5 +461,13 @@ void draw_main_screen(Framebuffer *fb, DrawContext *ctx,
                       const WingalfWindows *windows,
                       const MainScreenOptions *opts, DrawStats *stats,
                       HitRectVec *hits);
+/* Session 25: same composite offset by (origin_x, origin_y) so
+ * the menu bar can sit above the dashboard in the main surface.
+ * Does not clear; caller paints the workspace background. */
+void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
+                         const WingalfWindows *windows,
+                         const MainScreenOptions *opts,
+                         DrawStats *stats, HitRectVec *hits,
+                         int origin_x, int origin_y);
 
 #endif /* SIMLIFE_UI_DRAW_H */

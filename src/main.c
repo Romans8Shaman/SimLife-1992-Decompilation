@@ -1654,6 +1654,120 @@ static void main_apply_panel_layout(MainLoop *loop,
         MainLoop_set_panel_origin(loop, ox, oy);
 }
 
+
+/* Session 25: main-window presentation.  The original main
+ * window is menu bar + dashboard ribbon + grey workspace with
+ * the "Map of World" child window (oracle_session7.md); the
+ * port previously presented the bare 512x256 map bitmap, so no
+ * menu/toolbar/status was visible.  Surface is 640x498: menu
+ * (18) + WINGALF authoring composite (640x480, dashboard ribbon
+ * window 3 + map window 1) ; the map bitmap sits inside the map
+ * window body at (118,156) sized 512x256.  Mouse coords sent to
+ * the shim/input handler are translated back by the menu height
+ * so registered WINGALF hit rects stay in authoring coords. */
+enum {
+    kSurfaceW = 640, kSurfaceH = 498, kMenuH = 18,
+    kMapX = 120, kMapY = 168, kMapW = 512, kMapH = 256,
+    kStatusY = 474
+};
+
+static void main_draw_text(Framebuffer *fb, DrawContext *ctx,
+                           int x, int y, const char *text,
+                           uint8_t fg, uint8_t bg) {
+    ResolvedFont font = resolve_font(&ctx->fonts, 1);
+    if (!ResolvedFont_ok(&font)) font = resolve_font(&ctx->fonts, 0);
+    draw_text_clipped(
+        fb, RectI_make(x, y, fb->width - 1, y + 15), x, y,
+        sl_string_view_n(text, strlen(text)),
+        ResolvedFont_ok(&font) ? &font : NULL, fg,
+        sl_optional_u8_some(bg));
+}
+
+static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
+                             const WingalfWindows *windows,
+                             bool have_wingalf, const World *world,
+                             bool have_world) {
+    Framebuffer_clear(fb, 8); /* grey workspace */
+    if (have_wingalf && windows) {
+        MainScreenOptions opts;
+        MainScreenOptions_init(&opts);
+        opts.mode = MainMode_Map;
+        opts.background = 8;
+        if (have_world) {
+            for (size_t i = 0; i < world->animal_records.size &&
+                               i < 32; ++i) {
+                SpeciesSlot slot;
+                SpeciesSlot_init(&slot);
+                sl_string_assign_n(
+                    &slot.name,
+                    sl_string_cstr(&world->animal_records.data[i].name),
+                    world->animal_records.data[i].name.size);
+                slot.present = true;
+                slot.color = species_map_color(
+                                 true,
+                                 world->animal_records.data[i].color,
+                                 world->animal_records.data[i].color_pair,
+                                 true)
+                                 .color_single &
+                             0x0f;
+                SL_VEC_PUSH(opts.species, slot);
+            }
+        }
+        draw_main_screen_at(fb, ctx, windows, &opts, NULL, NULL, 0,
+                            kMenuH);
+        MainScreenOptions_free(&opts);
+        /* Custom-area placeholder (yellow) frame around the map
+         * window body and under the ribbon: paint workspace grey;
+         * the map bitmap covers the body itself. */
+        Framebuffer_fill_rect(fb, 0, 130, kSurfaceW, 1, 8);
+        Framebuffer_fill_rect(fb, kMapX - 2, kMapY - 21, kMapW + 4,
+                              3, 8);
+        Framebuffer_fill_rect(fb, kMapX - 2, kMapY + kMapH,
+                              kMapW + 4, 16, 8);
+        Framebuffer_fill_rect(fb, kMapX - 2, kMapY - 21, 2,
+                              kMapH + 37, 8);
+        Framebuffer_fill_rect(fb, kMapX + kMapW, kMapY - 21, 2,
+                              kMapH + 37, 8);
+    } else {
+        /* No user data: authored fallback chrome with the same
+         * labels/layout (no original art bundled). */
+        Framebuffer_fill_rect(fb, 0, kMenuH, kSurfaceW, 88, 8);
+        Framebuffer_fill_rect(fb, 0, kMenuH + 87, kSurfaceW, 1, 0);
+        main_draw_text(fb, ctx, 12, kMenuH + 8, "TICK  DAY  YEAR",
+                       0, 8);
+        main_draw_text(fb, ctx, 300, kMenuH + 8, "Plant", 5, 8);
+        main_draw_text(fb, ctx, 430, kMenuH + 8,
+                       "Populate   Build World   HELP", 0, 8);
+        main_draw_text(fb, ctx, 180, kMenuH + 44,
+                       "Low -------- High", 0, 8);
+        Framebuffer_fill_rect(fb, kMapX - 2, kMapY - 20, kMapW + 4,
+                              18, 7);
+        main_draw_text(fb, ctx, kMapX + 200, kMapY - 17,
+                       "Map of World", 0, 7);
+        Framebuffer_fill_rect(fb, kMapX - 2, kMapY - 2, kMapW + 4,
+                              kMapH + 4, 7);
+    }
+    /* Status line: year/day and populations, always readable. */
+    Framebuffer_fill_rect(fb, 0, kStatusY, kSurfaceW,
+                          kSurfaceH - kStatusY, 8);
+    Framebuffer_fill_rect(fb, 0, kStatusY, kSurfaceW, 1, 0);
+    char status[160];
+    if (have_world) {
+        snprintf(status, sizeof status,
+                 "Year %d   Day %d   Animals %zu   Plants %zu   "
+                 "Species %zu/%zu",
+                 (int)world->state.gYear, (int)world->state.gDay,
+                 world->animal_members.size,
+                 world->plant_members.size,
+                 world->animal_records.size,
+                 world->plant_records.size);
+    } else {
+        snprintf(status, sizeof status,
+                 "SimLife - no world loaded (use --data)");
+    }
+    main_draw_text(fb, ctx, 10, kStatusY + 5, status, 0, 8);
+}
+
 static void print_world_summary(const World *world) {
     WorldSummary summary;
     SlString text;
@@ -2010,8 +2124,8 @@ static int run(CliOptions *options) {
         result = 1;
         goto cleanup;
     }
-    config.width = width;
-    config.height = height;
+    config.width = kSurfaceW;
+    config.height = kSurfaceH;
     if (!Platform_create_window(platform, &config)) {
         fprintf(stderr,
                 "simlife_port: failed to create window "
@@ -2034,7 +2148,7 @@ static int run(CliOptions *options) {
     const int rows = have_world ? world.rows : height / 8;
     const int cell_w = cols > 0 ? width / cols : 8;
     const int cell_h = rows > 0 ? height / rows : 8;
-    Framebuffer_init(&framebuffer, width, height, 0);
+    Framebuffer_init(&framebuffer, kSurfaceW, kSurfaceH, 8);
     default_palette(&palette);
 
     /* Session 6/7: WINMAIN input handlers behind shim dispatch.
@@ -2210,9 +2324,8 @@ static int run(CliOptions *options) {
     MainLoop_bind_input(&main_loop, &input_handler);
     /* Sweep 3: arrow-cursor clamp surface (framebuffer size;
      * resize stretches presentation, not the surface). */
-    GameInputHandler_set_cursor_surface(&input_handler,
-                                        framebuffer.width,
-                                        framebuffer.height);
+    GameInputHandler_set_cursor_surface(&input_handler, kSurfaceW,
+                                        kSurfaceH - kMenuH);
     if (have_world) {
         input_handler.edit_view.cols = world.cols;
         input_handler.edit_view.rows = world.rows;
@@ -2641,8 +2754,17 @@ static int run(CliOptions *options) {
                         true);
                 if (input_quit) quit = true;
             } else {
+                /* Session 25: shim/input hit rects are in WINGALF
+                 * authoring coords below the menu bar. */
+                PlatformEvent shim_event = event;
+                if (shim_event.type == PlatformEventType_MouseMove ||
+                    shim_event.type == PlatformEventType_MouseDown ||
+                    shim_event.type == PlatformEventType_MouseUp ||
+                    shim_event.type ==
+                        PlatformEventType_MouseDoubleClick)
+                    shim_event.y -= kMenuH;
                 const PlatformTranslatedInput translated =
-                    translate_event(&event, options->backend);
+                    translate_event(&shim_event, options->backend);
                 if (translated.message != 0) {
                     Win16Msg msg;
                     Win16Msg_init(&msg);
@@ -2669,7 +2791,8 @@ static int run(CliOptions *options) {
                             framebuffer.height > 0) {
                             wx = (int)((int64_t)cpos.x * window_w /
                                        framebuffer.width);
-                            wy = (int)((int64_t)cpos.y * window_h /
+                            wy = (int)((int64_t)(cpos.y + kMenuH) *
+                                       window_h /
                                        framebuffer.height);
                         }
                         Platform_warp_cursor(platform, wx, wy);
@@ -2697,7 +2820,8 @@ static int run(CliOptions *options) {
             make_synthetic_grid(cols, rows,
                                 seed + (uint32_t)frames_done,
                                 &synthetic);
-        Framebuffer_clear(&framebuffer, 0);
+        main_draw_chrome(&framebuffer, &draw_ctx, &wingalf_windows,
+                         have_wingalf_ui, &world, have_world);
         if (have_world) {
             /* Real _DrawTheMap path (session 5): pres = cellHi1
              * confirmed session 6 (notes/pres_hypothesis.md). */
@@ -2780,9 +2904,9 @@ static int run(CliOptions *options) {
                 }
             }
             draw_the_map(&view, &modes, world.cols, world.rows, zoom,
-                         Framebuffer_pixels_mutable(&framebuffer),
-                         framebuffer.width, framebuffer.height,
-                         framebuffer.width, NULL);
+                         Framebuffer_pixels_mutable(&framebuffer) +
+                             kMapY * framebuffer.width + kMapX,
+                         kMapW, kMapH, framebuffer.width, NULL);
         } else {
             GridView grid;
             GridView_init(&grid);
@@ -2792,6 +2916,8 @@ static int run(CliOptions *options) {
             grid.cell_count = synthetic.size;
             grid.cell_w = cell_w > 0 ? cell_w : 1;
             grid.cell_h = cell_h > 0 ? cell_h : 1;
+            grid.origin_x = kMapX;
+            grid.origin_y = kMapY;
             draw_grid(&framebuffer, &grid);
         }
         if (MainLoop_active_panel(&main_loop) != MainPanel_None) {
@@ -2824,9 +2950,17 @@ static int run(CliOptions *options) {
         /* Session 15: modal dialog/news over map+panel.  Only
          * when a modal was raised, so the default framebuffer
          * checksum is unchanged. */
-        /* Session 18: menu bar overlay (only while engaged, so
-         * the default framebuffer checksum is unchanged). */
-        MainLoop_draw_menu(&main_loop, &framebuffer, &draw_ctx);
+        /* Session 25: menu bar always visible over chrome. */
+        if (!MainLoop_draw_menu(&main_loop, &framebuffer, &draw_ctx)) {
+            Framebuffer_fill_rect(&framebuffer, 0, 0, kSurfaceW,
+                                  kMenuH, 15);
+            Framebuffer_fill_rect(&framebuffer, 0, kMenuH - 1,
+                                  kSurfaceW, 1, 0);
+            main_draw_text(&framebuffer, &draw_ctx, 8, 2,
+                           "File  Edit  Simulation  Speed  Windows  "
+                           "Disasters",
+                           0, 15);
+        }
         MainLoop_draw_modal_ex(&main_loop, &framebuffer, &draw_ctx);
         MainLoop_draw_help_ex(&main_loop, &framebuffer, &draw_ctx);
         if (!Platform_present(platform, &framebuffer) &&
@@ -2969,7 +3103,8 @@ static int run(CliOptions *options) {
         }
         sl_string_free(&ppm_error);
         printf("simlife_port: wrote %s (%dx%d PPM)\n",
-               sl_string_cstr(&options->dump_ppm_path), width, height);
+               sl_string_cstr(&options->dump_ppm_path), framebuffer.width,
+               framebuffer.height);
     }
     /* Hunt 5: no unconditional result = 0 here; it erased an
      * earlier WAV-write failure. */

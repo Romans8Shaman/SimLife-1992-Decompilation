@@ -1433,6 +1433,14 @@ void draw_main_screen(Framebuffer *fb, DrawContext *ctx,
                       const MainScreenOptions *opts, DrawStats *stats,
                       HitRectVec *hits) {
     Framebuffer_clear(fb, opts->background);
+    draw_main_screen_at(fb, ctx, windows, opts, stats, hits, 0, 0);
+}
+
+void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
+                         const WingalfWindows *windows,
+                         const MainScreenOptions *opts,
+                         DrawStats *stats, HitRectVec *hits,
+                         int origin_x, int origin_y) {
     const int main_idx = opts->mode == MainMode_Map ? 1 : 0;
     const int ribbon_idx = opts->mode == MainMode_Map ? 3 : 4;
     const int strip_obj = opts->mode == MainMode_Map ? 0x24 : 0x28;
@@ -1441,7 +1449,8 @@ void draw_main_screen(Framebuffer *fb, DrawContext *ctx,
     for (int i = 0; i < 2; ++i) {
         const WindowDef *w = WingalfWindows_find(windows, idxs[i]);
         if (!w) continue;
-        draw_window(fb, ctx, w, w->rect[0], w->rect[1], stats, hits);
+        draw_window(fb, ctx, w, origin_x + w->rect[0],
+                    origin_y + w->rect[1], stats, hits);
     }
     const WindowDef *ribbon = WingalfWindows_find(windows, ribbon_idx);
     if (!ribbon) return;
@@ -1456,10 +1465,11 @@ void draw_main_screen(Framebuffer *fb, DrawContext *ctx,
             continue;
         const ObjectDef *o = &ribbon->objects.data[obj_index];
         if (!o->rect_resolved) continue;
-        const RectI r = RectI_make(ribbon->rect[0] + o->client_rect[0],
-                                   ribbon->rect[1] + o->client_rect[1],
-                                   ribbon->rect[0] + o->client_rect[2],
-                                   ribbon->rect[1] + o->client_rect[3]);
+        const RectI r = RectI_make(
+            origin_x + ribbon->rect[0] + o->client_rect[0],
+            origin_y + ribbon->rect[1] + o->client_rect[1],
+            origin_x + ribbon->rect[0] + o->client_rect[2],
+            origin_y + ribbon->rect[1] + o->client_rect[3]);
         if (i == 0) {
             strip_rect = r;
             has_strip = true;

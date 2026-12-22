@@ -232,9 +232,10 @@ static void test_mouse_and_draw(void) {
     Framebuffer_init(&fb, 640, 480, 0);
     Framebuffer_clear(&fb, 0);
     const uint64_t empty = Framebuffer_checksum(&fb);
-    /* Not engaged: draw is a no-op (checksum preserved). */
-    CHECK(!MainLoop_draw_menu(&f.loop, &fb, NULL));
-    CHECK(Framebuffer_checksum(&fb) == empty);
+    /* Session 25: bar always visible, even disengaged. */
+    CHECK(MainLoop_draw_menu(&f.loop, &fb, NULL));
+    CHECK(Framebuffer_checksum(&fb) != empty);
+    Framebuffer_clear(&fb, 0);
     /* Hover over the strip reveals the bar; moving away hides. */
     CHECK(MainLoop_on_menu_mouse(&f.loop, NULL, 0, 10, 5, 640, 480));
     CHECK(MainLoop_menu_engaged(&f.loop));
