@@ -1145,69 +1145,108 @@ int presentation_consume(PresentationConsumer *consumer,
     if (!consumer || !log) return 0;
     int fired = 0;
     int32_t delta;
+    /* Session 27: fire every queued event in order (rings of
+     * 16 in the log); only overflow beyond the ring coalesces. */
     delta = pres_delta(log->disaster_dialogs,
                        consumer->seen.disaster_dialogs) +
             pres_delta(log->general_dialogs,
                        consumer->seen.general_dialogs);
     if (delta > 0) {
-        consumer->dialog_visible = true;
-        consumer->dialog_code = log->last_disaster_dialog;
-        consumer->dialogs_shown += (uint64_t)delta;
-        consumer->coalesced += (uint64_t)(delta - 1);
-        if (hooks && hooks->show_dialog.fn) {
-            hooks->show_dialog.fn(hooks->show_dialog.ctx,
-                                  consumer->dialog_code);
-            ++fired;
+        int32_t d = pres_delta(log->disaster_dialogs,
+                               consumer->seen.disaster_dialogs);
+        int32_t start = log->disaster_dialogs < consumer->seen.disaster_dialogs ? 0 : consumer->seen.disaster_dialogs;
+        if (d > 16) { consumer->coalesced += (uint64_t)(d - 16);
+                      start += d - 16; d = 16; }
+        for (int32_t i = 0; i < d; ++i) {
+            consumer->dialog_visible = true;
+            consumer->dialog_code =
+                log->dialog_queue[(start + i) & 15];
+            ++consumer->dialogs_shown;
+            if (hooks && hooks->show_dialog.fn) {
+                hooks->show_dialog.fn(hooks->show_dialog.ctx,
+                                      consumer->dialog_code);
+                ++fired;
+            }
+        }
+        if (delta > d && d == 0) { /* general dialogs only */
+            consumer->dialog_visible = true;
+            consumer->dialog_code = log->last_disaster_dialog;
+            consumer->dialogs_shown += (uint64_t)delta;
+            if (hooks && hooks->show_dialog.fn) {
+                hooks->show_dialog.fn(hooks->show_dialog.ctx,
+                                      consumer->dialog_code);
+                ++fired;
+            }
         }
     }
     delta = pres_delta(log->disaster_over_news,
                        consumer->seen.disaster_over_news);
     if (delta > 0) {
-        consumer->news_visible = true;
-        consumer->news_index = log->last_news_index;
-        consumer->news_event = log->last_news_event;
-        consumer->news_shown += (uint64_t)delta;
-        consumer->coalesced += (uint64_t)(delta - 1);
-        if (hooks && hooks->show_news.fn) {
-            hooks->show_news.fn(hooks->show_news.ctx,
-                                consumer->news_index,
-                                consumer->news_event);
-            ++fired;
+        int32_t start = log->disaster_over_news < consumer->seen.disaster_over_news ? 0 : consumer->seen.disaster_over_news;
+        int32_t d = delta;
+        if (d > 16) { consumer->coalesced += (uint64_t)(d - 16);
+                      start += d - 16; d = 16; }
+        for (int32_t i = 0; i < d; ++i) {
+            consumer->news_visible = true;
+            consumer->news_index = log->news_queue[(start + i) & 15];
+            consumer->news_event =
+                log->news_event_queue[(start + i) & 15];
+            ++consumer->news_shown;
+            if (hooks && hooks->show_news.fn) {
+                hooks->show_news.fn(hooks->show_news.ctx,
+                                    consumer->news_index,
+                                    consumer->news_event);
+                ++fired;
+            }
         }
     }
     delta = pres_delta(log->songs_begun, consumer->seen.songs_begun);
     if (delta > 0) {
-        consumer->last_song_code = log->last_song;
-        consumer->songs_fired += 1;
-        consumer->coalesced += (uint64_t)(delta - 1);
-        if (hooks && hooks->begin_song.fn) {
-            hooks->begin_song.fn(hooks->begin_song.ctx,
-                                 consumer->last_song_code);
-            ++fired;
+        int32_t start = log->songs_begun < consumer->seen.songs_begun ? 0 : consumer->seen.songs_begun, d = delta;
+        if (d > 16) { consumer->coalesced += (uint64_t)(d - 16);
+                      start += d - 16; d = 16; }
+        for (int32_t i = 0; i < d; ++i) {
+            consumer->last_song_code = log->song_queue[(start + i) & 15];
+            ++consumer->songs_fired;
+            if (hooks && hooks->begin_song.fn) {
+                hooks->begin_song.fn(hooks->begin_song.ctx,
+                                     consumer->last_song_code);
+                ++fired;
+            }
         }
     }
     delta = pres_delta(log->sounds_played,
                        consumer->seen.sounds_played);
     if (delta > 0) {
-        consumer->last_sound_code = log->last_sound;
-        consumer->sounds_fired += 1;
-        consumer->coalesced += (uint64_t)(delta - 1);
-        if (hooks && hooks->play_sound.fn) {
-            hooks->play_sound.fn(hooks->play_sound.ctx,
-                                 consumer->last_sound_code);
-            ++fired;
+        int32_t start = log->sounds_played < consumer->seen.sounds_played ? 0 : consumer->seen.sounds_played, d = delta;
+        if (d > 16) { consumer->coalesced += (uint64_t)(d - 16);
+                      start += d - 16; d = 16; }
+        for (int32_t i = 0; i < d; ++i) {
+            consumer->last_sound_code =
+                log->sound_queue[(start + i) & 15];
+            ++consumer->sounds_fired;
+            if (hooks && hooks->play_sound.fn) {
+                hooks->play_sound.fn(hooks->play_sound.ctx,
+                                     consumer->last_sound_code);
+                ++fired;
+            }
         }
     }
     delta = pres_delta(log->census_window_updates,
                        consumer->seen.census_window_updates);
     if (delta > 0) {
-        consumer->last_census_window = log->last_census_window;
-        consumer->census_updates_fired += 1;
-        consumer->coalesced += (uint64_t)(delta - 1);
-        if (hooks && hooks->census_update.fn) {
-            hooks->census_update.fn(hooks->census_update.ctx,
-                                    consumer->last_census_window);
-            ++fired;
+        int32_t start = log->census_window_updates < consumer->seen.census_window_updates ? 0 : consumer->seen.census_window_updates, d = delta;
+        if (d > 16) { consumer->coalesced += (uint64_t)(d - 16);
+                      start += d - 16; d = 16; }
+        for (int32_t i = 0; i < d; ++i) {
+            consumer->last_census_window =
+                log->census_queue[(start + i) & 15];
+            ++consumer->census_updates_fired;
+            if (hooks && hooks->census_update.fn) {
+                hooks->census_update.fn(hooks->census_update.ctx,
+                                        consumer->last_census_window);
+                ++fired;
+            }
         }
     }
     delta = pres_delta(log->service_songs,
@@ -1342,10 +1381,13 @@ static int draw_modal_body(Framebuffer *fb, RectI box, int top,
     int lines = 0;
     const char *p = body;
     while (*p && top + line_h <= bottom) {
-        /* Skip leading blanks/newlines between lines. */
+        /* Paragraph breaks: \n\n leaves a blank line (was
+         * swallowed by the leading-blank skip). */
+        if (p[0] == '\n' && p[1] == '\n') {
+            p += 2; top += line_h; continue;
+        }
         while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
         if (!*p) break;
-        if (*p == '\n') { ++p; top += line_h; continue; }
         /* Grow the line word by word while it fits. */
         const char *line_start = p;
         const char *line_end = p; /* exclusive, at a word end */

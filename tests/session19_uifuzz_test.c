@@ -361,8 +361,9 @@ static void fx_tick(void *ctx, int ticks) {
     if (f->have_world && ticks > 0) World_run_ticks(&f->world, ticks);
 }
 static void fx_quit(void *ctx) { ++((Fixture *)ctx)->quits; }
-static void fx_save(void *ctx, bool save_as) {
+static bool fx_save(void *ctx, bool save_as) {
     (void)save_as; ++((Fixture *)ctx)->saves;
+    return true;
 }
 static void fx_menu_action(void *ctx, const MenuEvent *ev) {
     (void)ev; ++((Fixture *)ctx)->menu_actions;

@@ -829,3 +829,16 @@ if(BUILD_TESTING)
   set_tests_properties(session26_interface_test
       PROPERTIES TIMEOUT 60)
 endif()
+
+# Session 27: bug-hunt regressions (clusters A-G).
+if(BUILD_TESTING)
+  add_executable(session27_bughunt_test
+      tests/session27_bughunt_test.c)
+  target_link_libraries(session27_bughunt_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session27_bughunt_test)
+  add_test(NAME session27_bughunt_test
+           COMMAND session27_bughunt_test)
+  set_tests_properties(session27_bughunt_test
+      PROPERTIES TIMEOUT 60)
+endif()

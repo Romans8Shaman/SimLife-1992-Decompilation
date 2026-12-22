@@ -3789,6 +3789,128 @@ void World_scramble_extinct_species(World *self) {
      * path, exactly as in the daily-block call. */
 }
 
+/* Session 27: Populate dialog through the proper member model
+ * (owner_add_one: slot alloc/reuse, genome, cell layers, proto
+ * counts, IDs).  placement 0x12 land / 0x13 water / 0x18 any;
+ * grouping 9 = clustered around first placed cell, 10 scattered.
+ * Returns members placed. */
+int World_populate_species(World *self, bool is_animal, int species,
+                           int count, int placement, int grouping) {
+    if (!self || count <= 0 || World_num_cells(self) <= 0) return 0;
+    Proto1012Vec *protos = is_animal ? &self->zoo_protos
+                                     : &self->leaf_protos;
+    if (species < 0 || (size_t)species >= protos->size) return 0;
+    if (count > 400) count = 400;
+    world_reserve_species_storage(self);
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    const int cols = self->cols, rows = self->rows;
+    const uint8_t *lo = World_layer(self, kCellLo)->data;
+    const uint8_t *occ = World_layer(
+        self, is_animal ? kAnimalCell : kPlantCell)->data;
+    int placed = 0, center = -1;
+    for (int tries = 0; placed < count && tries < count * 64 + 256;
+         ++tries) {
+        int cell;
+        if (grouping == 9 && center >= 0) {
+            const int cx = center % cols, cy = center / cols;
+            int x = cx + (int)(SimRng_random(&self->rng) % 11) - 5;
+            int y = cy + (int)(SimRng_random(&self->rng) % 11) - 5;
+            if (x < 0) x = 0;
+            if (x >= cols) x = cols - 1;
+            if (y < 0) y = 0;
+            if (y >= rows) y = rows - 1;
+            cell = y * cols + x;
+        } else {
+            cell = (int)(SimRng_random(&self->rng) %
+                         (uint32_t)World_num_cells(self));
+        }
+        const bool water = (lo[cell] & 0x40) != 0;
+        if (placement == 0x12 && water) continue;
+        if (placement == 0x13 && !water) continue;
+        if (occ[cell] & 0x80) continue; /* occupied: no stacking */
+        if (owner_add_one(&owner, is_animal, (int16_t)species, cell,
+                          cell % cols, cell / cols)) {
+            if (center < 0) center = cell;
+            ++placed;
+        }
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return placed;
+}
+/* Kill up to count live members of a species through
+ * kill_off_orgot_with_cell_stuff.  Returns members killed. */
+int World_kill_species(World *self, bool is_animal, int species,
+                       int count) {
+    if (!self || count <= 0) return 0;
+    Proto1012Vec *protos = is_animal ? &self->zoo_protos
+                                     : &self->leaf_protos;
+    if (species < 0 || (size_t)species >= protos->size) return 0;
+    world_reserve_species_storage(self);
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    uint8_t *proto = protos->data[species].bytes;
+    CellLayers lay;
+    EngineLoopHooks hooks;
+    DailyIoOwner_layers(&owner, &lay);
+    DailyIoOwner_kill_hooks(&owner, &hooks);
+    int killed = 0;
+    size_t n = is_animal ? self->animal_member_species.size
+                         : self->plant_member_species.size;
+    for (size_t i = 0; i < n && killed < count; ++i) {
+        uint16_t sp = is_animal
+            ? self->animal_member_species.data[i]
+            : self->plant_member_species.data[i];
+        if (sp != (uint16_t)species) continue;
+        uint8_t *member = (is_animal ? self->animal_member_model.data
+                                     : self->plant_member_model.data) +
+                          i * 0x26;
+        if (!(member[8] & 1)) continue;
+        int32_t cell = -1;
+        if (is_animal) {
+            uint8_t *inner = self->animal_inner_model.data + i * 58;
+            cell = (inner[0] | (inner[1] << 8)) +
+                   inner[2] * self->cols;
+        } else if (i < self->plant_member_cell.size) {
+            cell = self->plant_member_cell.data[i];
+        }
+        if (cell < 0 || cell >= World_num_cells(self)) continue;
+        kill_off_orgot_with_cell_stuff(
+            &self->loop_state, proto, member, cell, !is_animal,
+            &lay, owner.plant_ptrs, owner.plant_ptrs_size, &hooks,
+            true, true);
+        if (is_animal && (size_t)cell < self->animal_cell_index.size)
+            self->animal_cell_index.data[(size_t)cell] = -1;
+        ++killed;
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return killed;
+}
+/* Build World: size code + gauge fields already written to
+ * SimState by the dialog; scramble extinct species into the
+ * world (full terrain regeneration is unlifted). */
+void World_build_world(World *self, int size_code) {
+    if (!self) return;
+    self->state.gWorldSize = (int16_t)size_code;
+    World_scramble_extinct_species(self);
+}
+size_t World_species_alive(const World *self, bool is_animal,
+                           int species) {
+    size_t n = 0;
+    const U16Vec *sp = is_animal ? &self->animal_member_species
+                                 : &self->plant_member_species;
+    const SlBytes *model = is_animal ? &self->animal_member_model
+                                     : &self->plant_member_model;
+    for (size_t i = 0; i < sp->size; ++i)
+        if (sp->data[i] == (uint16_t)species &&
+            (i + 1) * 0x26 <= model->size &&
+            (model->data[i * 0x26 + 8] & 1))
+            ++n;
+    return n;
+}
+
 
 /* ---- Session 23 item 5: SpeciesLab/BiologyLab operations ---- */
 static uint16_t lab_word(const uint8_t *p, size_t off) {
@@ -4231,6 +4353,53 @@ bool World_save_lif(const World *self, SlBytes *out,
     LifFile_copy(&base, &self->lif_base);
     species_vec_copy(&base.plant_records, &self->plant_records);
     species_vec_copy(&base.animal_records, &self->animal_records);
+    /* Session 27: sync record fields (name/genes/thresholds/
+     * picture) and icons from live protos + tile bank into the
+     * copies being saved; previously icon/rename edits never
+     * reached the file.  proto+0x31 (radiation gauge) has no
+     * file slot in the 40-byte record header (all bytes
+     * assigned), so it remains session-only (documented). */
+    {
+        World *w = (World *)self;
+        for (i = 0; i < base.animal_records.size &&
+                    i < self->zoo_protos.size; ++i) {
+            update_species_record_from_proto(
+                &base.animal_records.data[i],
+                self->zoo_protos.data[i].bytes,
+                self->zoo_proto_inner.size >= (i + 1) * 58
+                    ? self->zoo_proto_inner.data + i * 58 : NULL,
+                world_color_flag(w));
+        }
+        for (i = 0; i < base.plant_records.size &&
+                    i < self->leaf_protos.size; ++i) {
+            update_species_record_from_proto(
+                &base.plant_records.data[i],
+                self->leaf_protos.data[i].bytes, NULL,
+                world_color_flag(w));
+        }
+        /* Icons: sync into live records then re-copy icon bytes
+         * (world_sync_record_icons writes the live record). */
+        for (i = 0; i < base.animal_records.size; ++i) {
+            world_sync_record_icons(w, true, (int16_t)i);
+            if (i < self->animal_records.size &&
+                base.animal_records.data[i].raw.size ==
+                    self->animal_records.data[i].raw.size)
+                memcpy(base.animal_records.data[i].raw.data + 64,
+                       self->animal_records.data[i].raw.data + 64,
+                       base.animal_records.data[i].raw.size - 64);
+            refresh_species_record(&base.animal_records.data[i]);
+        }
+        for (i = 0; i < base.plant_records.size; ++i) {
+            world_sync_record_icons(w, false, (int16_t)i);
+            if (i < self->plant_records.size &&
+                base.plant_records.data[i].raw.size ==
+                    self->plant_records.data[i].raw.size)
+                memcpy(base.plant_records.data[i].raw.data + 40,
+                       self->plant_records.data[i].raw.data + 40,
+                       base.plant_records.data[i].raw.size - 40);
+            refresh_species_record(&base.plant_records.data[i]);
+        }
+    }
     EditedWorldView_init(&view);
     view.rows = self->rows;
     view.cols = self->cols;

@@ -188,7 +188,7 @@ static void test_modal(void) {
         const RectI body = RectI_make(box.left + 8, box.top + 30,
                                       box.right - 8,
                                       buttons[0].top - 8);
-        CHECK(count_color(&fb, body, 0) > 100, "disaster body ink");
+        CHECK(count_color(&fb, body, 0) == 0, "disaster: no body (original)");
         CHECK(count_color(&fb, buttons[0], 0) > 15, "OK label ink");
     }
     Framebuffer_free(&fb);

@@ -585,6 +585,14 @@ typedef struct DailyPresentationLog {
     int32_t census_window_updates;
     int16_t last_census_window;
     int32_t general_dialogs; /* census-alloc failure dialog */
+    /* Session 27: per-event code rings (index counter % 16) so
+     * the consumer fires every event, not only the last. */
+    int16_t dialog_queue[16];
+    int16_t news_queue[16];
+    int16_t news_event_queue[16];
+    int16_t song_queue[16];
+    int16_t sound_queue[16];
+    int16_t census_queue[16];
     bool census_windows_open; /* census_window_open default */
 } DailyPresentationLog;
 static inline void DailyPresentationLog_init(

@@ -668,31 +668,42 @@ static void test_s13_presentation(void) {
     hooks.census_update.fn = pres_rec_census;
     hooks.census_update.ctx = &rec;
     CHECK(presentation_consume(&consumer, &log, &hooks) == 0);
+    /* Session 27: every queued event fires (rings), not only
+     * the last of each kind. */
+    log.dialog_queue[0] = 7;
     log.disaster_dialogs = 1; log.last_disaster_dialog = 7;
+    log.news_queue[0] = 2; log.news_queue[1] = 3;
+    log.news_event_queue[0] = 8; log.news_event_queue[1] = 9;
     log.disaster_over_news = 2; log.last_news_index = 3;
     log.last_news_event = 9;
+    log.song_queue[0] = 6; log.song_queue[1] = 7;
+    log.song_queue[2] = 8;
     log.songs_begun = 3; log.last_song = 8; /* daily WARN */
+    log.sound_queue[0] = -5;
     log.sounds_played = 1; log.last_sound = -5; /* engine birth */
+    log.census_queue[0] = 17; log.census_queue[1] = 18;
+    log.census_queue[2] = 19; log.census_queue[3] = 20;
     log.census_window_updates = 4; log.last_census_window = 20;
     log.service_songs = 11;
-    CHECK(presentation_consume(&consumer, &log, &hooks) == 5);
+    CHECK(presentation_consume(&consumer, &log, &hooks) == 11);
     CHECK(rec.dialogs == 1 && rec.last_dialog == 309);
     CHECK(consumer.dialog_visible && consumer.dialog_code == 7);
     CHECK(consumer.news_visible && consumer.news_index == 3);
-    CHECK(rec.songs == 1 && rec.last_song == 8);
+    CHECK(rec.songs == 3 && rec.last_song == 8);
     CHECK(sound_song_index_for_daily_code(rec.last_song) == 7);
     CHECK(rec.sounds == 1 && 10006 + rec.last_sound == 10001);
-    CHECK(rec.census == 1 && rec.last_census == 20);
-    CHECK(consumer.coalesced == 1 + 2 + 3);
+    CHECK(rec.census == 4 && rec.last_census == 20);
+    CHECK(consumer.coalesced == 0);
     CHECK(consumer.service_noops == 11);
     CHECK(presentation_consume(&consumer, &log, &hooks) == 0);
     presentation_dismiss_dialog(&consumer);
     CHECK(!consumer.dialog_visible);
     /* Counter reset reads as a fresh batch. */
     DailyPresentationLog_init(&log);
+    log.song_queue[0] = 2;
     log.songs_begun = 1; log.last_song = 2;
     CHECK(presentation_consume(&consumer, &log, &hooks) == 1);
-    CHECK(rec.songs == 2 && rec.last_song == 2);
+    CHECK(rec.songs == 4 && rec.last_song == 2);
 }
 
 static void test_s13_disc_layout_and_datalog(const char *dir) {
@@ -1017,7 +1028,7 @@ static void test_s15_modal_dialog_news(void) {
     /* Disaster dialog modal: tick + input blocked, rendering. */
     CHECK(MainLoop_show_disaster_dialog(&f.loop, 7));
     CHECK(MainLoop_modal_open(&f.loop));
-    CHECK(f.loop.modal.bitmap_id == 7);
+    CHECK(f.loop.modal.bitmap_id == 0); /* code 7: no picture */
     CHECK(MainLoop_simulation_stopped(&f.loop));
     /* News queues behind it (sequential in the original). */
     CHECK(MainLoop_show_disaster_over_news(&f.loop, 3, 9));
@@ -1090,6 +1101,7 @@ static void test_s15_modal_dialog_news(void) {
     DailyPresentationLog_init(&log);
     PresentationConsumer consumer;
     PresentationConsumer_init(&consumer);
+    log.dialog_queue[0] = 11;
     log.disaster_dialogs = 1;
     log.last_disaster_dialog = 11;
     PresentationHooks hooks;

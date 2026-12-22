@@ -1492,6 +1492,7 @@ void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
                          const MainScreenOptions *opts,
                          DrawStats *stats, HitRectVec *hits,
                          int origin_x, int origin_y) {
+    if (!fb || !ctx || !windows || !opts) return;
     /* Session 26: live dashboard format values.  Object ids are
      * disc window 3 (map ribbon) / 4 (edit ribbon) format objects:
      * tick/day/year %d, info %s, species name %s, plant/animal %s,

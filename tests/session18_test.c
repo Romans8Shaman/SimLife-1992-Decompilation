@@ -236,9 +236,10 @@ static void test_mouse_and_draw(void) {
     CHECK(MainLoop_draw_menu(&f.loop, &fb, NULL));
     CHECK(Framebuffer_checksum(&fb) != empty);
     Framebuffer_clear(&fb, 0);
-    /* Hover over the strip reveals the bar; moving away hides. */
-    CHECK(MainLoop_on_menu_mouse(&f.loop, NULL, 0, 10, 5, 640, 480));
-    CHECK(MainLoop_menu_engaged(&f.loop));
+    /* Hover highlights only; it must not engage the menu
+     * modal loop (session 27). */
+    CHECK(!MainLoop_on_menu_mouse(&f.loop, NULL, 0, 10, 5, 640, 480));
+    CHECK(!MainLoop_menu_engaged(&f.loop));
     CHECK(MainLoop_draw_menu(&f.loop, &fb, NULL));
     CHECK(Framebuffer_checksum(&fb) != empty);
     CHECK(!MainLoop_on_menu_mouse(&f.loop, NULL, 0, 10, 100, 640,

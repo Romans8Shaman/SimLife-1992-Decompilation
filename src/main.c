@@ -1019,7 +1019,7 @@ static bool load_tiles_early(const CliOptions *options,
 /* Hook context (was the lambdas' captures in run()). */
 typedef struct {
     World *world;
-    const CliOptions *options;
+    CliOptions *options;
     bool have_world;
     bool *input_quit;
     const WingalfRecordVec *wingalf_records;
@@ -1029,6 +1029,9 @@ typedef struct {
     DataLogState *data_log;
     PresentationConsumer *presentation;
     int sim_speed; /* last known, for data-log NOTE on toggle */
+    GameInputHandler *input;
+    bool quit_prompt_done;
+    bool picker_after_prompt;
     uint64_t tile_supplies, tile_readbacks, tile_readback_changes;
 } MainRunContext;
 static void sync_panel_data(MainLoop *loop, World *world);
@@ -1106,6 +1109,7 @@ static bool main_lab_pop_to_proto(void *vctx, bool plant_mode,
                                   int species_index) {
     MainRunContext *ctx = (MainRunContext *)vctx;
     if (!ctx->have_world) return false;
+    if (ctx->loop) MainLoop_lab_flush_gauges(ctx->loop);
     main_supply_tile_bank(ctx);
     return World_population_to_prototype(ctx->world, !plant_mode,
                                          (int16_t)species_index);
@@ -1114,6 +1118,7 @@ static bool main_lab_proto_to_pop(void *vctx, bool plant_mode,
                                   int species_index) {
     MainRunContext *ctx = (MainRunContext *)vctx;
     if (!ctx->have_world) return false;
+    if (ctx->loop) MainLoop_lab_flush_gauges(ctx->loop);
     main_supply_tile_bank(ctx);
     return World_prototype_to_population(ctx->world, !plant_mode,
                                          (int16_t)species_index);
@@ -1255,46 +1260,28 @@ static void hook_dialog_action(void *ctx, int action, int a, int b) {
     World *world = run_ctx->world;
     const bool plant = (b & 0x100) != 0;
     const int species = b & 0xff;
+    const int placement = (b >> 16) & 0xff;
+    const int grouping = (b >> 24) & 0xff;
     if (action == 3) {
-        World_scramble_extinct_species(world);
+        /* Build: gauges/size already written to SimState by the
+         * dialog; scramble extinct species in. */
+        World_build_world(world, a);
         printf("simlife_port: build world (size code %d)\n", a);
         return;
     }
-    MemberRecordVec *members =
-        plant ? &world->plant_members : &world->animal_members;
-    U16Vec *member_species = plant ? &world->plant_member_species
-                                   : &world->animal_member_species;
     if (action == 1) {
-        int placed = 0;
-        for (int i = 0; i < a && i < 400; ++i) {
-            size_t src = members->size;
-            for (size_t j = 0; j < member_species->size; ++j)
-                if (member_species->data[j] == species) {
-                    src = j;
-                    break;
-                }
-            if (src >= members->size) break;
-            MemberRecord copy;
-            MemberRecord_init(&copy);
-            MemberRecord_copy(&copy, &members->data[src]);
-            SL_VEC_PUSH(*members, copy);
-            SL_VEC_PUSH(*member_species, (uint16_t)species);
-            ++placed;
-        }
+        const int placed = World_populate_species(
+            world, !plant, species, a,
+            placement ? placement : 0x18, grouping ? grouping : 10);
         printf("simlife_port: populate placed %d of species %d\n",
                placed, species);
     } else if (action == 2) {
-        int killed = 0;
-        for (size_t j = members->size; j-- > 0 && killed < a;) {
-            if (member_species->data[j] != species) continue;
-            MemberRecord_free(&members->data[j]);
-            SL_VEC_ERASE(*members, j);
-            SL_VEC_ERASE(*member_species, j);
-            ++killed;
-        }
+        const int killed =
+            World_kill_species(world, !plant, species, a);
         printf("simlife_port: populate killed %d of species %d\n",
                killed, species);
     }
+    if (run_ctx->loop) sync_panel_data(run_ctx->loop, world);
 }
 static void hook_beep(void *ctx) {
     MainRunContext *run_ctx = (MainRunContext *)ctx;
@@ -1316,119 +1303,242 @@ static void hook_tick_world(void *ctx, int ticks) {
  * New Scenario were printf-only).  Lists .LIF worlds beside the
  * data; click a name to load, Esc cancels.  Save As writes
  * SAVE.LIF in the current folder (name shown in the box). */
-static int g_picker_mode; /* 0 none 1 open 2 saveas 3 about 4 scenario */
-static char g_picker_names[24][64];
+static int g_picker_mode; /* 0 none 1 open 2 saveas 3 about 4 scenario 5 overwrite-confirm */
+static char g_picker_names[64][64];
+static char g_picker_paths[64][1024];
 static int g_picker_count;
+static int g_picker_scroll;
+static char g_picker_dir[1024];
 static void picker_collect_cb(const char *name, bool is_dir,
                               void *ctx) {
     (void)ctx;
-    if (is_dir || g_picker_count >= 24) return;
+    if (is_dir || g_picker_count >= 64) return;
     if (!sl_name_has_ext_ci(name, ".LIF")) return;
     snprintf(g_picker_names[g_picker_count],
              sizeof g_picker_names[0], "%s", name);
+    if (!sl_path_join(g_picker_paths[g_picker_count],
+                      sizeof g_picker_paths[0], g_picker_dir, name))
+        snprintf(g_picker_paths[g_picker_count],
+                 sizeof g_picker_paths[0], "%s", name);
     ++g_picker_count;
 }
+static bool picker_collect_dir(const char *dir) {
+    snprintf(g_picker_dir, sizeof g_picker_dir, "%s", dir);
+    const int before = g_picker_count;
+    sl_list_dir(dir, picker_collect_cb, NULL);
+    return g_picker_count > before;
+}
 static void picker_open(MainRunContext *run_ctx, int mode) {
+    /* Open/New with a live world: save prompt first (session
+     * 27; was: loaded over unsaved work).  The prompt's
+     * continuation reopens the picker via picker_after_prompt. */
+    if ((mode == 1 || mode == 4) && run_ctx->have_world &&
+        run_ctx->loop && !run_ctx->picker_after_prompt &&
+        !MainLoop_modal_open(run_ctx->loop)) {
+        run_ctx->picker_after_prompt = true;
+        MainLoop_show_save_prompt(
+            run_ctx->loop, MainModalPending_SavePromptNewScenario);
+        return;
+    }
+    run_ctx->picker_after_prompt = false;
     g_picker_mode = mode;
     g_picker_count = 0;
+    g_picker_scroll = 0;
     if (mode == 1 || mode == 4) {
         const char *data =
             sl_string_cstr(&run_ctx->options->data_path);
         char games[1024];
-        if (sl_path_join(games, sizeof games, data, "GAMES"))
-            sl_list_dir(games, picker_collect_cb, NULL);
-        if (g_picker_count == 0)
-            sl_list_dir(data, picker_collect_cb, NULL);
-        if (g_picker_count == 0)
-            sl_list_dir(".", picker_collect_cb, NULL);
+        bool any = false;
+        if (data[0] && sl_path_join(games, sizeof games, data,
+                                    "GAMES"))
+            any = picker_collect_dir(games);
+        if (!any && data[0]) any = picker_collect_dir(data);
+        if (!any) picker_collect_dir(".");
     }
+}
+static void picker_resync(MainRunContext *run_ctx, const char *path) {
+    /* GUI resync after load: tile bank from records, editor
+     * gauges/selection reset, census, edit dims, save path,
+     * sim pointers (fallback -> world state). */
+    World *world = run_ctx->world;
+    if (run_ctx->tile_set) {
+        tile_set_clear_species(run_ctx->tile_set);
+        const uint8_t color_flag =
+            world->has_lif_base ? world->lif_base.header.color_flag
+                                : 0;
+        for (size_t i = 0; i < world->animal_records.size && i < 32;
+             ++i)
+            tile_set_load_species_record(
+                run_ctx->tile_set, &world->animal_records.data[i],
+                (int)i, color_flag);
+        for (size_t i = 0; i < world->plant_records.size && i < 32;
+             ++i)
+            tile_set_load_species_record(
+                run_ctx->tile_set, &world->plant_records.data[i],
+                (int)i, color_flag);
+        main_supply_tile_bank(run_ctx);
+    }
+    if (run_ctx->loop) {
+        run_ctx->loop->sim = &world->state;
+        run_ctx->loop->panel.census_state.sim = &world->state;
+        run_ctx->loop->panel.lab_gauges_loaded = false;
+        run_ctx->loop->panel.lab_editor_loaded = false;
+        run_ctx->loop->panel.bio.species_index =
+            world->animal_records.size ? 0 : -1;
+        run_ctx->loop->panel.bio.plant_mode = false;
+        run_ctx->loop->species_popup_open = false;
+        MainLoop_close_panel(run_ctx->loop);
+        sync_panel_data(run_ctx->loop, world);
+    }
+    if (run_ctx->input) {
+        run_ctx->input->sim = &world->state;
+        run_ctx->input->edit_view.cols = world->cols;
+        run_ctx->input->edit_view.rows = world->rows;
+    }
+    sl_string_assign(&run_ctx->options->save_path, path);
+}
+static bool picker_do_save_as(MainRunContext *run_ctx) {
+    if (!run_ctx->have_world) return false;
+    if (run_ctx->loop) MainLoop_lab_flush_gauges(run_ctx->loop);
+    main_supply_tile_bank(run_ctx);
+    CliOptions opts = *run_ctx->options;
+    sl_string_init(&opts.save_path);
+    sl_string_assign(&opts.save_path, "SAVE.LIF");
+    SlString error;
+    sl_string_init(&error);
+    const bool ok = save_world_lif(run_ctx->world, &opts, &error);
+    if (!ok)
+        fprintf(stderr, "simlife_port: save as failed: %s\n",
+                sl_string_cstr(&error));
+    else
+        sl_string_assign(&run_ctx->options->save_path, "SAVE.LIF");
+    sl_string_free(&error);
+    sl_string_free(&opts.save_path);
+    return ok;
 }
 static bool picker_click(MainRunContext *run_ctx, int x, int y) {
     if (!g_picker_mode) return false;
     const int mode = g_picker_mode;
-    g_picker_mode = 0;
-    if (mode == 3) return true; /* About: any click closes */
+    if (mode == 5) { /* overwrite confirm */
+        g_picker_mode = 0;
+        if (x >= 190 && x < 300 && y >= 260 && y < 300)
+            picker_do_save_as(run_ctx);
+        return true;
+    }
+    if (mode == 3) { g_picker_mode = 0; return true; }
     if (mode == 2) {
-        /* Save As: click anywhere in box confirms SAVE.LIF. */
-        if (x >= 170 && x < 470 && y >= 150 && y < 330 &&
+        g_picker_mode = 0;
+        if (x >= 170 && x < 470 && y >= 150 && y < 350 &&
             run_ctx->have_world) {
-            CliOptions opts = *run_ctx->options;
-            sl_string_init(&opts.save_path);
-            sl_string_assign(&opts.save_path, "SAVE.LIF");
-            SlString error;
-            sl_string_init(&error);
-            if (!save_world_lif(run_ctx->world, &opts, &error))
-                fprintf(stderr, "simlife_port: save as failed: %s\n",
-                        sl_string_cstr(&error));
-            sl_string_free(&error);
-            sl_string_free(&opts.save_path);
+            if (sl_file_exists("SAVE.LIF"))
+                g_picker_mode = 5; /* confirm overwrite */
+            else
+                picker_do_save_as(run_ctx);
         }
         return true;
     }
+    /* Open/scenario: 9 visible rows from scroll offset; title
+     * area and rows past the drawn list are not clickable. */
     const int row = (y - 190) / 16;
-    if (x >= 170 && x < 470 && row >= 0 && row < g_picker_count) {
-        char path[1024];
-        const char *data =
-            sl_string_cstr(&run_ctx->options->data_path);
-        char games[1024];
-        bool ok = false;
-        if (sl_path_join(games, sizeof games, data, "GAMES") &&
-            sl_path_join(path, sizeof path, games,
-                         g_picker_names[row]))
-            ok = true;
-        if (!ok)
-            snprintf(path, sizeof path, "%s", g_picker_names[row]);
-        World fresh;
-        World_init(&fresh);
-        LoadOptions load_options;
-        LoadOptions_init(&load_options);
-        SlString error;
-        sl_string_init(&error);
-        if (load_world(path, &fresh, &error, &load_options)) {
-            World_free(run_ctx->world);
-            World_move(run_ctx->world, &fresh);
-            run_ctx->have_world = true;
-            printf("simlife_port: opened %s\n", path);
-        } else {
-            fprintf(stderr, "simlife_port: open %s failed: %s\n",
-                    path, sl_string_cstr(&error));
-            World_free(&fresh);
-        }
-        sl_string_free(&error);
-        LoadOptions_free(&load_options);
+    if (x < 170 || x >= 470 || y < 190 || row < 0 || row >= 9)
+        return true; /* click elsewhere: stay open */
+    const int idx = g_picker_scroll + row;
+    if (idx >= g_picker_count) return true;
+    g_picker_mode = 0;
+    World fresh;
+    World_init(&fresh);
+    LoadOptions load_options;
+    LoadOptions_init(&load_options);
+    SlString error;
+    sl_string_init(&error);
+    if (load_world(g_picker_paths[idx], &fresh, &error,
+                   &load_options)) {
+        World_free(run_ctx->world);
+        World_move(run_ctx->world, &fresh);
+        run_ctx->have_world = true;
+        picker_resync(run_ctx, g_picker_paths[idx]);
+        printf("simlife_port: opened %s\n", g_picker_paths[idx]);
+    } else {
+        fprintf(stderr, "simlife_port: open %s failed: %s\n",
+                g_picker_paths[idx], sl_string_cstr(&error));
+        World_free(&fresh);
+    }
+    sl_string_free(&error);
+    LoadOptions_free(&load_options);
+    return true;
+}
+static bool picker_key(MainRunContext *run_ctx, int vk) {
+    (void)run_ctx;
+    if (!g_picker_mode) return false;
+    switch (vk) {
+        case 0x1b: g_picker_mode = 0; break; /* Esc */
+        case 0x26: /* Up */
+            if (g_picker_scroll > 0) --g_picker_scroll;
+            break;
+        case 0x28: /* Down */
+            if (g_picker_scroll + 9 < g_picker_count)
+                ++g_picker_scroll;
+            break;
+        case 0x21: /* PgUp */
+            g_picker_scroll -= 9;
+            if (g_picker_scroll < 0) g_picker_scroll = 0;
+            break;
+        case 0x22: /* PgDn */
+            g_picker_scroll += 9;
+            if (g_picker_scroll + 9 > g_picker_count)
+                g_picker_scroll =
+                    g_picker_count > 9 ? g_picker_count - 9 : 0;
+            break;
+        default: break; /* other keys do not close */
     }
     return true;
 }
 
 static void hook_new_scenario(void *ctx) {
-    picker_open((MainRunContext *)ctx, 4);
+    MainRunContext *run_ctx = (MainRunContext *)ctx;
+    run_ctx->picker_after_prompt = true;
+    picker_open(run_ctx, 4);
 }
 static void hook_quit(void *ctx) {
     MainRunContext *run_ctx = (MainRunContext *)ctx;
+    if (run_ctx->have_world && run_ctx->loop &&
+        !run_ctx->quit_prompt_done &&
+        !MainLoop_modal_open(run_ctx->loop)) {
+        run_ctx->quit_prompt_done = true;
+        MainLoop_show_save_prompt(
+            run_ctx->loop, MainModalPending_SavePromptQuit);
+        return;
+    }
     *run_ctx->input_quit = true;
 }
 
-static void hook_save_game(void *ctx, bool save_as) {
+static bool hook_save_game(void *ctx, bool save_as) {
     MainRunContext *run_ctx = (MainRunContext *)ctx;
     if (save_as) {
         picker_open(run_ctx, 2);
-        return;
+        return false; /* not saved yet */
     }
-    if (run_ctx->have_world &&
-        !sl_string_empty(&run_ctx->options->save_path)) {
-        SlString error;
-        sl_string_init(&error);
-        if (!save_world_lif(run_ctx->world, run_ctx->options, &error))
-            fprintf(stderr, "simlife_port: menu save failed: %s\n",
-                    sl_string_cstr(&error));
-        sl_string_free(&error);
-    } else {
-        printf("simlife_port: menu save requested (no "
-               "--save path; hook)\n");
-    }
+    if (!run_ctx->have_world) return false;
+    if (run_ctx->loop) MainLoop_lab_flush_gauges(run_ctx->loop);
+    main_supply_tile_bank(run_ctx);
+    if (sl_string_empty(&run_ctx->options->save_path))
+        /* Default save path: SAVE.LIF in the current folder
+         * (documented; was a silent no-op without --save). */
+        sl_string_assign(&run_ctx->options->save_path, "SAVE.LIF");
+    SlString error;
+    sl_string_init(&error);
+    const bool ok =
+        save_world_lif(run_ctx->world, run_ctx->options, &error);
+    if (!ok)
+        fprintf(stderr, "simlife_port: menu save failed: %s\n",
+                sl_string_cstr(&error));
+    sl_string_free(&error);
+    return ok;
 }
 
 static void hook_menu_action(void *ctx, const MenuEvent *ev) {
+    if (ev->action == MenuAction_Cleanup)
+        ((MainRunContext *)ctx)->quit_prompt_done = true;
     if (ev->action == MenuAction_OpenGame)
         picker_open((MainRunContext *)ctx, 1);
     else if (ev->action == MenuAction_About)
@@ -1625,14 +1735,20 @@ static void sync_panel_data(MainLoop *loop, World *world) {
     for (size_t i = 0; i < world->animal_member_species.size; ++i) {
         const uint16_t member_species =
             world->animal_member_species.data[i];
-        if (member_species < 64) counts[member_species]++;
+        if (member_species < 64 &&
+            (i + 1) * 0x26 <= world->animal_member_model.size &&
+            (world->animal_member_model.data[i * 0x26 + 8] & 1))
+            counts[member_species]++; /* live alive only */
     }
     if (plant_mode) {
         uint32_t pc[64] = {0};
         for (size_t i = 0; i < world->plant_member_species.size;
              ++i) {
             const uint16_t ms = world->plant_member_species.data[i];
-            if (ms < 64) pc[ms]++;
+            if (ms < 64 &&
+                (i + 1) * 0x26 <= world->plant_member_model.size &&
+                (world->plant_member_model.data[i * 0x26 + 8] & 1))
+                pc[ms]++;
         }
         MainLoop_set_census_counts(loop, pc, 64, false);
     } else {
@@ -1721,7 +1837,10 @@ static void sync_panel_data(MainLoop *loop, World *world) {
         for (size_t i = 0; i < world->plant_member_species.size;
              ++i) {
             const uint16_t ms = world->plant_member_species.data[i];
-            if (ms < 64) plant_counts[ms]++;
+            if (ms < 64 &&
+                (i + 1) * 0x26 <= world->plant_member_model.size &&
+                (world->plant_member_model.data[i * 0x26 + 8] & 1))
+                plant_counts[ms]++;
         }
         for (int i = 0; i < 64; ++i)
             if (plant_counts[i] > 0) ++plant_div;
@@ -1729,24 +1848,23 @@ static void sync_panel_data(MainLoop *loop, World *world) {
         overlay.evaluation.plant_diversity = plant_div;
         overlay.evaluation.score =
             world->evaluation_score > 0
-                ? (uint32_t)world->evaluation_score
-                : census_evaluation_score(animal_div, plant_div,
-                                          64, 64);
+                ? (uint32_t)world->evaluation_score : 0;
         overlay.evaluation.percent_change =
             world->evaluation_pct_change;
         for (int i = 0; i < 16; ++i)
             overlay.evaluation.object_visible[i] = true;
         overlay.eco_label_values[0] =
-            (uint32_t)world->animal_members.size;
+            (uint32_t)World_animal_alive(world);
         overlay.eco_label_values[1] =
-            (uint32_t)world->plant_members.size;
+            (uint32_t)World_plant_alive(world);
         overlay.eco_label_values[2] =
             (uint32_t)world->animal_records.size;
         overlay.eco_label_values[3] =
             (uint32_t)world->plant_records.size;
         overlay.eco_label_values[4] = overlay.evaluation.score;
         overlay.eco_label_values[5] = (uint32_t)world->state.gYear;
-        /* Gene pool: allele counts from selected proto genes. */
+        /* Gene pool: no lifted allele-count source; show no
+         * bars rather than fabricated proto%6 buckets. */
         overlay.genepool_tile_id =
             biolab_icon_tile_id(plant_mode,
                                 selected >= 0 ? selected : 0, true);
@@ -1754,24 +1872,6 @@ static void sync_panel_data(MainLoop *loop, World *world) {
         for (int i = 0; i < 6; ++i) {
             overlay.allele_counts[i] = 0;
             overlay.allele_present[i] = false;
-        }
-        if (selected >= 0) {
-            const uint8_t *proto =
-                plant_mode
-                    ? (selected < (int)world->leaf_protos.size
-                           ? world->leaf_protos.data[selected].bytes
-                           : NULL)
-                    : (selected < (int)world->zoo_protos.size
-                           ? world->zoo_protos.data[selected].bytes
-                           : NULL);
-            if (proto) {
-                for (int i = 0; i < 24; ++i) {
-                    const int bucket = proto[0x40 + i] % 6;
-                    overlay.allele_counts[bucket]++;
-                    overlay.allele_present[bucket] = true;
-                    overlay.allele_total++;
-                }
-            }
         }
         /* Attractor: species population scatter (normalised). */
         static CensusAttractorPoint points[32];
@@ -1789,7 +1889,9 @@ static void sync_panel_data(MainLoop *loop, World *world) {
                                              1)
                                : 0.5f;
             points[np].y = (float)counts[i] / (float)maxc;
-            points[np].color = (uint8_t)(9 + (i % 6));
+            points[np].color = (int)i == selected
+                                   ? 12
+                                   : (uint8_t)(9 + (i % 6));
             ++np;
         }
         overlay.attractor_points = points;
@@ -1817,7 +1919,12 @@ static void sync_panel_data(MainLoop *loop, World *world) {
 
 static void hook_single_step(void *ctx) {
     MainRunContext *run_ctx = (MainRunContext *)ctx;
-    if (run_ctx->loop && MainLoop_modal_open(run_ctx->loop)) return;
+    if (run_ctx->loop &&
+        (MainLoop_modal_open(run_ctx->loop) ||
+         MainLoop_help_open(run_ctx->loop) ||
+         MainLoop_rename_active(run_ctx->loop) ||
+         MainLoop_menu_engaged(run_ctx->loop)))
+        return;
     if (run_ctx->have_world) World_run_ticks(run_ctx->world, 1);
 }
 
@@ -1973,6 +2080,44 @@ static void main_draw_text(Framebuffer *fb, DrawContext *ctx,
  * live caller, so every %s/%d object rendered blank and every
  * gauge rendered its static tail value (0).  Object ids are the
  * disc window definitions (notes/session26_interface_audit.md). */
+/* WINGALF type-4 string tables, cached.  Original ptrs[i] =
+ * parsed[i-1] (proven shift), so ptr index i reads parsed i-1. */
+static const char *main_table_string(DrawContext *ctx, int table_id,
+                                     int ptr_index) {
+    static struct { int id; DumpStringTable table; bool tried; }
+        cache[6];
+    static const WingalfArchive *cache_archive;
+    if (!ctx || !ctx->archive || ptr_index < 1) return NULL;
+    if (cache_archive != ctx->archive) {
+        for (int i = 0; i < 6; ++i) {
+            DumpStringTable_free(&cache[i].table);
+            cache[i].id = 0; cache[i].tried = false;
+        }
+        cache_archive = ctx->archive;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (cache[i].id == table_id && cache[i].tried)
+            return dump_string_table_get(&cache[i].table,
+                                         (size_t)(ptr_index - 1));
+        if (cache[i].id == 0) {
+            cache[i].id = table_id;
+            cache[i].tried = true;
+            DumpStringTable_init(&cache[i].table);
+            SlConstByteSpan payload;
+            if (WingalfArchive_find_payload(ctx->archive, table_id,
+                                            4, NULL, &payload))
+                dump_string_table_parse(payload, &cache[i].table);
+            return dump_string_table_get(&cache[i].table,
+                                         (size_t)(ptr_index - 1));
+        }
+    }
+    return NULL;
+}
+static const char *main_phys_label(DrawContext *ctx, int ptr_index,
+                                   const char *fallback) {
+    const char *s = main_table_string(ctx, 1003, ptr_index);
+    return s && s[0] ? s : fallback;
+}
 static void main_feed_panel_overrides(DrawContext *ctx,
                                       const MainLoop *loop,
                                       const World *world,
@@ -1996,6 +2141,18 @@ static void main_feed_panel_overrides(DrawContext *ctx,
     DrawOptions_set_selected_override(o, 0x321, !plant_mode);
     DrawOptions_set_selected_override(o, 0x420, plant_mode);
     DrawOptions_set_selected_override(o, 0x41f, !plant_mode);
+    /* Pause face: selected = paused. */
+    {
+        const bool paused = loop->input &&
+                            loop->input->state.sim_speed == 0;
+        DrawOptions_set_selected_override(o, 0x325, paused);
+        DrawOptions_set_selected_override(o, 0x404, paused);
+    }
+    /* Rename display: lab name wins when it owns the selection. */
+    if (loop->panel.lab_name_species == selected &&
+        loop->panel.lab_name_plant == plant_mode &&
+        loop->panel.lab_species_name[0])
+        sel_name = loop->panel.lab_species_name;
     if (have_world) {
         const SimState *st = &world->state;
         /* Map ribbon ON/OFF captions (session 26 ribbon map):
@@ -2037,15 +2194,15 @@ static void main_feed_panel_overrides(DrawContext *ctx,
         if (loop->panel.lab_gauges_loaded) {
             DrawOptions_set_gauge_value(
                 o, 0xd35,
-                loop->panel.lab_gauges.radiation * 4);
+                loop->panel.lab_gauges.radiation * 1024 / 255);
             DrawOptions_set_gauge_value(
-                o, 0xd36, loop->panel.lab_gauges.speciation * 4);
+                o, 0xd36, loop->panel.lab_gauges.speciation * 1024 / 255);
             DrawOptions_set_gauge_value(
-                o, 0xd37, loop->panel.lab_gauges.ga * 4);
+                o, 0xd37, loop->panel.lab_gauges.ga * 1024 / 255);
         }
         /* Climate Lab (win 19): peak-season names + gauges. */
-        static const char *kSeasons[4] = {"Winter", "Spring",
-                                          "Summer", "Fall"};
+        static const char *kSeasons[4] = {"Summer", "Fall",
+                                          "Winter", "Spring"};
         DrawOptions_set_text_override(
             o, 0x1307, kSeasons[(st->gYearDayLenPeak >> 6) & 3]);
         DrawOptions_set_text_override(
@@ -2053,11 +2210,11 @@ static void main_feed_panel_overrides(DrawContext *ctx,
         DrawOptions_set_text_override(
             o, 0x130e, kSeasons[(st->gYearTempPeak >> 6) & 3]);
         DrawOptions_set_gauge_value(o, 0x131a,
-                                    st->gYearDayLenVar * 4);
+                                    st->gYearDayLenVar * 1024 / 255);
         DrawOptions_set_gauge_value(o, 0x131b,
-                                    st->gYearRainfallVar * 4);
+                                    st->gYearRainfallVar * 1024 / 255);
         DrawOptions_set_gauge_value(o, 0x131c,
-                                    st->gYearTempVar * 4);
+                                    st->gYearTempVar * 1024 / 255);
         snprintf(buf, sizeof buf, "%d",
                  1 << (st->gDaysPerYearExp > 0 &&
                                st->gDaysPerYearExp < 16
@@ -2095,53 +2252,209 @@ static void main_feed_panel_overrides(DrawContext *ctx,
         DrawOptions_set_gauge_value(o, 0x222, st->gMutagensPct * 16);
         DrawOptions_set_gauge_value(o, 0x223, st->gFoodPct * 16);
         DrawOptions_set_gauge_value(o, 0x224, st->gWallsPct * 16);
-        DrawOptions_set_gauge_value(o, 0x1078, st->gErosionFactor * 4);
-        /* Laws of Physics (win 16): exponent values by row. */
+        DrawOptions_set_gauge_value(
+            o, 0x1078, st->gErosionFactor * 1024 / 255);
         {
-            const struct { int id; int v; } kPhys[] = {
-                {0x1002, st->gSwimCostExp},
-                {0x1006, st->gWalkCostExp},
-                {0x1009, st->gClimbCostExp},
-                {0x100c, st->gFlyCostExp},
-                {0x1010, st->gAnimalFoodValueExp},
-                {0x1013, st->gPlantFoodValueExp},
-                {0x1016, st->gFilterFoodValueExp},
-                {0x1019, st->gFruitFoodValueExp},
-                {0x101c, st->gNectarFoodValueExp},
-                {0x101f, st->gSeedsFoodValueExp},
-                {0x102e, st->gGestationCostExp},
-                {0x1031, st->gGrowthCostExp},
-                {0x1034, st->gPreGestationCostExp},
-                {0x1039, st->gToxinHealthCostExp},
-                {0x103d, st->gPlagueHealthCostExp},
-                {0x1040, st->gOldAgeHealthCostExp},
-                {0x1043, st->gCrowdingHealthCostExp},
-                {0x1046, st->gBattleHealthCostExp},
-                {0x104a, st->gPlantFoodValueExp},
-                {0x104d, st->gHealingCostExp},
+            static const int kBuildIds[9] = {0x21c, 0x21d, 0x21e,
+                0x21f, 0x220, 0x221, 0x222, 0x223, 0x224};
+            for (int i = 0; i < 9; ++i)
+                if (loop->panel.build_gauges[i] >= 0)
+                    DrawOptions_set_gauge_value(
+                        o, kBuildIds[i],
+                        loop->panel.build_gauges[i] * 16);
+            DrawOptions_set_selected_override(
+                o, 0x20d, loop->panel.world_size_code == 0);
+            DrawOptions_set_selected_override(
+                o, 0x20e, loop->panel.world_size_code == 1);
+            DrawOptions_set_selected_override(
+                o, 0x20f, loop->panel.world_size_code == 4);
+            DrawOptions_set_selected_override(
+                o, 0x210, loop->panel.world_size_code == 0x10);
+            DrawOptions_set_selected_override(
+                o, 0x602, loop->panel.populate_mode == 9);
+            DrawOptions_set_selected_override(
+                o, 0x603, loop->panel.populate_mode == 10);
+            DrawOptions_set_selected_override(
+                o, 0x604, loop->panel.populate_mode == 11);
+            DrawOptions_set_selected_override(
+                o, 0x605, loop->panel.populate_placement == 0x12);
+            DrawOptions_set_selected_override(
+                o, 0x606, loop->panel.populate_placement == 0x13);
+            DrawOptions_set_selected_override(
+                o, 0x607, loop->panel.populate_placement == 0x18);
+        }
+        /* Laws of Physics (win 16): qualitative labels from
+         * table 1003 (fallback words), correct row fields. */
+        {
+            static const char *kGen[5] = {"Tiny", "Low", "Medium",
+                                          "High", "Huge"};
+            static const int kGenPtr[5] = {0xc, 0xd, 1, 0xe, 0xf};
+            static const int kRevPtr[5] = {0xf, 0xe, 1, 0xd, 0xc};
+            struct { int id; int idx; const int *ptrs; } rows[] = {
+                {0x1002, st->gSwimCostExp, kGenPtr},
+                {0x1006, st->gWalkCostExp, kGenPtr},
+                {0x1009, st->gClimbCostExp, kGenPtr},
+                {0x100c, st->gFlyCostExp, kGenPtr},
+                {0x1010, st->gAnimalFoodValueExp, kGenPtr},
+                {0x1013, st->gPlantFoodValueExp, kGenPtr},
+                {0x1016, st->gFilterFoodValueExp, kGenPtr},
+                {0x1019, st->gFruitFoodValueExp, kGenPtr},
+                {0x101c, st->gNectarFoodValueExp, kGenPtr},
+                {0x101f, st->gSeedsFoodValueExp, kGenPtr},
+                {0x102e, st->gPreGestationCostExp - 3, kRevPtr},
+                {0x1031, st->gPreGrowthCostExp - 9, kRevPtr},
+                {0x1034, st->gHealingCostExp, kGenPtr},
+                {0x1039, st->gToxinHealthCostExp - 7, kGenPtr},
+                {0x103d, st->gPlagueHealthCostExp - 7, kGenPtr},
+                {0x1040, st->gOldAgeHealthCostExp - 7, kGenPtr},
+                {0x1043, st->gCrowdingHealthCostExp - 7, kGenPtr},
+                {0x1046, st->gBattleHealthCostExp - 7, kGenPtr},
+                {0x104a, st->gPlantFoodFactor - 8, kGenPtr},
+                {0x104d, st->gPlantEvapFactor - 4, kGenPtr},
             };
-            for (size_t i = 0; i < sizeof kPhys / sizeof kPhys[0];
+            for (size_t i = 0; i < sizeof rows / sizeof rows[0];
                  ++i) {
-                snprintf(buf, sizeof buf, "%d", kPhys[i].v);
-                DrawOptions_set_text_override(o, kPhys[i].id, buf);
+                int idx = rows[i].idx;
+                if (idx < 0) idx = 0;
+                if (idx > 4) idx = 4;
+                const char *fb = rows[i].ptrs == kRevPtr
+                                     ? kGen[4 - idx] : kGen[idx];
+                DrawOptions_set_text_override(
+                    o, rows[i].id,
+                    main_phys_label(ctx, rows[i].ptrs[idx], fb));
             }
-            snprintf(buf, sizeof buf, "%d ticks",
-                     1 << (st->gTicksPerDayExp > 0 &&
+            /* Animal limit 1..6 = 50..1600, else Unlimited. */
+            {
+                static const char *kLim[6] = {"50", "100", "200",
+                                              "400", "800", "1600"};
+                const int f = st->gAnimalNumFactor;
+                DrawOptions_set_text_override(
+                    o, 0x105e,
+                    f >= 1 && f <= 6
+                        ? kLim[f - 1]
+                        : main_phys_label(ctx, 0x24, "Unlimited"));
+            }
+            /* Plant limit factor values -> table 0x1b..0x21. */
+            {
+                static const int kVals[7] = {127, 63, 31, 15,
+                                             7, 3, 1};
+                const char *label = NULL;
+                for (int i = 0; i < 7; ++i)
+                    if (st->gPlantNumFactor == kVals[i])
+                        label = main_phys_label(ctx, 0x1b + i,
+                                                "Limited");
+                if (!label)
+                    label = main_phys_label(ctx, 0x24, "Unlimited");
+                DrawOptions_set_text_override(o, 0x1064, label);
+            }
+            /* Mutation -1/0/2/4/6/8 -> Zero..Huge. */
+            {
+                static const int kMut[6] = {-1, 0, 2, 4, 6, 8};
+                static const int kMutPtr[6] = {0x22, 0xc, 0xd,
+                                               1, 0xe, 0xf};
+                static const char *kMutFb[6] = {"Zero", "Tiny",
+                    "Low", "Medium", "High", "Huge"};
+                int idx = 3;
+                for (int i = 0; i < 6; ++i)
+                    if (st->gMutationExp == kMut[i]) idx = i;
+                DrawOptions_set_text_override(
+                    o, 0x1061,
+                    main_phys_label(ctx, kMutPtr[idx], kMutFb[idx]));
+            }
+            /* Lifespan Brief/Short/Med/Long/Longer. */
+            {
+                static const int kPtr[5] = {2, 3, 1, 4, 5};
+                static const char *kFb[5] = {"Brief", "Short",
+                    "Medium", "Long", "Longer"};
+                int idx = st->gLifeSpanExp;
+                if (idx < 0) idx = 0;
+                if (idx > 4) idx = 4;
+                DrawOptions_set_text_override(
+                    o, 0x106d, main_phys_label(ctx, kPtr[idx],
+                                               kFb[idx]));
+            }
+            snprintf(buf, sizeof buf, "%d %s",
+                     1 << (st->gTicksPerDayExp >= 0 &&
                                    st->gTicksPerDayExp < 16
-                               ? st->gTicksPerDayExp
-                               : 5));
+                               ? st->gTicksPerDayExp : 5),
+                     main_phys_label(ctx, 0x17, "ticks"));
             DrawOptions_set_text_override(o, 0x106a, buf);
-            snprintf(buf, sizeof buf, "%d days",
-                     1 << (st->gDaysPerYearExp > 0 &&
+            snprintf(buf, sizeof buf, "%d %s",
+                     1 << (st->gDaysPerYearExp >= 0 &&
                                    st->gDaysPerYearExp < 16
-                               ? st->gDaysPerYearExp
-                               : 6));
+                               ? st->gDaysPerYearExp : 4),
+                     main_phys_label(ctx, 0x18, "days"));
             DrawOptions_set_text_override(o, 0x1067, buf);
-            snprintf(buf, sizeof buf, "%d", st->gLifeSpanExp);
-            DrawOptions_set_text_override(o, 0x106d, buf);
-            snprintf(buf, sizeof buf, "%d", st->gMutationExp);
-            DrawOptions_set_text_override(o, 0x1061, buf);
-            DrawOptions_set_gauge_value(o, 0x1078, 512);
+        }
+        /* Genome panels: gauge values + Yes/No + labels. */
+        {
+            const bool plant_g = loop->panel.genome_scratch_plant;
+            const int n = plant_g ? 9 : 23;
+            const int base = plant_g ? 0xf29 : 0xe66;
+            for (int i = 0; i < n; ++i)
+                DrawOptions_set_gauge_value(
+                    o, base + i,
+                    loop->panel.genome_gauges[i] * 1024 / 255);
+            const uint8_t *sp = loop->panel.genome_scratch_proto;
+            const uint8_t *si = loop->panel.genome_scratch_inner;
+            if (loop->panel.genome_scratch_valid && !plant_g) {
+                static const struct { int id, off, bit, inner; }
+                    kTog[] = {{0xe03,0x4c,0,0},{0xe0f,0x4c,1,0},
+                              {0xe10,0x4c,2,0},{0xe11,0x4c,3,0},
+                              {0xe12,0x28,5,1},{0xe14,0x28,6,1},
+                              {0xe15,0x28,7,1},{0xe16,0x28,4,1},
+                              {0xe17,0x28,3,1},{0xe18,0x28,2,1}};
+                for (size_t i = 0; i < sizeof kTog / sizeof kTog[0];
+                     ++i) {
+                    const bool on =
+                        (((kTog[i].inner ? si : sp)[kTog[i].off] >>
+                          kTog[i].bit) & 1) != 0;
+                    const char *yes = main_table_string(ctx, 1008,
+                                                        0x24);
+                    const char *no = main_table_string(ctx, 1008,
+                                                       0x25);
+                    DrawOptions_set_text_override(
+                        o, kTog[i].id,
+                        on ? (yes ? yes : "Yes")
+                           : (no ? no : "No"));
+                    DrawOptions_set_selected_override(o, kTog[i].id,
+                                                      on);
+                }
+                snprintf(buf, sizeof buf, "%s Lab", sel_name);
+                DrawOptions_set_text_override(o, 0xe0a, buf);
+                {
+                    static const int kGenderPtr[4] = {0x1a, 0x1b,
+                                                      0x1c, 0x23};
+                    const char *s = main_table_string(
+                        ctx, 1011, kGenderPtr[si[0x28] & 3]);
+                    DrawOptions_set_text_override(
+                        o, 0xe0c, s ? s : "Gender");
+                }
+            }
+            if (loop->panel.genome_scratch_valid && plant_g) {
+                const bool nectar = (sp[0x4a] & 2) != 0;
+                const bool evergreen = (sp[0x4a] & 1) == 0;
+                DrawOptions_set_text_override(
+                    o, 0xf26, nectar ? "Yes" : "No");
+                DrawOptions_set_selected_override(o, 0xf26, nectar);
+                DrawOptions_set_text_override(
+                    o, 0xf27, evergreen ? "Yes" : "No");
+                DrawOptions_set_selected_override(o, 0xf27,
+                                                  evergreen);
+                snprintf(buf, sizeof buf, "%s Lab", sel_name);
+                DrawOptions_set_text_override(o, 0xf01, buf);
+                {
+                    static const char *kSeas[4] = {"Summer",
+                        "Fall", "Winter", "Spring"};
+                    const int q = (sp[0x4c] >> 6) & 3;
+                    DrawOptions_set_text_override(o, 0xf0d,
+                                                  kSeas[q]);
+                    DrawOptions_set_text_override(
+                        o, 0xf0c, kSeas[(q + 1) & 3]);
+                    DrawOptions_set_text_override(
+                        o, 0xf0b, kSeas[(q + 2) & 3]);
+                }
+            }
         }
         /* Census Graphs (win 20): series names + axis maxima. */
         {
@@ -2202,7 +2515,8 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
             if (selected >= (int)records->size) selected = -1;
             opts.species_selected = selected;
             opts.species_scroll =
-                selected > 11 ? selected - 11 : 0;
+                loop ? loop->panel.strip_scroll[plant_mode ? 1 : 0]
+                     : 0;
             for (size_t i = 0; i < records->size && i < 32; ++i) {
                 SpeciesSlot slot;
                 SpeciesSlot_init(&slot);
@@ -2219,7 +2533,14 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
                              0x0f;
                 slot.tile_id = biolab_icon_tile_id(
                     plant_mode, (int)i, true);
-                slot.display_on = true;
+                {
+                    const Proto1012Vec *protos =
+                        plant_mode ? &world->leaf_protos
+                                   : &world->zoo_protos;
+                    slot.display_on =
+                        i < protos->size &&
+                        protos->data[i].bytes[0x3e9] != 0;
+                }
                 SL_VEC_PUSH(opts.species, slot);
             }
             const SimState *st = &world->state;
@@ -2241,20 +2562,26 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
             if (selected >= 0) {
                 const SpeciesRecord *rec =
                     &records->data[selected];
-                sl_string_assign_n(&opts.species_name,
-                                   sl_string_cstr(&rec->name),
-                                   rec->name.size);
+                {
+                    const char *nm = sl_string_cstr(&rec->name);
+                    if (loop &&
+                        loop->panel.lab_name_species == selected &&
+                        loop->panel.lab_name_plant == plant_mode &&
+                        loop->panel.lab_species_name[0])
+                        nm = loop->panel.lab_species_name;
+                    char trunc[32];
+                    /* Dropdown budget: rect width 80 - 5 px,
+                     * ~8 px/char, ellipsis when truncated. */
+                    if (strlen(nm) > 9)
+                        snprintf(trunc, sizeof trunc, "%.6s...",
+                                 nm);
+                    else
+                        snprintf(trunc, sizeof trunc, "%s", nm);
+                    sl_string_assign(&opts.species_name, trunc);
+                }
                 opts.species_version = rec->field30;
-                size_t pop = 0;
-                const MemberRecordVec *members =
-                    plant_mode ? &world->plant_members
-                               : &world->animal_members;
-                const U16Vec *member_species =
-                    plant_mode ? &world->plant_member_species
-                               : &world->animal_member_species;
-                for (size_t i = 0; i < member_species->size; ++i)
-                    if (member_species->data[i] == selected) ++pop;
-                (void)members;
+                const size_t pop = World_species_alive(
+                    world, !plant_mode, selected);
                 char info[128];
                 snprintf(info, sizeof info, "%s: %zu alive",
                          sl_string_cstr(&rec->name), pop);
@@ -2317,8 +2644,8 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
                  edit_mode ? "Edit" : "Map",
                  (int)world->state.gYear, (int)world->state.gDay,
                  (int)world->state.gTimeOfDay,
-                 world->animal_members.size,
-                 world->plant_members.size,
+                 World_animal_alive(world),
+                 World_plant_alive(world),
                  world->animal_records.size,
                  world->plant_records.size);
     } else {
@@ -2482,7 +2809,7 @@ static int run(CliOptions *options) {
      * placeholder palette -- _DrawTheMap/_GetMapColors are not yet
      * lifted, so colours are not 1:1 yet (notes/port_architecture.md). */
     auto_find_data(options);
-    const bool have_world = !sl_string_empty(&options->data_path);
+    bool have_world = !sl_string_empty(&options->data_path);
     run_ctx.have_world = have_world;
     if (have_world &&
         sl_path_is_dir(sl_string_cstr(&options->data_path))) {
@@ -2886,6 +3213,8 @@ static int run(CliOptions *options) {
     GameInputHandler_init(&input_handler, sim_state, &input_hooks);
     input_handler_ready = true;
     MainLoop_bind_input(&main_loop, &input_handler);
+    run_ctx.input = &input_handler;
+    main_loop.panel.draw_offset_y = kMenuH;
     /* Sweep 3: arrow-cursor clamp surface (framebuffer size;
      * resize stretches presentation, not the surface). */
     GameInputHandler_set_cursor_surface(&input_handler, kSurfaceW,
@@ -3100,24 +3429,39 @@ static int run(CliOptions *options) {
                 event.y = platform_scale_coord(event.y, window_h,
                                                framebuffer.height);
             }
-            if (g_picker_mode &&
+            /* Overlay precedence: modal > rename > help >
+             * picker > splash > species popup.  Picker/splash/
+             * popup never swallow a modal. */
+            const bool overlay_blocked =
+                MainLoop_modal_open(&main_loop) ||
+                MainLoop_rename_active(&main_loop) ||
+                MainLoop_help_open(&main_loop);
+            if (g_picker_mode && !overlay_blocked &&
                 event.type == PlatformEventType_MouseDown &&
                 event.button == 1) {
                 picker_click(&run_ctx, event.x, event.y);
                 continue;
             }
-            if (g_picker_mode &&
+            if (g_picker_mode && !overlay_blocked &&
                 event.type == PlatformEventType_KeyDown) {
-                g_picker_mode = 0;
+                picker_key(&run_ctx,
+                           translate_event(&event,
+                                           options->backend).vk);
                 continue;
             }
-            if (splash_open &&
+            if (g_picker_mode && !overlay_blocked &&
+                event.type != PlatformEventType_Timer &&
+                event.type != PlatformEventType_Resize &&
+                event.type != PlatformEventType_Quit)
+                continue; /* picker owns other input */
+            if (splash_open && !overlay_blocked && !g_picker_mode &&
                 (event.type == PlatformEventType_MouseDown ||
                  event.type == PlatformEventType_KeyDown)) {
                 splash_open = false;
                 continue;
             }
-            if (main_loop.species_popup_open &&
+            if (main_loop.species_popup_open && !overlay_blocked &&
+                !g_picker_mode && !splash_open &&
                 event.type == PlatformEventType_MouseDown &&
                 event.button == 1) {
                 const bool plant_mode =
@@ -3126,10 +3470,14 @@ static int run(CliOptions *options) {
                     ? (plant_mode ? world.plant_records.size
                                   : world.animal_records.size)
                     : 0;
+                const int drawn = n > 16 ? 16 : (int)n;
+                const int scroll =
+                    main_loop.panel.strip_scroll[plant_mode ? 1 : 0];
                 const int row = (event.y - 64) / 16;
                 if (event.x >= 375 && event.x < 555 && row >= 0 &&
-                    row < (int)n)
-                    main_loop.panel.bio.species_index = row;
+                    row < drawn && scroll + row < (int)n)
+                    main_loop.panel.bio.species_index =
+                        scroll + row;
                 main_loop.species_popup_open = false;
                 continue;
             }
@@ -3182,7 +3530,16 @@ static int run(CliOptions *options) {
             mouse_left_down =
                 platform_left_down_after(&event, mouse_left_down);
             if (event.type == PlatformEventType_Quit) {
-                quit = true;
+                if (have_world && !headless &&
+                    !run_ctx.quit_prompt_done &&
+                    !MainLoop_modal_open(&main_loop)) {
+                    run_ctx.quit_prompt_done = true;
+                    MainLoop_show_save_prompt(
+                        &main_loop,
+                        MainModalPending_SavePromptQuit);
+                } else {
+                    quit = true;
+                }
             } else if (event.type == PlatformEventType_FocusLost) {
                 MainLoop_set_app_active(&main_loop, false);
                 Platform_set_timer(platform, 340);
@@ -3195,6 +3552,7 @@ static int run(CliOptions *options) {
                  * do not survive focus loss (menu engagement,
                  * lab drag, census popup, held object). */
                 MainLoop_cancel_input_transients(&main_loop);
+                main_loop.species_popup_open = false;
                 GameInputHandler_release_held(&input_handler);
             } else if (event.type == PlatformEventType_FocusGained) {
                 MainLoop_set_app_active(&main_loop, true);
@@ -3271,8 +3629,14 @@ static int run(CliOptions *options) {
             } else if (MainLoop_help_open(&main_loop) &&
                        !MainLoop_rename_active(&main_loop) &&
                        event.type != PlatformEventType_KeyUp) {
-                /* Help viewer owns Char/mouse too.  KeyUp falls
-                 * through so shim key state clears. */
+                /* Help viewer owns Char/mouse too; click follows
+                 * hotspots.  KeyUp falls through. */
+                if (event.type == PlatformEventType_MouseDown &&
+                    event.button == 1)
+                    MainLoop_on_help_click(
+                        &main_loop, event.x, event.y,
+                        ResolvedFont_ok(&menu_font) ? &menu_font
+                                                    : NULL);
             } else if (event.type == PlatformEventType_MouseDown &&
                        event.button == 2 &&
                        MainLoop_menu_engaged(&main_loop)) {
@@ -3282,6 +3646,13 @@ static int run(CliOptions *options) {
                  * engaged.  Right-click cancels too, below,
                  * then toggles help mode as MAINWNDPROC does. */
                 MainLoop_close_menu(&main_loop);
+            } else if (event.type == PlatformEventType_KeyDown &&
+                       !MainLoop_menu_engaged(&main_loop) &&
+                       MainLoop_on_panel_key(
+                           &main_loop,
+                           translate_event(&event, options->backend)
+                               .vk)) {
+                /* Esc closes panel/dialog (cancel semantics). */
             } else if (event.type == PlatformEventType_KeyDown &&
                        MainLoop_on_menu_key(
                            &main_loop,
@@ -3303,6 +3674,7 @@ static int run(CliOptions *options) {
                 /* Menu loop swallows character input. */
             } else if ((event.type == PlatformEventType_MouseMove ||
                         event.type == PlatformEventType_MouseDown ||
+                        event.type == PlatformEventType_MouseUp ||
                         event.type ==
                             PlatformEventType_MouseDoubleClick) &&
                        event.button <= 1 &&
@@ -3312,6 +3684,8 @@ static int run(CliOptions *options) {
                                                        : NULL,
                            event.type == PlatformEventType_MouseMove
                                ? 0
+                           : event.type == PlatformEventType_MouseUp
+                               ? 2
                                : 1,
                            event.x, event.y, framebuffer.width,
                            framebuffer.height)) {
@@ -3328,6 +3702,24 @@ static int run(CliOptions *options) {
                        MainLoop_on_mouse_move(&main_loop, event.x,
                                               event.y)) {
                 /* Session 18: census popup hover. */
+            } else if (event.type == PlatformEventType_MouseUp &&
+                       event.button == 1 &&
+                       MainLoop_on_census_release(&main_loop, event.x,
+                                                  event.y)) {
+                /* Census popup press-hold-release completion. */
+            } else if (main_loop.edit_mode && have_world &&
+                       MainLoop_active_panel(&main_loop) ==
+                           MainPanel_None &&
+                       mouse_left_down &&
+                       (event.type == PlatformEventType_MouseDown ||
+                        event.type == PlatformEventType_MouseMove) &&
+                       event.x >= kMapX && event.x < kMapX + kMapW &&
+                       event.y >= kMapY && event.y < kMapY + kMapH) {
+                /* Drag painting in the edit viewport. */
+                const int cx = (event.x - kMapX) * world.cols / kMapW;
+                const int cy = (event.y - kMapY) * world.rows / kMapH;
+                hook_apply_tool(&run_ctx, world.state.gBioEditTool,
+                                cx, cy, cy * world.cols + cx);
             } else if ((event.type == PlatformEventType_MouseMove ||
                         event.type == PlatformEventType_MouseDown ||
                         event.type == PlatformEventType_MouseUp) &&
@@ -3618,35 +4010,80 @@ static int run(CliOptions *options) {
                            : &world.animal_records;
             const int rows = records->size > 16 ? 16
                                                 : (int)records->size;
+            const int pop_scroll =
+                main_loop.panel.strip_scroll[plant_mode ? 1 : 0];
             Framebuffer_fill_rect(&framebuffer, 375, 62, 180,
                                   rows * 16 + 4, 15);
             panel_outline_rect(
                 &framebuffer,
                 RectI_make(375, 62, 554, 62 + rows * 16 + 3), 0, 1);
             for (int i = 0; i < rows; ++i) {
-                if (i == main_loop.panel.bio.species_index)
+                if (pop_scroll + i >= (int)records->size) break;
+                if (pop_scroll + i ==
+                    main_loop.panel.bio.species_index)
                     Framebuffer_fill_rect(&framebuffer, 376,
                                           64 + i * 16, 178, 15, 8);
                 main_draw_text(
                     &framebuffer, &draw_ctx, 382, 65 + i * 16,
-                    sl_string_cstr(&records->data[i].name), 0,
-                    i == main_loop.panel.bio.species_index ? 8
+                    sl_string_cstr(&records->data[pop_scroll + i].name), 0,
+                    pop_scroll + i == main_loop.panel.bio.species_index ? 8
                                                            : 15);
             }
         }
         if (main_loop.tutor.state.curr_msg != 0) {
-            /* Session 26: tutor message box (was printf only). */
-            char tline[160];
-            snprintf(tline, sizeof tline,
-                     "Tutorial message 0x%x - click HELP or press "
-                     "keys to continue",
-                     (unsigned)main_loop.tutor.state.curr_msg);
-            Framebuffer_fill_rect(&framebuffer, 60, 430, 520, 36,
+            /* Tutor text from WINGALF type-10 record curr_msg
+             * (was placeholder).  Fallback names the message. */
+            char tline[512];
+            SlConstByteSpan payload;
+            bool have_text = false;
+            if (WingalfArchive_find_payload(
+                    &wingalf_archive,
+                    (int)main_loop.tutor.state.curr_msg, 10, NULL,
+                    &payload) &&
+                payload.size > 0) {
+                size_t n = payload.size < sizeof tline - 1
+                               ? payload.size
+                               : sizeof tline - 1;
+                memcpy(tline, payload.data, n);
+                tline[n] = '\0';
+                for (size_t i = 0; i < n; ++i) {
+                    const uint8_t ch = (uint8_t)tline[i];
+                    if (ch == 0) { tline[i] = '\0'; break; }
+                    if (ch < 32 && ch != '\n') tline[i] = ' ';
+                    else if (ch >= 127) tline[i] = ' ';
+                }
+                have_text = tline[0] != '\0';
+            }
+            if (!have_text)
+                snprintf(tline, sizeof tline,
+                         "Tutorial message 0x%x",
+                         (unsigned)main_loop.tutor.state.curr_msg);
+            Framebuffer_fill_rect(&framebuffer, 60, 414, 520, 52,
                                   15);
             panel_outline_rect(
-                &framebuffer, RectI_make(60, 430, 579, 465), 0, 2);
-            main_draw_text(&framebuffer, &draw_ctx, 72, 442, tline,
-                           0, 15);
+                &framebuffer, RectI_make(60, 414, 579, 465), 0, 2);
+            /* Wrap at ~64 chars, up to 3 lines. */
+            {
+                const char *p = tline;
+                for (int line = 0; line < 3 && *p; ++line) {
+                    char buf[80];
+                    size_t n = strlen(p);
+                    if (n > 64) {
+                        n = 64;
+                        while (n > 0 && p[n] != ' ' && p[n] != '\n')
+                            --n;
+                        if (n == 0) n = 64;
+                    }
+                    const char *nl = strchr(p, '\n');
+                    if (nl && (size_t)(nl - p) < n) n = (size_t)(nl - p);
+                    memcpy(buf, p, n);
+                    buf[n] = '\0';
+                    main_draw_text(&framebuffer, &draw_ctx, 72,
+                                   420 + line * 15, buf, 0, 15);
+                    p += n;
+                    while (*p == ' ' || *p == '\n') ++p;
+                }
+            }
         }
         if (g_picker_mode) {
             Framebuffer_fill_rect(&framebuffer, 170, 150, 300, 200,
@@ -3656,6 +4093,8 @@ static int run(CliOptions *options) {
             const char *title = g_picker_mode == 1   ? "Open Game"
                                 : g_picker_mode == 2 ? "Save As"
                                 : g_picker_mode == 3 ? "About SimLife"
+                                : g_picker_mode == 5
+                                    ? "Overwrite SAVE.LIF?"
                                                      : "New Scenario";
             main_draw_text(&framebuffer, &draw_ctx, 186, 162, title,
                            0, 7);
@@ -3676,14 +4115,27 @@ static int run(CliOptions *options) {
                                "Click in this box to save,", 0, 7);
                 main_draw_text(&framebuffer, &draw_ctx, 186, 246,
                                "Esc to cancel.", 0, 7);
+            } else if (g_picker_mode == 5) {
+                main_draw_text(&framebuffer, &draw_ctx, 186, 196,
+                               "SAVE.LIF already exists.", 0, 7);
+                main_draw_text(&framebuffer, &draw_ctx, 210, 270,
+                               "[ Yes ]", 0, 7);
+                main_draw_text(&framebuffer, &draw_ctx, 340, 270,
+                               "[ No ]", 0, 7);
             } else if (g_picker_count == 0) {
                 main_draw_text(&framebuffer, &draw_ctx, 186, 196,
                                "No .LIF worlds found beside data.",
                                0, 7);
             } else {
-                for (int i = 0; i < g_picker_count && i < 9; ++i)
+                for (int i = 0; i < 9 &&
+                                g_picker_scroll + i < g_picker_count;
+                     ++i)
+                    main_draw_text(
+                        &framebuffer, &draw_ctx, 186, 192 + i * 16,
+                        g_picker_names[g_picker_scroll + i], 0, 7);
+                if (g_picker_count > 9)
                     main_draw_text(&framebuffer, &draw_ctx, 186,
-                                   192 + i * 16, g_picker_names[i],
+                                   336, "Up/Down: scroll  Esc: cancel",
                                    0, 7);
             }
         }
@@ -3746,9 +4198,11 @@ static int run(CliOptions *options) {
          * music, tutor and the disaster-dialog auto-dismiss
          * 10x while unfocused (session 17 warned of exactly
          * this when the inactive timer was wired). */
+        if (run_ctx.have_world) have_world = true;
         MainLoop_on_timer_frame(
             &main_loop, (uint64_t)main_loop.timer_period_ms,
-            !headless && have_world);
+            !headless && have_world && !splash_open &&
+                !g_picker_mode);
         main_readback_tile_bank(&run_ctx);
         main_consume_presentation(&run_ctx);
         if (input_quit) quit = true;

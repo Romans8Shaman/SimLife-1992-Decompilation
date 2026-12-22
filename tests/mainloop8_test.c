@@ -151,9 +151,10 @@ typedef struct {
 static void fx_tick_world(void *ctx, int ticks) {
     ((Fixture *)ctx)->world_ticks += ticks;
 }
-static void fx_save_game(void *ctx, bool save_as) {
+static bool fx_save_game(void *ctx, bool save_as) {
     (void)save_as;
     ++((Fixture *)ctx)->saves;
+    return true;
 }
 static void fx_disaster_body(void *ctx, int id, bool on) {
     Fixture *f = (Fixture *)ctx;

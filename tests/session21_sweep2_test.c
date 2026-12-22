@@ -38,9 +38,10 @@ typedef struct {
 } Fx;
 static void fx_quit(void *ctx) { ++((Fx *)ctx)->quits; }
 static void fx_scenario(void *ctx) { ++((Fx *)ctx)->scenarios; }
-static void fx_save(void *ctx, bool save_as) {
+static bool fx_save(void *ctx, bool save_as) {
     (void)save_as;
     ++((Fx *)ctx)->saves;
+    return true;
 }
 static void fx_init(Fx *f, bool with_save) {
     MainLoopHooks hooks;

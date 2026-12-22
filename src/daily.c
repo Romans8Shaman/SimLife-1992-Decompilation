@@ -4215,12 +4215,15 @@ static void owner_icon_cb(void *ctx, bool is_animal,
  * path (the original _DisasterOver records the event). */
 static void pres_dialog_cb(void *ctx, int16_t code) {
     DailyWorldIO *io = (DailyWorldIO *)ctx;
+    io->presentation.dialog_queue[io->presentation.disaster_dialogs & 15] = code;
     io->presentation.disaster_dialogs++;
     io->presentation.last_disaster_dialog = code;
 }
 static void pres_disaster_over_cb(void *ctx, int16_t news,
                                   int16_t event) {
     DailyWorldIO *io = (DailyWorldIO *)ctx;
+    io->presentation.news_queue[io->presentation.disaster_over_news & 15] = news;
+    io->presentation.news_event_queue[io->presentation.disaster_over_news & 15] = event;
     io->presentation.disaster_over_news++;
     io->presentation.last_news_index = news;
     io->presentation.last_news_event = event;
@@ -4228,11 +4231,13 @@ static void pres_disaster_over_cb(void *ctx, int16_t news,
 }
 static void pres_begin_song_cb(void *ctx, int16_t code) {
     DailyWorldIO *io = (DailyWorldIO *)ctx;
+    io->presentation.song_queue[io->presentation.songs_begun & 15] = code;
     io->presentation.songs_begun++;
     io->presentation.last_song = code;
 }
 static void pres_play_sound_cb(void *ctx, int16_t code) {
     DailyWorldIO *io = (DailyWorldIO *)ctx;
+    io->presentation.sound_queue[io->presentation.sounds_played & 15] = code;
     io->presentation.sounds_played++;
     io->presentation.last_sound = code;
 }
@@ -4247,6 +4252,7 @@ static bool pres_census_open_cb(void *ctx, int16_t window_id) {
 }
 static void pres_census_update_cb(void *ctx, int16_t window_id) {
     DailyWorldIO *io = (DailyWorldIO *)ctx;
+    io->presentation.census_queue[io->presentation.census_window_updates & 15] = window_id;
     io->presentation.census_window_updates++;
     io->presentation.last_census_window = window_id;
 }

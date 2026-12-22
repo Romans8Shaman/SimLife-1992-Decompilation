@@ -555,8 +555,12 @@ bool MenuUi_on_mouse(MenuUi *self, const MenuBar *bar,
             if (t >= 0) {
                 if (self->open_menu >= 0 && t != self->open_menu)
                     open_dropdown(self, bar, state, t, false);
+                else if (self->open_menu >= 0)
+                    self->title = t;
                 else
-                    engage(self, t);
+                    self->title = t; /* hover highlight only:
+                                        engaging here swallowed
+                                        keys (session 27) */
             }
             return self->engaged;
         }
@@ -582,6 +586,24 @@ bool MenuUi_on_mouse(MenuUi *self, const MenuBar *bar,
             return true;
         }
         return true; /* modal loop owns the mouse while open */
+    }
+    if (kind == 2) { /* left up: press-drag-release activates */
+        if (!self->engaged) return false;
+        const int fi = flyout_item_at(self, bar, state, font, x, y);
+        if (fi >= 0 && popup_item_enabled(self, fi)) {
+            self->sub_item = fi;
+            return activate_sub_item(self, bar, out_command);
+        }
+        const int di = dropdown_item_at(self, bar, state, font, x, y);
+        if (di >= 0) {
+            const MenuItem *item = item_at(bar, self->open_menu, di);
+            if (item_enabled(state, item)) {
+                self->item = di;
+                return activate_item(self, bar, state, popups,
+                                     out_command);
+            }
+        }
+        return true; /* release elsewhere: menu stays open */
     }
     /* Left-button down. */
     if (in_bar) {
@@ -726,8 +748,7 @@ bool MenuUi_draw(MenuUi *self, const MenuBar *bar,
     for (size_t m = 0; m < bar->menus.size; ++m) {
         const int x = MenuUi_title_x(bar, fp, (int)m);
         const int w = MenuUi_title_width(bar, fp, (int)m);
-        const bool hot = self->engaged &&
-                         ((int)m == self->title ||
+        const bool hot = ((int)m == self->title ||
                           (int)m == self->open_menu);
         if (hot)
             Framebuffer_fill_rect(fb, x, 0, w, MENU_UI_BAR_HEIGHT - 1,

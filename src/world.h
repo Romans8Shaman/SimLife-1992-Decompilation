@@ -305,6 +305,13 @@ int32_t World_free_one_species(World *self, bool is_animal,
  * for menus/tests).  Randomize/populate now run because the
  * initialize hook is World-backed. */
 void World_scramble_extinct_species(World *self);
+int World_populate_species(World *self, bool is_animal, int species,
+                           int count, int placement, int grouping);
+int World_kill_species(World *self, bool is_animal, int species,
+                       int count);
+void World_build_world(World *self, int size_code);
+size_t World_species_alive(const World *self, bool is_animal,
+                           int species);
 /* Session 23 item 5: SpeciesLab/BiologyLab world operations.
  * World_population_to_prototype: _DoPopulation2Protoype
  * 4:0x5e54 on the selected proto (do_population2_prototype).

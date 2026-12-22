@@ -107,10 +107,26 @@ UiObject *GameInputHandler_find_object(GameInputHandler *self, int x, int y,
 static UiObject *input_find_object_preferred(GameInputHandler *self,
                                              int *x, int *y) {
     if (self->has_active_kind) {
-        *x -= self->active_origin_x;
-        *y -= self->active_origin_y;
-        return GameInputHandler_find_object(self, *x, *y,
-                                            &self->active_kind);
+        /* Session 27: panel first (translated), then the
+         * always-open ribbon/edit/map kinds at surface coords.
+         * The old exclusive filter killed the ribbon whenever
+         * a panel (or Map/Edit via menu) was active. */
+        int px = *x - self->active_origin_x;
+        int py = *y - self->active_origin_y;
+        UiObject *obj = GameInputHandler_find_object(
+            self, px, py, &self->active_kind);
+        if (obj) { *x = px; *y = py; return obj; }
+        for (size_t i = self->objects.size; i > 0; --i) {
+            UiObject *o = &self->objects.data[i - 1];
+            if (o->kind != UiWindowKind_Edit &&
+                o->kind != UiWindowKind_Map &&
+                o->kind != UiWindowKind_MapRibbon &&
+                o->kind != UiWindowKind_EditRibbon)
+                continue;
+            if (UiObject_contains(o, *x, *y)) return o;
+        }
+        *x = px; *y = py;
+        return NULL;
     }
     for (size_t i = self->objects.size; i > 0; --i) {
         UiObject *o = &self->objects.data[i - 1];
@@ -744,6 +760,9 @@ static Win16_Long input_on_scroll(GameInputHandler *self, const Win16Msg *msg,
 Win16_Long GameInputHandler_handle(GameInputHandler *self, const Win16Msg *msg,
                              const Win16InputAction *action) {
     ++self->state.events_handled;
+    if (self->sim)
+        self->sim->gOptionKey =
+            shim_modifier_keys().option_key ? 1 : 0;
     switch (action->kind) {
         case Win16InputActionKind_MouseProx:
             return input_on_mouse_move(self, action);

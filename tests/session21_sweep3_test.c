@@ -359,13 +359,13 @@ static void test_menu_mouse_edges(void) {
     Fx f;
     fx_init(&f);
     const MenuBar *bar = MainLoop_menu_bar(&f.loop);
-    /* Hover title engages; click empty bar area cancels and
-     * is swallowed (no click-through). */
-    CHECK(MainLoop_on_menu_mouse(&f.loop, NULL, 0, 10, 5, 640, 480),
-          "hover engages");
-    CHECK(MainLoop_menu_engaged(&f.loop), "engaged");
-    CHECK(MainLoop_on_menu_mouse(&f.loop, NULL, 1, 630, 5, 640, 480),
-          "empty-bar cancel swallowed");
+    /* Hover title highlights only (session 27: engaging on
+     * hover swallowed keys); empty-bar click not swallowed. */
+    CHECK(!MainLoop_on_menu_mouse(&f.loop, NULL, 0, 10, 5, 640, 480),
+          "hover does not engage");
+    CHECK(!MainLoop_menu_engaged(&f.loop), "not engaged");
+    CHECK(!MainLoop_on_menu_mouse(&f.loop, NULL, 1, 630, 5, 640, 480),
+          "empty-bar click passes");
     CHECK(!MainLoop_menu_engaged(&f.loop), "cancelled");
     /* Click title opens; border clicks do not activate. */
     const int tx = MenuUi_title_x(bar, NULL, 0);

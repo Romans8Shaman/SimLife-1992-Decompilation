@@ -233,9 +233,10 @@ static void loop_disaster(void *ctx, int id, bool on) {
 static void loop_tick(void *ctx, int ticks) {
     ((LoopCtx *)ctx)->world_ticks += ticks;
 }
-static void loop_save(void *ctx, bool save_as) {
+static bool loop_save(void *ctx, bool save_as) {
     (void)save_as;
     ++((LoopCtx *)ctx)->saves;
+    return true;
 }
 static void loop_tutor_msg(void *ctx, const TutorState *state) {
     (void)state;

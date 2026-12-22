@@ -126,7 +126,7 @@ typedef struct {
 } MainLoopTickWorldHook;
 typedef struct { void (*fn)(void *ctx); void *ctx; } MainLoopVoidHook;
 typedef struct {
-    void (*fn)(void *ctx, bool save_as);
+    bool (*fn)(void *ctx, bool save_as); /* true = saved */
     void *ctx;
 } MainLoopSaveGameHook;
 typedef struct {
@@ -205,6 +205,8 @@ typedef struct {
     /* _QBeep = MessageBeep (6 sites, sound_main trigger table);
      * session 13.  Unset = counted in sound.stats.beeps only. */
     MainLoopVoidHook beep;
+    /* Session 27: HELP buttons / label help -> WinHelp topic. */
+    MainLoopIntHook help_topic;
 } MainLoopHooks;
 void MainLoopHooks_init(MainLoopHooks *self);
 
@@ -395,6 +397,29 @@ typedef struct {
      * bodies are not lifted yet (0xc02-0xc04, 0xc07, 0xc08,
      * 0xc0b) are counted here, never faked. */
     uint64_t biolab_ignored_clicks;
+    /* Session 27: surface draw offset (menu bar height in
+     * main.c); panel origin/click geometry stay in authored
+     * coords, drawing adds this. */
+    int draw_offset_y;
+    /* Physics snapshot for Never Mind restore. */
+    SimState physics_snapshot;
+    bool physics_snapshot_valid;
+    /* Genome scratch (proto copy + animal inner copy). */
+    uint8_t genome_scratch_proto[1012];
+    uint8_t genome_scratch_inner[58];
+    bool genome_scratch_valid;
+    bool genome_scratch_plant;
+    int genome_gauges[23]; /* pending 0..255 (plant read on OK) */
+    /* Populate placement 0x12 land / 0x13 water / 0x18 anywhere. */
+    int populate_placement;
+    /* Build World pending gauge values 0..0x40 by object order
+     * 0x21c..0x224; -1 = untouched (use live field). */
+    int build_gauges[9];
+    /* Species strip scroll offsets (animal/plant). */
+    int strip_scroll[2];
+    /* Lab name ownership (rename display sync). */
+    int lab_name_species;
+    bool lab_name_plant;
 } MainPanelState;
 void MainPanelState_init(MainPanelState *self);
 
@@ -788,6 +813,7 @@ void MainLoop_set_species_lab_hooks(
 /* (Re)load editor/picture/gauges for the current selection
  * (_InitSpeciesLab); saves outgoing gauges first when a
  * different species was loaded.  False without hooks/proto. */
+void MainLoop_lab_flush_gauges(MainLoop *self);
 bool MainLoop_species_lab_reload(MainLoop *self);
 
 /* --- Modal dialog/news (session 15) ----------------------------- */
@@ -867,6 +893,10 @@ bool MainLoop_on_modal_key_ex(MainLoop *self, int vk, bool shift);
  * Escape closes, Up/Down scroll a line, PageUp/PageDown a page.
  * Returns true when consumed (viewer open). */
 bool MainLoop_on_help_key(MainLoop *self, int vk);
+bool MainLoop_on_panel_key(MainLoop *self, int vk);
+bool MainLoop_on_census_release(MainLoop *self, int x, int y);
+bool MainLoop_on_help_click(MainLoop *self, int x, int y,
+                            const ResolvedFont *font);
 /* Draw the open modal over fb; false when none is open.
  * Session 24: readable title/body/button labels.  The _ex form
  * resolves user-data strings (WINGALF type-10) and fonts from

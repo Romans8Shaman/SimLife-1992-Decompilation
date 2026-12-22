@@ -8,6 +8,8 @@
  * BioGameState one (both pre-existing); rename on include. */
 #define history_message_present dialog_history_message_present
 #include "dialog_render.h"
+#include "dump.h"
+#include "engine_loops.h"
 #undef history_message_present
 
 #include <stddef.h>
@@ -30,6 +32,11 @@ static void main_loop_log(MainLoop *self, const char *text) {
     if (self->hooks.log.fn) self->hooks.log.fn(self->hooks.log.ctx, text);
 }
 static void main_loop_open_window(MainLoop *self, int window_id);
+static void main_loop_help(MainLoop *self, int topic);
+static void main_loop_input_help_topic(void *ctx, int topic);
+static void main_loop_genome_apply_gauge(MainLoop *self, int idx,
+                                         int value);
+static int main_loop_lab_gauge_value(RectI rect, int px, int py);
 static void main_loop_close_window(MainLoop *self, int window_id);
 static void main_loop_on_menu_event(MainLoop *self, const MenuEvent *ev);
 static void main_loop_census_tutor(void *ctx, int tutor_id, int arg);
@@ -316,6 +323,10 @@ void MainLoop_init(MainLoop *self, SimState *sim, PcmSink *sink,
     self->sink = sink;
     if (hooks) {
         self->hooks = *hooks;
+    if (!self->hooks.help_topic.fn) {
+        self->hooks.help_topic.fn = main_loop_input_help_topic;
+        self->hooks.help_topic.ctx = self;
+    }
     } else {
         MainLoopHooks_init(&self->hooks);
     }
@@ -553,6 +564,7 @@ static MenuUiPopupHook main_loop_popup_hook(MainLoop *self) {
 bool MainLoop_on_menu_key(MainLoop *self, int vk, bool alt,
                           bool ctrl, bool shift) {
     if (self->modal.open || !self->menu_bar.has) return false;
+    if (shim_help_mode()) return false; /* help mode: no menu exec */
     int command = 0;
     const bool consumed = MenuUi_on_key(
         &self->menu_ui, &self->menu_bar.value, &self->menu_state,
@@ -564,6 +576,11 @@ bool MainLoop_on_menu_mouse(MainLoop *self, const ResolvedFont *font,
                             int kind, int x, int y, int surface_w,
                             int surface_h) {
     if (self->modal.open || !self->menu_bar.has) return false;
+    if (shim_help_mode() && kind == 1) {
+        shim_set_help_mode(false);
+        main_loop_help(self, 0x2e7);
+        return true;
+    }
     int command = 0;
     const bool consumed = MenuUi_on_mouse(
         &self->menu_ui, &self->menu_bar.value, &self->menu_state,
@@ -745,6 +762,7 @@ static bool main_loop_panel_object_rect(const MainLoop *self,
                                         int object_id, RectI *out);
 static bool main_loop_lab_commit(MainLoop *self);
 bool MainLoop_on_mouse_move(MainLoop *self, int x, int y) {
+    y -= self->panel.draw_offset_y; /* surface -> authored */
     CensusPopupState *popup = &self->panel.census_state.popup;
     if (!popup->open || popup->finished) return false;
     if (popup->kind == CensusPopup_Species) {
@@ -754,6 +772,34 @@ bool MainLoop_on_mouse_move(MainLoop *self, int x, int y) {
         return true;
     }
     popup->sel = census_popup_menu_hit(popup, x, y);
+    return true;
+}
+bool MainLoop_on_census_release(MainLoop *self, int x, int y) {
+    CensusPopupState *popup = &self->panel.census_state.popup;
+    if (!popup->open || popup->finished) return false;
+    y -= self->panel.draw_offset_y;
+    if (popup->kind == CensusPopup_Species)
+        census_popup_release_species(
+            popup, x, y, self->panel.census_state.zoo_present,
+            self->panel.census_state.leaf_present);
+    else
+        census_popup_choose(popup,
+                            census_popup_menu_hit(popup, x, y));
+    CensusProcResult r =
+        census_popup_resume(&self->panel.census_state,
+                            &self->panel.census_hooks);
+    self->panel.last_census_result = r;
+    CensusWindowKind target;
+    if (r.open_menu_index != 0 &&
+        census_kind_for_menu_index(r.open_menu_index, &target))
+        MainLoop_open_panel(self,
+                            MainPanel_from_census_kind(target));
+    else if (r.open_attractor)
+        MainLoop_open_panel(self, MainPanel_CensusAttractor);
+    else if (r.open_foodweb)
+        MainLoop_open_panel(self, MainPanel_CensusFoodWeb);
+    else if (r.close_current)
+        MainLoop_close_panel(self);
     return true;
 }
 bool MainLoop_rename_active(const MainLoop *self) {
@@ -813,14 +859,66 @@ bool MainLoop_on_char(MainLoop *self, int ch) {
 }
 bool MainLoop_on_panel_drag(MainLoop *self, int x, int y,
                             bool down) {
-    if (self->panel.active != MainPanel_SpeciesLab ||
-        !self->panel.lab_editor_loaded)
-        return false;
+    y -= self->panel.draw_offset_y; /* surface -> authored */
     if (!down) {
         const bool was = self->panel.lab_dragging;
         self->panel.lab_dragging = false;
         return was;
     }
+    /* Gauge drag (SpeciesLab/Climate/Build/Genome/Physics
+     * erosion): press/drag inside a gauge rect sets its value. */
+    {
+        static const struct { MainPanel panel; int lo, hi; } kG[] = {
+            {MainPanel_SpeciesLab, 0xd35, 0xd37},
+            {MainPanel_ClimateLab, 0x131a, 0x131c},
+            {MainPanel_WorldDesign, 0x21c, 0x224},
+            {MainPanel_AnimalGenome, 0xe66, 0xe7c},
+            {MainPanel_PlantGenome, 0xf29, 0xf31},
+            {MainPanel_Physics, 0x1078, 0x1078}};
+        for (size_t k = 0; k < sizeof kG / sizeof kG[0]; ++k) {
+            if (self->panel.active != kG[k].panel) continue;
+            for (int id = kG[k].lo; id <= kG[k].hi; ++id) {
+                RectI r; RectI_init(&r);
+                if (!main_loop_panel_object_rect(self, kG[k].panel,
+                                                 id, &r))
+                    continue;
+                if (x < r.left || x > r.right || y < r.top ||
+                    y > r.bottom)
+                    continue;
+                const int v = main_loop_lab_gauge_value(r, x, y);
+                if (kG[k].panel == MainPanel_SpeciesLab) {
+                    if (id == 0xd35)
+                        self->panel.lab_gauges.radiation = (uint8_t)v;
+                    else if (id == 0xd36)
+                        self->panel.lab_gauges.speciation = (uint8_t)v;
+                    else
+                        self->panel.lab_gauges.ga = (uint8_t)v;
+                    self->panel.lab_gauges_loaded = true;
+                } else if (kG[k].panel == MainPanel_ClimateLab) {
+                    int16_t *var = id == 0x131a
+                        ? &self->sim->gYearDayLenVar
+                        : id == 0x131b ? &self->sim->gYearRainfallVar
+                                       : &self->sim->gYearTempVar;
+                    *var = (int16_t)v;
+                } else if (kG[k].panel == MainPanel_WorldDesign) {
+                    self->panel.build_gauges[id - 0x21c] =
+                        v * 0x40 / 255;
+                } else if (kG[k].panel == MainPanel_Physics) {
+                    self->sim->gErosionFactor = (int16_t)v;
+                } else {
+                    main_loop_genome_apply_gauge(
+                        self,
+                        id - (kG[k].panel == MainPanel_AnimalGenome
+                                  ? 0xe66 : 0xf29), v);
+                }
+                return true;
+            }
+        }
+    }
+    if (self->panel.active != MainPanel_SpeciesLab ||
+        !self->panel.lab_editor_loaded ||
+        self->panel.lab_icon_popup_open)
+        return false; /* icon popup pick is a click, not paint */
     RectI rect;
     RectI_init(&rect);
     if (!main_loop_panel_object_rect(self, MainPanel_SpeciesLab,
@@ -1209,6 +1307,100 @@ void MainLoop_cancel_input_transients(MainLoop *self) {
     main_loop_clear_census_popup(self);
 }
 
+static void main_loop_help(MainLoop *self, int topic) {
+    if (self->hooks.help_topic.fn)
+        self->hooks.help_topic.fn(self->hooks.help_topic.ctx, topic);
+}
+/* Session 27 genome scratch load (animal: gauges write scratch
+ * per click; plant: gauge values held, read into scratch on OK). */
+static void main_loop_genome_load(MainLoop *self, bool plant) {
+    uint8_t *proto, *inner;
+    self->panel.genome_scratch_valid = false;
+    self->panel.genome_scratch_plant = plant;
+    if (!main_loop_lab_resolve(self, &proto, &inner)) return;
+    memcpy(self->panel.genome_scratch_proto, proto, 1012);
+    if (inner) memcpy(self->panel.genome_scratch_inner, inner, 58);
+    else memset(self->panel.genome_scratch_inner, 0, 58);
+    self->panel.genome_scratch_valid = true;
+    uint8_t *p = self->panel.genome_scratch_proto;
+    uint8_t *in = self->panel.genome_scratch_inner;
+    if (plant) {
+        int g[9] = {(p[0x4b] & 0x3f) << 2, (p[0x4c] & 7) << 5,
+                    (p[0x4c] & 0x38) << 2, p[0x46], p[0x44],
+                    p[0x45], p[0x48], p[0x47], p[0x49]};
+        for (int i = 0; i < 9; ++i) self->panel.genome_gauges[i] = g[i];
+    } else {
+        int g[23] = {p[0x4c] & 0xf0, (in[0x1e] & 0x0f) << 4,
+                     in[0x1e] & 0xf0, in[0x2c], p[0x49], in[0x29],
+                     p[0x47], p[0x4a], in[0x2a], in[0x1f], in[0x27],
+                     in[0x26], p[0x4b] & 0xf0, p[0x48], p[0x44],
+                     in[0x20], in[0x23], p[0x45], in[0x21], in[0x24],
+                     p[0x46], in[0x22], in[0x25]};
+        for (int i = 0; i < 23; ++i) self->panel.genome_gauges[i] = g[i];
+    }
+}
+static void main_loop_genome_apply_gauge(MainLoop *self, int idx,
+                                         int value) {
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    self->panel.genome_gauges[idx] = value;
+    if (self->panel.genome_scratch_plant ||
+        !self->panel.genome_scratch_valid)
+        return; /* plant: read on OK only */
+    uint8_t *p = self->panel.genome_scratch_proto;
+    uint8_t *in = self->panel.genome_scratch_inner;
+    switch (idx) {
+        case 0: p[0x4c] = (p[0x4c] & 0x0f) | (value & 0xf0); break;
+        case 1: in[0x1e] = (in[0x1e] & 0xf0) | ((value >> 4) & 0x0f); break;
+        case 2: in[0x1e] = (in[0x1e] & 0x0f) | (value & 0xf0); break;
+        case 3: in[0x2c] = (uint8_t)value; break;
+        case 4: p[0x49] = (uint8_t)value; break;
+        case 5: in[0x29] = (uint8_t)value; break;
+        case 6: p[0x47] = (uint8_t)value; break;
+        case 7: p[0x4a] = (uint8_t)value; break;
+        case 8: in[0x2a] = (uint8_t)value; break;
+        case 9: in[0x1f] = (uint8_t)value; break;
+        case 10: in[0x27] = (uint8_t)value; break;
+        case 11: in[0x26] = (uint8_t)value; break;
+        case 12: p[0x4b] = (p[0x4b] & 0x0f) | (value & 0xf0); break;
+        case 13: p[0x48] = (uint8_t)value; break;
+        case 14: p[0x44] = (uint8_t)value; break;
+        case 15: in[0x20] = (uint8_t)value; break;
+        case 16: in[0x23] = (uint8_t)value; break;
+        case 17: p[0x45] = (uint8_t)value; break;
+        case 18: in[0x21] = (uint8_t)value; break;
+        case 19: in[0x24] = (uint8_t)value; break;
+        case 20: p[0x46] = (uint8_t)value; break;
+        case 21: in[0x22] = (uint8_t)value; break;
+        case 22: in[0x25] = (uint8_t)value; break;
+    }
+}
+static bool main_loop_genome_commit(MainLoop *self) {
+    if (!self->panel.genome_scratch_valid) return false;
+    uint8_t *proto, *inner;
+    if (!main_loop_lab_resolve(self, &proto, &inner)) return false;
+    uint8_t *p = self->panel.genome_scratch_proto;
+    if (self->panel.genome_scratch_plant) {
+        int *g = self->panel.genome_gauges;
+        p[0x4b] = (p[0x4b] & 0xc0) | ((g[0] >> 2) & 0x3f);
+        p[0x4c] = (p[0x4c] & 0xc0) | ((g[1] >> 5) & 7) |
+                  ((g[2] >> 2) & 0x38);
+        p[0x46] = (uint8_t)g[3]; p[0x44] = (uint8_t)g[4];
+        p[0x45] = (uint8_t)g[5]; p[0x48] = (uint8_t)g[6];
+        p[0x47] = (uint8_t)g[7]; p[0x49] = (uint8_t)g[8];
+    }
+    /* copy_orgot_genome semantics: member head proto+0x44..0x4c
+     * (+ animal inner genes); name/picture/thresholds untouched. */
+    memcpy(proto + 0x44, p + 0x44, 9);
+    if (inner && !self->panel.genome_scratch_plant)
+        memcpy(inner, self->panel.genome_scratch_inner, 58);
+    make_species_consistent(proto,
+                            self->panel.genome_scratch_plant ? NULL
+                                                             : inner);
+    self->panel.genome_scratch_valid = false;
+    main_loop_lab_edited(self);
+    return true;
+}
 bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
     if (panel < MainPanel_None || panel > MainPanel_PlantGenome)
         return false;
@@ -1233,6 +1425,26 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
     }
     self->panel.active = panel;
     ++self->panel.opens;
+    self->species_popup_open = false; /* stale across panels */
+    if (panel == MainPanel_Physics) {
+        self->panel.physics_snapshot = *self->sim;
+        self->panel.physics_snapshot_valid = true;
+        self->sim->gPhysicsDialogOpen = 1;
+    }
+    if (panel == MainPanel_Populate) {
+        self->sim->gPopulateDialogOpen = 1;
+    }
+    if (panel == MainPanel_WorldDesign) {
+        self->sim->gBuildWorldDialogOpen = 1;
+        for (int i = 0; i < 9; ++i) self->panel.build_gauges[i] = -1;
+    }
+    if (panel == MainPanel_AnimalGenome ||
+        panel == MainPanel_PlantGenome) {
+        self->sim->gAnimalGenomeEdOpen =
+            panel == MainPanel_AnimalGenome ? 1 : 0;
+        main_loop_genome_load(self,
+                              panel == MainPanel_PlantGenome);
+    }
     /* Hunt 7: _OpenCensus* tutor producers (delay 0x96):
      * Diversity 10:0x4e16->0x529, FoodWeb 10:0x713b->0x52c,
      * GenePool 10:0xb5d2->0x530, Graph 10:0x1189->0x533,
@@ -1268,6 +1480,13 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
 
 void MainLoop_close_panel(MainLoop *self) {
     if (self->panel.active == MainPanel_None) return;
+    self->species_popup_open = false;
+    self->sim->gPopulateDialogOpen = 0;
+    self->sim->gBuildWorldDialogOpen = 0;
+    self->sim->gPhysicsDialogOpen = 0;
+    self->sim->gAnimalGenomeEdOpen = 0;
+    self->panel.genome_scratch_valid = false;
+    self->panel.physics_snapshot_valid = false;
     main_loop_clear_census_popup(self);
     main_loop_clear_lab_transients(self);
     if (self->panel.active == MainPanel_SpeciesLab)
@@ -1287,6 +1506,12 @@ void MainLoop_set_panel_species(MainLoop *self, bool plant_mode,
     if (selected > 31) selected = 31;
     const bool changed = self->panel.bio.plant_mode != plant_mode ||
                          self->panel.bio.species_index != selected;
+    /* Session 27: save outgoing gauges while bio still names
+     * the outgoing species; overwriting first made reload save
+     * them into the NEW species (cross-write corruption). */
+    if (changed && self->panel.active == MainPanel_SpeciesLab &&
+        self->panel.lab_gauges_loaded)
+        main_loop_lab_save_gauges(self);
     self->panel.bio.plant_mode = plant_mode;
     for (int i = 0; i < 32; ++i)
         self->panel.bio.species_present[i] = present && present[i];
@@ -1295,6 +1520,7 @@ void MainLoop_set_panel_species(MainLoop *self, bool plant_mode,
      * load the new editor/picture/gauges (session 15).  The
      * per-frame sync in main.c passes the same selection, so
      * this does not reload under the user's edits. */
+    if (changed) self->species_popup_open = false;
     if (changed && self->panel.active == MainPanel_SpeciesLab)
         MainLoop_species_lab_reload(self);
 }
@@ -1450,6 +1676,10 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
         GameInputHandler_set_active_origin(self->input, ox, oy);
     self->panel.surface_w = fb->width;
     self->panel.surface_h = fb->height;
+    /* Session 27: authored origin + menu-bar offset for
+     * drawing; input origin above stays authored so shim
+     * coords (surface - menu height) hit the drawn panel. */
+    oy += self->panel.draw_offset_y;
     /* Session 13: background census windows (Shift-kept open)
      * draw first, foreground panel overpaints.  Overlay kinds
      * only; graph/diversity keep their dedicated draws when
@@ -1514,8 +1744,9 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                         canvas.bottom - canvas.top >= 15) {
                         const int cols =
                             self->panel.bio.plant_mode ? 4 : 8;
-                        const int gx = ox + canvas.left;
-                        const int gy = oy + canvas.top;
+                        const int gx = canvas.left;
+                        const int gy = canvas.top +
+                                       self->panel.draw_offset_y;
                         const int cw = (canvas.right - canvas.left +
                                         1) /
                                        cols;
@@ -1545,10 +1776,13 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                             const int cy =
                                 self->panel.lab_icon_choice / cols;
                             if (cy < 8)
-                                Framebuffer_fill_rect(
-                                    fb, gx + cx * cw + 1,
-                                    gy + cy * chh + 1, cw - 1,
-                                    chh - 1, 12);
+                                panel_outline_rect(
+                                    fb,
+                                    RectI_make(gx + cx * cw + 1,
+                                               gy + cy * chh + 1,
+                                               gx + (cx + 1) * cw - 1,
+                                               gy + (cy + 1) * chh - 1),
+                                    12, 2);
                         }
                     }
                 }
@@ -1727,14 +1961,22 @@ static void main_loop_lab_save_gauges(MainLoop *self) {
     ++self->panel.lab_gauge_saves;
     main_loop_lab_edited(self);
 }
+void MainLoop_lab_flush_gauges(MainLoop *self) {
+    if (self->panel.lab_gauges_loaded)
+        main_loop_lab_save_gauges(self);
+}
 bool MainLoop_species_lab_reload(MainLoop *self) {
     /* Save the outgoing species' gauges first (_InitSpeciesLab
      * head, 8:0x175a), unless this is the same load. */
+    /* Save outgoing gauges only while the editor selection
+     * still matches bio; set_panel_species already saved
+     * before switching, and saving here after a switch would
+     * cross-write the old gauges into the new species. */
     if (self->panel.lab_editor_loaded &&
-        (self->panel.lab_editor.plant_mode !=
-             self->panel.bio.plant_mode ||
-         self->panel.lab_editor.species_index !=
-             self->panel.bio.species_index))
+        self->panel.lab_editor.plant_mode ==
+            self->panel.bio.plant_mode &&
+        self->panel.lab_editor.species_index ==
+            self->panel.bio.species_index)
         main_loop_lab_save_gauges(self);
     uint8_t *proto, *inner;
     if (!self->panel.lab_hooks.tiles ||
@@ -1767,6 +2009,8 @@ bool MainLoop_species_lab_reload(MainLoop *self) {
         while (n < 31 && proto[0xc + n] != 0) ++n;
         memcpy(self->panel.lab_species_name, proto + 0xc, n);
         self->panel.lab_species_name[n] = '\0';
+        self->panel.lab_name_species = self->panel.bio.species_index;
+        self->panel.lab_name_plant = self->panel.bio.plant_mode;
     }
     return true;
 }
@@ -1967,8 +2211,15 @@ void MainLoop_restart_simulation(MainLoop *self) {
         (int64_t)(self->clock_ms / kTickCountDivisorMs);
 }
 static int main_loop_modal_bitmap(int kind, int code) {
-    return kind == MainModal_DisasterOver ? kDisasterOverBitmapId
-                                          : code;
+    /* Session 27: small disaster codes 0..5 paint bitmaps
+     * 8004..8009; general/save dialog ids are NOT picture ids
+     * (was: blitted over the body). */
+    if (kind == MainModal_DisasterOver) return kDisasterOverBitmapId;
+    if (kind == MainModal_Disaster && code >= 0 && code <= 5)
+        return 8004 + code;
+    if (kind == MainModal_Disaster && code >= 8000 && code <= 8009)
+        return code;
+    return 0;
 }
 static bool main_loop_modal_present(MainLoop *self, int kind, int code,
                                     int news_index, int news_event,
@@ -2059,14 +2310,15 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
     if (kind == MainModal_SavePrompt) {
         /* _YesNoCancelDialog restarts on Cancel/Yes/No;
          * _CheckSaveGame: Cancel -> 0, No -> 1, Yes ->
-         * _SaveGame(0) result.  The port save hook is void:
-         * present = saved, absent = cannot save, abort. */
+         * _SaveGame(0) result.  Save hook returns success. */
         MainLoop_restart_simulation(self);
         if (box_result == 7) {
             return_value = 1;
-        } else if (box_result == 6 && self->hooks.save_game.fn) {
-            self->hooks.save_game.fn(self->hooks.save_game.ctx,
-                                     false);
+        } else if (box_result == 6 && self->hooks.save_game.fn &&
+                   self->hooks.save_game.fn(
+                       self->hooks.save_game.ctx, false)) {
+            /* Yes only proceeds when the save succeeded;
+             * failure/no path aborts instead of discarding. */
             return_value = 1;
         } else {
             return_value = 0;
@@ -2204,9 +2456,9 @@ bool MainLoop_on_help_key(MainLoop *self, int vk) {
         case kVkEscape: MainLoop_close_help(self); break;
         case kVkUp: MainLoop_scroll_help(self, -1); break;
         case kVkDown: MainLoop_scroll_help(self, 1); break;
-        case 0x21: MainLoop_scroll_help(self, -28); break; /* PgUp */
-        case 0x22: MainLoop_scroll_help(self, 28); break;  /* PgDn */
-        case kVkSpace: MainLoop_scroll_help(self, 28); break;
+        case 0x21: MainLoop_scroll_help(self, -26); break; /* PgUp */
+        case 0x22: MainLoop_scroll_help(self, 26); break;  /* PgDn */
+        case kVkSpace: MainLoop_scroll_help(self, 26); break;
         case 0x24: /* Home */
             MainLoop_scroll_help(self, -1000000);
             break;
@@ -2228,6 +2480,57 @@ bool MainLoop_on_help_key(MainLoop *self, int vk) {
  * general dialogs); disaster/news text was built in DGROUP by
  * the original and is not in the archive, so those use short
  * port-authored labels naming the event (never bars/ticks). */
+bool MainLoop_on_panel_key(MainLoop *self, int vk) {
+    if (self->modal.open || self->panel.active == MainPanel_None)
+        return false;
+    if (vk != kVkEscape) return false;
+    /* Esc closes BioLab/Climate/Census/etc. (no close button
+     * was reachable); dialogs cancel with their semantics. */
+    if (self->panel.active == MainPanel_Physics &&
+        self->panel.physics_snapshot_valid) {
+        *self->sim = self->panel.physics_snapshot;
+        make_physics_consistent(self->sim, NULL);
+    }
+    self->panel.genome_scratch_valid = false;
+    MainLoop_close_panel(self);
+    return true;
+}
+bool MainLoop_on_help_click(MainLoop *self, int x, int y,
+                            const ResolvedFont *font) {
+    if (!MainLoop_help_open(self)) return false;
+    ResolvedFont fallback = embedded_font();
+    if (!font || !ResolvedFont_ok(font)) font = &fallback;
+    const int line_h = (font->height > 0 ? font->height : 12) + 2;
+    if (y < 56 || x < 50) return true; /* viewer owns click */
+    const size_t line = self->help_view.scroll_line +
+                        (size_t)((y - 56) / line_h);
+    if (line >= winhelp_view_line_count(&self->help_view))
+        return true;
+    const char *text = winhelp_view_line(&self->help_view, line);
+    if (!text) return true;
+    size_t col = 0;
+    while (text[col]) {
+        const int w = text_width(
+            font, sl_string_view_n(text, col + 1));
+        if (50 + w > x) break;
+        ++col;
+    }
+    const size_t plain =
+        winhelp_view_line_plain_offset(&self->help_view, line) + col;
+    const WinHelpTopic *topic = self->help_view.topic;
+    for (size_t i = 0; topic && i < topic->hotspots.size; ++i) {
+        const WinHelpHotspot *h = &topic->hotspots.data[i];
+        if (plain < h->text_start || plain >= h->text_end)
+            continue;
+        const WinHelpTopic *target =
+            winhelp_document_follow_hotspot(&self->help_doc, topic, i);
+        if (target)
+            winhelp_view_open_topic(&self->help_view,
+                                    &self->help_doc, target, 64);
+        return true;
+    }
+    return true;
+}
 static void modal_sanitize(SlString *text) {
     for (size_t i = 0; i < text->size; ++i) {
         const uint8_t ch = (uint8_t)text->data[i];
@@ -2316,8 +2619,9 @@ static void modal_disaster_text(int code, SlString *title,
             break;
         default: break;
     }
-    sl_string_assign(title, name);
-    sl_string_assign(body, what);
+    (void)name; (void)what;
+    sl_string_assign(title, "SimLife Message");
+    sl_string_clear(body);
 }
 static void modal_news_text(int news, SlString *title,
                             SlString *body) {
@@ -2379,9 +2683,31 @@ static void modal_resolve_text(MainLoop *self, DrawContext *ctx,
         case MainModal_Disaster:
             modal_disaster_text(self->modal.code, title, body);
             break;
-        case MainModal_DisasterOver:
+        case MainModal_DisasterOver: {
             modal_news_text(self->modal.news_index, title, body);
+            /* Original news strings: WINGALF type-4 table 1001,
+             * ptrs[i] = parsed[i-1] (proven shift), so the
+             * news index reads parsed[news-1]. */
+            if (ctx && ctx->archive && self->modal.news_index >= 1) {
+                SlConstByteSpan payload;
+                if (WingalfArchive_find_payload(ctx->archive, 1001,
+                                                4, NULL, &payload)) {
+                    DumpStringTable table;
+                    DumpStringTable_init(&table);
+                    if (dump_string_table_parse(payload, &table)) {
+                        const char *s = dump_string_table_get(
+                            &table,
+                            (size_t)(self->modal.news_index - 1));
+                        if (s && s[0]) {
+                            sl_string_assign(body, s);
+                            modal_sanitize(body);
+                        }
+                    }
+                    DumpStringTable_free(&table);
+                }
+            }
             break;
+        }
         default:
             sl_string_assign(body, "Choose an option.");
             break;
@@ -2453,17 +2779,17 @@ bool MainLoop_load_help(MainLoop *self, SlConstByteSpan hlp_bytes) {
 bool MainLoop_open_help_contents(MainLoop *self) {
     return self->help_loaded &&
            winhelp_view_open_contents(&self->help_view,
-                                      &self->help_doc, 72);
+                                      &self->help_doc, 64);
 }
 bool MainLoop_open_help_context(MainLoop *self,
                                 uint32_t context_id) {
     return self->help_loaded &&
            winhelp_view_open_context_id(&self->help_view,
                                         &self->help_doc,
-                                        context_id, 72);
+                                        context_id, 64);
 }
 void MainLoop_scroll_help(MainLoop *self, int delta_lines) {
-    winhelp_view_scroll(&self->help_view, delta_lines, 28);
+    winhelp_view_scroll(&self->help_view, delta_lines, 26);
 }
 void MainLoop_close_help(MainLoop *self) {
     winhelp_view_close(&self->help_view);
@@ -2511,6 +2837,41 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
             draw_text_clipped(fb, RectI_make(44, y, 596, y + line_h - 1),
                               50, y, sl_string_view(text), &font, 0,
                               sl_optional_u8_some(15));
+    }
+    /* Hotspot underlines (green) over visible lines. */
+    {
+        const WinHelpTopic *t = self->help_view.topic;
+        for (size_t i = 0; t && i < t->hotspots.size; ++i) {
+            const WinHelpHotspot *h = &t->hotspots.data[i];
+            if (!h->underlined) continue;
+            for (size_t v = 0;; ++v) {
+                const int y = 56 + (int)v * line_h;
+                if (y + line_h > text_bottom) break;
+                const size_t line = self->help_view.scroll_line + v;
+                if (line >= total) break;
+                const size_t off =
+                    winhelp_view_line_plain_offset(&self->help_view,
+                                                   line);
+                const char *text =
+                    winhelp_view_line(&self->help_view, line);
+                if (!text) continue;
+                const size_t line_end = off + strlen(text);
+                if (h->text_end <= off || h->text_start >= line_end)
+                    continue;
+                const size_t a = h->text_start > off
+                                     ? h->text_start - off : 0;
+                const size_t b = h->text_end < line_end
+                                     ? h->text_end - off
+                                     : strlen(text);
+                const int x1 = 50 + text_width(
+                    &font, sl_string_view_n(text, a));
+                const int x2 = 50 + text_width(
+                    &font, sl_string_view_n(text, b));
+                if (x2 > x1)
+                    Framebuffer_fill_rect(fb, x1, y + line_h - 2,
+                                          x2 - x1, 1, 2);
+            }
+        }
     }
     draw_text_clipped(
         fb, RectI_make(44, 430, 596, 449), 50, 432,
@@ -2731,17 +3092,40 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                     p->populate_mode = 11;
                     return true;
                 case 0x605:
+                    p->populate_placement = 0x12; /* land */
+                    self->sim->gPopulatePlacement = 0x12;
                     MainLoop_tutor_response(self, 0x513, 0x96);
                     MainLoop_tutor_response(self, 0x51f, 0x96);
                     return true;
                 case 0x606:
+                    p->populate_placement = 0x13; /* water */
+                    self->sim->gPopulatePlacement = 0x13;
                     MainLoop_tutor_response(self, 0x522, 0x96);
                     return true;
                 case 0x607:
+                    p->populate_placement = 0x18; /* anywhere */
+                    self->sim->gPopulatePlacement = 0x18;
                     return true;
-                case 0x60c: /* species select popup */
-                    p->populate_species =
-                        (p->populate_species + 1) & 31;
+                case 0x60c: /* species select popup: cycle only
+                             * present species; Shift toggles
+                             * animal/plant (plant was unreachable) */
+                    if (ev->modifier_word & 1) {
+                        p->populate_plant = !p->populate_plant;
+                        p->populate_species = 0;
+                    } else {
+                        int next = p->populate_species;
+                        for (int i = 0; i < 32; ++i) {
+                            next = (next + 1) & 31;
+                            if (p->bio.species_present[next] &&
+                                p->populate_plant ==
+                                    p->bio.plant_mode)
+                                break;
+                            if (p->populate_plant !=
+                                p->bio.plant_mode)
+                                break; /* presence unknown: step */
+                        }
+                        p->populate_species = next;
+                    }
                     MainLoop_tutor_response(
                         self, p->populate_plant ? 0x51d : 0x514,
                         400);
@@ -2771,10 +3155,10 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                     self->sim->gPopulatePlaceNumber =
                         (int16_t)p->populate_count;
                     return true;
-                case 0x60f: /* help text 0x46f: producer 0x511
-                             * (+ _DoHelpText's 0x549) */
+                case 0x60f: /* help text 0x46f */
                     MainLoop_tutor_response(self, 0x549, 0x96);
                     MainLoop_tutor_response(self, 0x511, 0x96);
+                    main_loop_help(self, 0x46f);
                     return true;
                 case 0x608: /* Make it so: place or kill, then
                              * producers 0x520/0x523/0x516 */
@@ -2782,7 +3166,9 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                         main_loop_dialog_action(
                             self, 2, p->populate_count,
                             p->populate_species |
-                                (p->populate_plant ? 0x100 : 0));
+                                (p->populate_plant ? 0x100 : 0) |
+                                (p->populate_placement << 16) |
+                                (p->populate_mode << 24));
                     else {
                         MainLoop_tutor_response(self, 0x520, 0x96);
                         MainLoop_tutor_response(self, 0x523, 0x96);
@@ -2790,7 +3176,9 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                         main_loop_dialog_action(
                             self, 1, p->populate_count,
                             p->populate_species |
-                                (p->populate_plant ? 0x100 : 0));
+                                (p->populate_plant ? 0x100 : 0) |
+                                (p->populate_placement << 16) |
+                                (p->populate_mode << 24));
                     }
                     return main_loop_dialog_close(self, 0x510,
                                                   0x515, 0x51b,
@@ -2808,116 +3196,294 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                 case 0x20e: p->world_size_code = 1; return true;
                 case 0x20f: p->world_size_code = 4; return true;
                 case 0x210: p->world_size_code = 0x10; return true;
-                case 0x211: /* cancel */
+                case 0x211: /* Never Mind: discard pending */
+                    for (int i = 0; i < 9; ++i)
+                        p->build_gauges[i] = -1;
                     return main_loop_dialog_close(self, 0x4f3,
                                                   0x4fa, -1, -1);
-                case 0x212: /* OK: build + producer 0x4fb */
+                case 0x212: { /* Make It So: write gauges to fields */
+                    int16_t *fields[9] = {
+                        &self->sim->gTempPct, &self->sim->gRegionalPct,
+                        &self->sim->gHumidPct, &self->sim->gWaterPct,
+                        &self->sim->gMountainsPct, &self->sim->gToxinsPct,
+                        &self->sim->gMutagensPct, &self->sim->gFoodPct,
+                        &self->sim->gWallsPct};
+                    for (int i = 0; i < 9; ++i)
+                        if (p->build_gauges[i] >= 0)
+                            *fields[i] = (int16_t)p->build_gauges[i];
+                    self->sim->gWorldSize = (int16_t)p->world_size_code;
                     MainLoop_tutor_response(self, 0x4fb, 0x96);
                     main_loop_dialog_action(self, 3,
                                             p->world_size_code,
                                             (int)p->world_options);
                     return main_loop_dialog_close(self, 0x4f3,
                                                   0x4fa, -1, -1);
-                case 0x21f:
-                    MainLoop_tutor_response(self, 0x4f7, 0x96);
-                    return true;
-                case 0x220:
-                    MainLoop_tutor_response(self, 0x4f6, 0x96);
-                    return true;
-                case 0x223:
-                    MainLoop_tutor_response(self, 0x4f9, 0x96);
-                    return true;
-                case 0x224:
-                    MainLoop_tutor_response(self, 0x4f8, 0x96);
-                    return true;
-                case 0x225: case 0x227: case 0x228:
-                    /* _DoHelpText producer 0x549 */
-                    MainLoop_tutor_response(self, 0x549, 0x96);
-                    return true;
+                }
+                case 0x225: main_loop_help(self, 2000); return true;
                 default:
-                    if (id >= 0x213 && id <= 0x21e) {
-                        p->world_options ^= 1u << (id - 0x213);
+                    if (id >= 0x21c && id <= 0x224) {
+                        /* Gauge click: pending value from click
+                         * position (drag handled in panel_drag). */
+                        RectI r; RectI_init(&r);
+                        int v = 0x20;
+                        if (main_loop_panel_object_rect(self, panel,
+                                                        id, &r))
+                            v = main_loop_lab_gauge_value(
+                                    r, ev->x + p->origin_x,
+                                    ev->y + p->origin_y) *
+                                0x40 / 255;
+                        p->build_gauges[id - 0x21c] = v;
+                        if (id == 0x21f)
+                            MainLoop_tutor_response(self, 0x4f7, 0x96);
+                        if (id == 0x220)
+                            MainLoop_tutor_response(self, 0x4f6, 0x96);
+                        if (id == 0x223)
+                            MainLoop_tutor_response(self, 0x4f9, 0x96);
+                        if (id == 0x224)
+                            MainLoop_tutor_response(self, 0x4f8, 0x96);
                         return true;
                     }
+                    if (id >= 0x213 && id <= 0x21b) {
+                        static const int kHelp[9] = {
+                            0x466, 0x464, 0x465, 0x46a, 0x46c,
+                            0x46b, 0x46d, 0x467, 0x468};
+                        main_loop_help(self, kHelp[id - 0x213]);
+                        return true;
+                    }
+                    if (id == 0x227) { main_loop_help(self, 0x469); return true; }
+                    if (id == 0x228) { main_loop_help(self, 0x46e); return true; }
                     return false;
             }
-        case MainPanel_Physics:
-            if (id == 0x1050 || id == 0x4f) {
-                /* Reset defaults: _InitializeLawsOfPhysics +
-                 * _MakePhysicsConsistent, producer 0x54a. */
+        case MainPanel_Physics: {
+            if (id == 0x1050) { /* Set Defaults */
                 initialize_laws_of_physics(self->sim);
                 make_physics_consistent(self->sim, NULL);
                 MainLoop_tutor_response(self, 0x54a, 0x96);
                 return true;
             }
-            if (id == 0xfa0d || id == 0x1051 || id == 0x1052) {
-                /* Close: producer 0x54d, bag range 547-54c. */
+            if (id == 0x1051) { /* Make It So */
+                make_physics_consistent(self->sim, NULL);
                 MainLoop_tutor_response(self, 0x54d, 0x96);
                 return main_loop_dialog_close(self, 0x547, 0x54c,
                                               -1, -1);
             }
-            if (id >= 0x1000 && id < 0x1100) {
-                /* Session 26: click a value to step its
-                 * exponent (Shift steps down). */
-                int16_t *fields[] = {
-                    &self->sim->gSwimCostExp,
-                    &self->sim->gWalkCostExp,
-                    &self->sim->gClimbCostExp,
-                    &self->sim->gFlyCostExp,
-                    &self->sim->gAnimalFoodValueExp,
-                    &self->sim->gPlantFoodValueExp,
-                    &self->sim->gFilterFoodValueExp,
-                    &self->sim->gFruitFoodValueExp,
-                    &self->sim->gNectarFoodValueExp,
-                    &self->sim->gSeedsFoodValueExp,
-                    &self->sim->gGestationCostExp,
-                    &self->sim->gGrowthCostExp,
-                    &self->sim->gHealingCostExp,
-                    &self->sim->gLifeSpanExp,
-                    &self->sim->gMutationExp};
-                const int idx = (id - 0x1000) %
-                                (int)(sizeof fields /
-                                      sizeof fields[0]);
-                *fields[idx] = (int16_t)(
-                    *fields[idx] +
-                    ((ev->modifier_word & 1) ? -1 : 1));
+            if (id == 0x1052 || id == 0xfa1b) { /* Never Mind */
+                if (p->physics_snapshot_valid)
+                    *self->sim = p->physics_snapshot;
+                make_physics_consistent(self->sim, NULL);
+                return main_loop_dialog_close(self, 0x547, 0x54c,
+                                              -1, -1);
+            }
+            if (id == 0x1078) { /* erosion gauge */
+                RectI r; RectI_init(&r);
+                if (main_loop_panel_object_rect(self, panel, id, &r))
+                    self->sim->gErosionFactor = (int16_t)
+                        main_loop_lab_gauge_value(
+                            r, ev->x + p->origin_x,
+                            ev->y + p->origin_y);
+                return true;
+            }
+            /* Popup arrows only (format id + 3): step the field
+             * the row actually shows, clamped to its range.
+             * Shift steps down.  Label clicks are help. */
+            {
+                struct PhysRow { int arrow; int16_t *field;
+                                 int lo, hi, step; };
+                SimState *s = self->sim;
+                struct PhysRow rows[] = {
+                    {0x1005, &s->gSwimCostExp, 0, 4, 1},
+                    {0x1009 - 1, &s->gWalkCostExp, 0, 4, 1},
+                    {0x100c - 1, &s->gClimbCostExp, 0, 4, 1},
+                    {0x1010 - 1, &s->gFlyCostExp, 0, 4, 1},
+                    {0x1013 - 1, &s->gAnimalFoodValueExp, 0, 4, 1},
+                    {0x1016 - 1, &s->gPlantFoodValueExp, 0, 4, 1},
+                    {0x1019 - 1, &s->gFilterFoodValueExp, 0, 4, 1},
+                    {0x101c - 1, &s->gFruitFoodValueExp, 0, 4, 1},
+                    {0x101f - 1, &s->gNectarFoodValueExp, 0, 4, 1},
+                    {0x1022, &s->gSeedsFoodValueExp, 0, 4, 1},
+                    {0x1031 - 1, &s->gPreGestationCostExp, 3, 7, 1},
+                    {0x1034 - 1, &s->gPreGrowthCostExp, 9, 13, 1},
+                    {0x1037, &s->gHealingCostExp, 0, 4, 1},
+                    {0x103c, &s->gToxinHealthCostExp, 7, 11, 1},
+                    {0x1040 - 1, &s->gPlagueHealthCostExp, 7, 11, 1},
+                    {0x1043 - 1, &s->gOldAgeHealthCostExp, 7, 11, 1},
+                    {0x1046 - 1, &s->gCrowdingHealthCostExp, 7, 11, 1},
+                    {0x1049, &s->gBattleHealthCostExp, 7, 11, 1},
+                    {0x104d - 1, &s->gPlantFoodFactor, 8, 12, 1},
+                    {0x1050 - 1, &s->gPlantEvapFactor, 4, 8, 1},
+                    {0x1061 - 1, &s->gAnimalNumFactor, 1, 7, 1},
+                    {0x1064 - 1, &s->gMutationExp, -1, 8, 2},
+                    {0x1070, &s->gLifeSpanExp, 0, 4, 1},
+                };
+                for (size_t i = 0; i < sizeof rows / sizeof rows[0];
+                     ++i) {
+                    if (rows[i].arrow != id) continue;
+                    int v = *rows[i].field +
+                            ((ev->modifier_word & 1) ? -rows[i].step
+                                                     : rows[i].step);
+                    /* Mutation sequence -1,0,2,4,6,8. */
+                    if (rows[i].field == &s->gMutationExp &&
+                        v == 1) v = (ev->modifier_word & 1) ? 0 : 2;
+                    if (v < rows[i].lo) v = rows[i].lo;
+                    if (v > rows[i].hi) v = rows[i].hi;
+                    *rows[i].field = (int16_t)v;
+                    make_physics_consistent(self->sim, NULL);
+                    return true;
+                }
+            }
+            if (id == 0x1066) { /* plant limit sequence */
+                static const int kVals[8] = {127, 63, 31, 15,
+                                             7, 3, 1, 255};
+                int idx = 7;
+                for (int i = 0; i < 8; ++i)
+                    if (self->sim->gPlantNumFactor == kVals[i])
+                        idx = i;
+                idx += (ev->modifier_word & 1) ? -1 : 1;
+                if (idx < 0) idx = 0;
+                if (idx > 7) idx = 7;
+                self->sim->gPlantNumFactor = (int16_t)kVals[idx];
                 make_physics_consistent(self->sim, NULL);
                 return true;
             }
+            if (id == 0x1069 || id == 0x106c) {
+                int32_t *f = id == 0x1069 ? &self->sim->gDaysPerYearExp
+                                          : &self->sim->gTicksPerDayExp;
+                *f += (ev->modifier_word & 1) ? -1 : 1;
+                if (*f < 0) *f = 0;
+                if (*f > 8) *f = 8;
+                make_physics_consistent(self->sim, NULL);
+                return true;
+            }
+            if (id >= 0x1000 && id < 0x1080) {
+                main_loop_help(self, 0x42d + ((id - 0x1000) & 0x1f));
+                return true;
+            }
             return false;
+        }
         case MainPanel_AnimalGenome:
-        case MainPanel_PlantGenome:
-            if (id == 0xfa0d || id == 0xe09 || id == 0xf0a) {
-                /* OK close: producer 0x4e1 (animal; plant
-                 * shares the range check 0x4dd-0x4e0). */
+        case MainPanel_PlantGenome: {
+            const bool plant = panel == MainPanel_PlantGenome;
+            const int ok_id = plant ? 0xf0a : 0xe09;
+            const int cancel_id = plant ? 0xf09 : 0xe08;
+            if (id == ok_id || id == 0xfa0d) {
+                main_loop_genome_commit(self);
                 MainLoop_tutor_response(self, 0x4e1, 0x96);
                 return main_loop_dialog_close(self, 0x4dd, 0x4e0,
                                               -1, -1);
             }
-            if (id == 0xfa1b || id == 0xe08 || id == 0xf09)
+            if (id == cancel_id || id == 0xfa1b) {
+                p->genome_scratch_valid = false; /* discard */
                 return main_loop_dialog_close(self, 0x4dd, 0x4e0,
                                               -1, -1);
-            if (id == 0xe0e) {
-                /* Gender gene case: producer 0x4e0. */
-                MainLoop_tutor_response(self, 0x4e0, 0x96);
+            }
+            if (!p->genome_scratch_valid)
+                main_loop_genome_load(self, plant);
+            uint8_t *sp = p->genome_scratch_proto;
+            uint8_t *si = p->genome_scratch_inner;
+            if (!plant && id >= 0xe66 && id <= 0xe7c) {
+                RectI r; RectI_init(&r);
+                int v = p->genome_gauges[id - 0xe66];
+                if (main_loop_panel_object_rect(self, panel, id, &r))
+                    v = main_loop_lab_gauge_value(
+                        r, ev->x + p->origin_x, ev->y + p->origin_y);
+                main_loop_genome_apply_gauge(self, id - 0xe66, v);
                 return true;
             }
-            if ((id & 0xff00) ==
-                (panel == MainPanel_AnimalGenome ? 0xe00 : 0xf00)) {
-                /* Session 26: visible feedback - cycle the
-                 * genome threshold gauges shown in SpeciesLab. */
-                uint8_t *g = (id & 3) == 0
-                                 ? &self->panel.lab_gauges.radiation
-                             : (id & 3) == 1
-                                 ? &self->panel.lab_gauges.speciation
-                                 : &self->panel.lab_gauges.ga;
-                *g = (uint8_t)(*g + ((ev->modifier_word & 1)
-                                         ? 255
-                                         : 1));
-                self->panel.lab_gauges_loaded = true;
+            if (plant && id >= 0xf29 && id <= 0xf31) {
+                RectI r; RectI_init(&r);
+                int v = p->genome_gauges[id - 0xf29];
+                if (main_loop_panel_object_rect(self, panel, id, &r))
+                    v = main_loop_lab_gauge_value(
+                        r, ev->x + p->origin_x, ev->y + p->origin_y);
+                main_loop_genome_apply_gauge(self, id - 0xf29, v);
+                return true;
+            }
+            if (!plant) {
+                /* Yes/No toggles: walk/climb/swim/fly proto+0x4c
+                 * bits 0..3; diet inner+0x28 bits. */
+                static const struct { int id, byte_off, bit, inner; }
+                    kTog[] = {{0xe03, 0x4c, 0, 0}, {0xe0f, 0x4c, 1, 0},
+                              {0xe10, 0x4c, 2, 0}, {0xe11, 0x4c, 3, 0},
+                              {0xe12, 0x28, 5, 1}, {0xe14, 0x28, 6, 1},
+                              {0xe15, 0x28, 7, 1}, {0xe16, 0x28, 4, 1},
+                              {0xe17, 0x28, 3, 1}, {0xe18, 0x28, 2, 1}};
+                for (size_t i = 0; i < sizeof kTog / sizeof kTog[0];
+                     ++i)
+                    if (kTog[i].id == id) {
+                        uint8_t *b = (kTog[i].inner ? si : sp) +
+                                     kTog[i].byte_off;
+                        *b ^= (uint8_t)(1u << kTog[i].bit);
+                        return true;
+                    }
+                if (id == 0xe0e) { /* gender cycle */
+                    si[0x28] = (si[0x28] & 0xfc) |
+                               ((si[0x28] + 1) & 3);
+                    MainLoop_tutor_response(self, 0x4e0, 0x96);
+                    return true;
+                }
+                if (id == 0xe06) { /* turn type */
+                    si[0x2b] = (si[0x2b] & 0xf3) |
+                               ((si[0x2b] + 4) & 0x0c);
+                    return true;
+                }
+                if (id == 0xe47) { /* turn angle */
+                    si[0x2b] = (si[0x2b] & 0xfc) |
+                               ((si[0x2b] + 1) & 3);
+                    return true;
+                }
+                if (id == 0xe2e) { /* life heading */
+                    sp[0x4b] = (sp[0x4b] & 0xf3) |
+                               ((sp[0x4b] + 4) & 0x0c);
+                    return true;
+                }
+                if (id == 0xe55) { /* children */
+                    sp[0x4b] = (sp[0x4b] & 0xfc) |
+                               ((sp[0x4b] + 1) & 3);
+                    return true;
+                }
+                if (id >= 0xe4a && id <= 0xe52 && id != 0xe4b) {
+                    static const int kPref[8] = {0xe4a, 0xe4c, 0xe4d,
+                        0xe4e, 0xe4f, 0xe50, 0xe51, 0xe52};
+                    for (int i = 0; i < 8; ++i)
+                        if (kPref[i] == id) {
+                            uint8_t *b = &si[0x2d + i];
+                            if (!(*b & 0x80)) *b |= 0xc0;
+                            else if (!(*b & 0x40)) *b &= 0x7f;
+                            else *b &= 0xbf;
+                            return true;
+                        }
+                }
+            } else {
+                if (id == 0xf26) { sp[0x4a] ^= 2; return true; }
+                if (id == 0xf27) { sp[0x4a] ^= 1; return true; }
+                if (id == 0xf17) {
+                    sp[0x4a] = (sp[0x4a] & 0x3f) |
+                               ((sp[0x4a] + 0x40) & 0xc0);
+                    return true;
+                }
+                if (id == 0xf18) {
+                    sp[0x4a] = (sp[0x4a] & 0xcf) |
+                               ((sp[0x4a] + 0x10) & 0x30);
+                    return true;
+                }
+                if (id == 0xf19) {
+                    sp[0x4a] = (sp[0x4a] & 0xf3) |
+                               ((sp[0x4a] + 4) & 0x0c);
+                    return true;
+                }
+                if (id == 0xf1a) {
+                    sp[0x4c] = (sp[0x4c] & 0x3f) |
+                               ((sp[0x4c] + 0x40) & 0xc0);
+                    return true;
+                }
+                if (id == 0xf28) { main_loop_help(self, 0x458); return true; }
+            }
+            if ((id & 0xff00) == (plant ? 0xf00 : 0xe00)) {
+                main_loop_help(self, 0x403 + (id & 0x1f));
                 return true;
             }
             return false;
+        }
         default:
             return false;
     }
@@ -2983,11 +3549,13 @@ static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev) {
              * _gBlabAnimals=0, producer for message 0x4b5. */
             MainLoop_tutor_response(self, 0x4b5, 0x96);
             self->panel.bio.plant_mode = true;
+            self->species_popup_open = false;
             return true;
         case 0x321: case 0x41f:
             /* Animal side (5:0x5156): _gBlabAnimals=1. */
             MainLoop_tutor_response(self, 0x4c0, 0x96);
             self->panel.bio.plant_mode = false;
+            self->species_popup_open = false;
             return true;
         case 0x31f: case 0x426:
             /* Species-select popup (5:0x4fb6): producers
@@ -3023,16 +3591,64 @@ static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev) {
             break; /* fall through to tutor producers */
         }
         case 0x322: case 0x323: case 0x421: case 0x422: {
-            /* Species strip scroll arrows: move selection. */
+            /* Strip arrows: plain scroll +-1, Ctrl/Option +-12,
+             * Shift moves selection to prev/next present. */
             const int dir = (ev->object_id == 0x322 ||
                              ev->object_id == 0x422)
-                                ? 1
-                                : -1;
-            int sel = self->panel.bio.species_index + dir;
-            if (sel < 0) sel = 0;
-            if (sel > 31) sel = 31;
-            self->panel.bio.species_index = sel;
-            break;
+                                ? 1 : -1;
+            int *scroll =
+                &self->panel.strip_scroll[self->panel.bio.plant_mode
+                                              ? 1 : 0];
+            if (ev->modifier_word & 1) {
+                int sel = self->panel.bio.species_index;
+                for (int i = 0; i < 32; ++i) {
+                    sel += dir;
+                    if (sel < 0 || sel > 31) break;
+                    if (self->panel.bio.species_present[sel]) {
+                        self->panel.bio.species_index = sel;
+                        break;
+                    }
+                }
+            } else {
+                *scroll += dir * ((ev->modifier_word & 4) ? 12 : 1);
+                if (*scroll < 0) *scroll = 0;
+                if (*scroll > 20) *scroll = 20;
+            }
+            if (self->panel.bio.species_index >= 0) {
+                int sel = self->panel.bio.species_index;
+                if (sel < *scroll) *scroll = sel;
+                if (sel > *scroll + 11) *scroll = sel - 11;
+            }
+            return true;
+        }
+        case 0x326: case 0x429: /* HELP upper ribbon */
+            MainLoop_tutor_response(self, 0x4b4, 400);
+            main_loop_help(self, 0x2e7);
+            return true;
+        case 0x327: /* HELP lower map ribbon */
+            MainLoop_tutor_response(self, 0x4bc, 400);
+            MainLoop_tutor_response(self, 0x500, 0x96);
+            main_loop_help(self, 0x30e);
+            return true;
+        case 0x42a: /* HELP lower edit ribbon */
+            main_loop_help(self, 0x2f8);
+            return true;
+        case 0x324: case 0x428: { /* species strip click-select */
+            MainLoop_tutor_response(self, 0x4b6, 400);
+            MainLoop_tutor_response(self, 0x4c1, 0x96);
+            const int scroll =
+                self->panel.strip_scroll[self->panel.bio.plant_mode
+                                             ? 1 : 0];
+            const int slot = (ev->x - 167) / 17;
+            const int idx = scroll + slot;
+            if (slot >= 0 && slot < 12 && idx >= 0 && idx < 32 &&
+                self->panel.bio.species_present[idx]) {
+                self->panel.bio.species_index = idx;
+                self->species_popup_open = false;
+                if ((ev->event_word & kEventLeftDblClk) != 0)
+                    MainLoop_open_panel(self, MainPanel_SpeciesLab);
+            }
+            return true;
         }
         default:
             break;
@@ -3041,18 +3657,11 @@ static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev) {
      * push/call 0x26a sites): fire and fall through so tool
      * selection in the input handler still runs. */
     switch (ev->object_id) {
-        case 0x324: case 0x428: /* species cycler (5:0x517a):
-                                 * 0x4b6 when the species is
-                                 * empty, else 0x4c1/0x4c9 */
-            MainLoop_tutor_response(self, 0x4b6, 400);
-            MainLoop_tutor_response(self, 0x4c1, 0x96);
+        case 0x31f: case 0x426:
             break;
         case 0x325: case 0x404: /* pause (5:0x5672) */
             MainLoop_tutor_response(self, 0x4d1, 0x96);
             MainLoop_tutor_response(self, 0x4d4, 400);
-            break;
-        case 0x326: case 0x429: /* 5:0x5708 */
-            MainLoop_tutor_response(self, 0x4b4, 400);
             break;
         case 0x327: /* layer toggle (5:0x5734) */
             MainLoop_tutor_response(self, 0x4bc, 400);
@@ -3504,6 +4113,7 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                  * _DoHelpText(0x45a..0x45c). */
                 MainLoop_tutor_response(
                     self, 0x45a + (object_id - 0xd21), 0x96);
+                main_loop_help(self, 0x45a + (object_id - 0xd21));
                 changed = true;
             } else if (object_id >= 0xd28 &&
                        object_id <= 0xd2d) {
@@ -3514,6 +4124,7 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                                                 0x45f, 0x460};
                 MainLoop_tutor_response(
                     self, kHelpIds[object_id - 0xd28], 0x96);
+                main_loop_help(self, kHelpIds[object_id - 0xd28]);
                 changed = true;
             } else if (object_id == 0xd34) {
                 /* Rename (case 0x31): NE dialog 400 seeded
@@ -3605,13 +4216,14 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                                ? &self->sim->gYearTempVar
                                : NULL;
             int16_t *peak =
-                oid == 0x1307 || oid == 0x1308
-                    ? &self->sim->gYearDayLenPeak
-                : oid == 0x130a || oid == 0x130b
-                    ? &self->sim->gYearRainfallPeak
-                : oid == 0x130e || oid == 0x130f
-                    ? &self->sim->gYearTempPeak
-                    : NULL;
+                oid == 0x1309 ? &self->sim->gYearDayLenPeak
+                : oid == 0x130c ? &self->sim->gYearRainfallPeak
+                : oid == 0x1310 ? &self->sim->gYearTempPeak
+                                : NULL;
+            if (oid == 0x1319) {
+                main_loop_help(self, 0x463);
+                changed = true;
+            }
             if (var) {
                 RectI r;
                 RectI_init(&r);
