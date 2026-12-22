@@ -332,9 +332,12 @@ int object_font_id(const ObjectDef *o) {
     return o->tail.size >= 3 ? o->tail.data[2] : 0;
 }
 int object_bitmap_id(const ObjectDef *o, bool selected) {
-    /* Type 0x06: id word at +0x28.  Type 0x0d: unselected id at
-     * +0x28, selected id at +0x2a (_win_SetButtonBitmaps). */
-    const size_t at = (o->type == 0x0d && selected) ? 4 : 2;
+    /* Type 0x06: id word at +0x28.  Type 0x0d: SELECTED id at
+     * +0x28, unselected at +0x2a (session 26 ribbon map:
+     * _win_DrawObjectI case 0xd adds 2 when selected bit clear;
+     * verified against Populate depressed/raised art and ON/OFF
+     * captions 1606/1607). */
+    const size_t at = (o->type == 0x0d && !selected) ? 4 : 2;
     if (o->tail.size < at + 2) return 0;
     return o->tail.data[at] | (o->tail.data[at + 1] << 8);
 }

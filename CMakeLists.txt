@@ -815,3 +815,17 @@ if(BUILD_TESTING)
   set_tests_properties(session25_main_screen_test
       PROPERTIES TIMEOUT 60)
 endif()
+
+# Session 26: interface audit regressions (bitmap pair order,
+# override plumbing).
+if(BUILD_TESTING)
+  add_executable(session26_interface_test
+      tests/session26_interface_test.c)
+  target_link_libraries(session26_interface_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session26_interface_test)
+  add_test(NAME session26_interface_test
+           COMMAND session26_interface_test)
+  set_tests_properties(session26_interface_test
+      PROPERTIES TIMEOUT 60)
+endif()

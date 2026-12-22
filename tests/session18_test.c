@@ -556,7 +556,7 @@ static void test_dialogs_and_bag(void) {
     panel_click(&f, 0x60e);
     CHECK(f.loop.panel.populate_count == 1);
     f.loop.tutor.state.curr_msg = 0x512;
-    panel_click(&f, 0x609); /* OK close in range -> confirm */
+    panel_click(&f, 0x608); /* OK close in range -> confirm */
     CHECK(MainLoop_modal_open(&f.loop));
     MainLoop_dismiss_modal(&f.loop, 6 /* IDYES */);
     CHECK(!f.loop.tutor.state.menu_installed);
@@ -564,8 +564,8 @@ static void test_dialogs_and_bag(void) {
     /* Physics via do-command 0x8a8, reset producer, close. */
     CHECK(MainLoop_do_command(&f.loop, 0x8a8));
     CHECK(MainLoop_active_panel(&f.loop) == MainPanel_Physics);
-    panel_click(&f, 0x104f);
-    panel_click(&f, 0x1000);
+    panel_click(&f, 0x1050);
+    panel_click(&f, 0x1051);
     CHECK(MainLoop_active_panel(&f.loop) == MainPanel_None);
     /* World design OK builds via hook counter. */
     ribbon(&f, 0x303);
@@ -685,7 +685,7 @@ static bool fire_producer(Fixture *f, int msg) {
                             : msg == 0x515 ? 0x60d
                             : msg == 0x51c ? 0x602
                             : msg == 0x522 ? 0x606
-                                           : 0x609;
+                                           : 0x608;
             panel_click(f, obj);
             if (MainLoop_modal_open(&f->loop))
                 MainLoop_dismiss_modal(&f->loop, 7 /* IDNO */);
@@ -732,8 +732,8 @@ static bool fire_producer(Fixture *f, int msg) {
             return true;
         case 0x547: case 0x54a: case 0x54d:
             MainLoop_do_command(&f->loop, 0x8a8);
-            if (msg == 0x54a) panel_click(f, 0x104f);
-            if (msg == 0x54d) panel_click(f, 0x1000);
+            if (msg == 0x54a) panel_click(f, 0x1050);
+            if (msg == 0x54d) panel_click(f, 0x1051);
             return true;
         case 0x549: /* _DoHelpText via world-design help obj */
             ribbon(f, 0x303);

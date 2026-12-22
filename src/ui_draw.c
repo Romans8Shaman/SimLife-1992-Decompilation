@@ -52,6 +52,8 @@ void SpeciesSlot_init(SpeciesSlot *self) {
     self->color = 8;
     self->present = false;
     self->picture_id = -1;
+    self->tile_id = -1;
+    self->display_on = true;
 }
 void SpeciesSlot_free(SpeciesSlot *self) {
     sl_string_free(&self->name);
@@ -63,11 +65,23 @@ void MainScreenOptions_init(MainScreenOptions *self) {
     self->species_scroll = 0;
     self->species_selected = -1;
     self->background = 8;
+    self->have_clock = false;
+    self->tick = self->day = self->year = 0;
+    self->clock_permille = 0;
+    sl_string_init(&self->species_name);
+    sl_string_init(&self->species_kind);
+    sl_string_init(&self->species_info);
+    self->species_version = 0;
+    self->tile_draw.fn = NULL;
+    self->tile_draw.ctx = NULL;
 }
 void MainScreenOptions_free(MainScreenOptions *self) {
     for (size_t i = 0; i < self->species.size; ++i)
         SpeciesSlot_free(&self->species.data[i]);
     SL_VEC_FREE(self->species);
+    sl_string_free(&self->species_name);
+    sl_string_free(&self->species_kind);
+    sl_string_free(&self->species_info);
     MainScreenOptions_init(self);
 }
 void DrawStats_init(DrawStats *self) {
@@ -118,6 +132,13 @@ void DrawOptions_free(DrawOptions *self) {
     SL_VEC_FREE(self->gauge_values);
     SL_VEC_FREE(self->selected_overrides);
     DrawOptions_init(self);
+}
+void DrawOptions_clear_overrides(DrawOptions *self) {
+    for (size_t i = 0; i < self->text_overrides.size; ++i)
+        sl_string_free(&self->text_overrides.data[i].value);
+    self->text_overrides.size = 0;
+    self->gauge_values.size = 0;
+    self->selected_overrides.size = 0;
 }
 void DrawOptions_set_text_override(DrawOptions *self, int object_id,
                                    const char *text) {
@@ -1003,8 +1024,9 @@ bool draw_object(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
             const Picture *pic = DrawContext_picture(ctx, pic_id);
             if (pic) {
                 SlOptionalU8 transparent = sl_optional_u8_none();
-                if (pic->type == 3)
-                    transparent = sl_optional_u8_some(pic->byte3);
+                /* Session 26: magenta (13) is the WINGALF
+                 * transparency key (genome/ribbon art). */
+                transparent = sl_optional_u8_some(13);
                 blit_picture(fb, pic, rect.left, rect.top, clip,
                              transparent);
                 if (stats) ++stats->bitmaps_drawn;
@@ -1074,7 +1096,8 @@ bool draw_object(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
                                          value / 0x400);
                 if (fill_w > 0)
                     Framebuffer_fill_rect(fb, track.left, track.top, fill_w,
-                                          RectI_height(track), color.fg);
+                                          RectI_height(track),
+                                          color.fg == 0 ? 9 : color.fg);
             } else {
                 const int fill_h = (int)((int64_t)RectI_height(track) *
                                          value / 0x400);
@@ -1284,6 +1307,19 @@ void draw_dashboard_species_strip(Framebuffer *fb, DrawContext *ctx,
                                   size_t species_count, int scroll_offset,
                                   int selected_index, DrawStats *stats,
                                   HitRectVec *hits, int hit_id_base) {
+    draw_dashboard_species_strip_ex(fb, ctx, strip, species,
+                                    species_count, scroll_offset,
+                                    selected_index, stats, hits,
+                                    hit_id_base, NULL);
+}
+void draw_dashboard_species_strip_ex(Framebuffer *fb, DrawContext *ctx,
+                                     RectI strip,
+                                     const SpeciesSlot *species,
+                                     size_t species_count,
+                                     int scroll_offset, int selected_index,
+                                     DrawStats *stats, HitRectVec *hits,
+                                     int hit_id_base,
+                                     const UiTileDrawHook *tile_draw) {
     const int total = (int)species_count;
     scroll_offset =
         sl_max_i(0, sl_min_i(scroll_offset,
@@ -1301,7 +1337,11 @@ void draw_dashboard_species_strip(Framebuffer *fb, DrawContext *ctx,
             const Picture *pic = s->picture_id > 0
                                      ? DrawContext_picture(ctx, s->picture_id)
                                      : NULL;
-            if (pic) {
+            if (tile_draw && tile_draw->fn && s->tile_id >= 0 &&
+                tile_draw->fn(tile_draw->ctx, fb, s->tile_id, x + 1,
+                              strip.top + 1)) {
+                if (stats) ++stats->bitmaps_drawn;
+            } else if (pic) {
                 blit_picture(fb, pic, x + 1, strip.top + 1,
                              sl_optional_recti_some(RectI_make(
                                  x + 1, strip.top + 1, x + 16,
@@ -1327,6 +1367,17 @@ void draw_dashboard_species_strip(Framebuffer *fb, DrawContext *ctx,
                 }
                 if (stats) ++stats->placeholders;
             }
+        }
+        if (idx < total && species[idx].present &&
+            RectI_height(strip) >= 30) {
+            /* Manual: colour rectangle + ON/OFF toggle under icon. */
+            Framebuffer_fill_rect(fb, x + 1, strip.top + 18, 15, 3,
+                                  species[idx].color);
+            /* ON/OFF caption: 17px slot is narrower than the
+             * smallest loaded font's "OFF"; draw a 2px state bar
+             * (green on, red off) instead of overlapping text. */
+            Framebuffer_fill_rect(fb, x + 1, strip.top + 22, 15, 2,
+                                  species[idx].display_on ? 10 : 12);
         }
         if (idx == selected_index)
             ui_draw_outline_inclusive(fb, cell, 0x0d, 2);
@@ -1441,6 +1492,43 @@ void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
                          const MainScreenOptions *opts,
                          DrawStats *stats, HitRectVec *hits,
                          int origin_x, int origin_y) {
+    /* Session 26: live dashboard format values.  Object ids are
+     * disc window 3 (map ribbon) / 4 (edit ribbon) format objects:
+     * tick/day/year %d, info %s, species name %s, plant/animal %s,
+     * "Version %d".  Overrides are caller-cleared per frame; setting
+     * them here keeps every main-screen caller correct. */
+    if (opts->have_clock) {
+        const int base = opts->mode == MainMode_Map ? 0x300 : 0x400;
+        char buf[32];
+        const int t_off = opts->mode == MainMode_Map ? 0x16 : 0x1c;
+        snprintf(buf, sizeof buf, "%d", opts->tick);
+        DrawOptions_set_text_override(&ctx->options, base + t_off, buf);
+        snprintf(buf, sizeof buf, "%d", opts->day);
+        DrawOptions_set_text_override(&ctx->options, base + t_off + 1,
+                                      buf);
+        snprintf(buf, sizeof buf, "%d", opts->year);
+        DrawOptions_set_text_override(&ctx->options, base + t_off + 2,
+                                      buf);
+        const int info_off = opts->mode == MainMode_Map ? 0x1a : 0x1b;
+        const int name_off = opts->mode == MainMode_Map ? 0x1c : 0x23;
+        if (opts->species_info.size > 0)
+            DrawOptions_set_text_override(
+                &ctx->options, base + info_off,
+                sl_string_cstr(&opts->species_info));
+        if (opts->species_kind.size > 0)
+            DrawOptions_set_text_override(
+                &ctx->options, base + name_off,
+                sl_string_cstr(&opts->species_kind));
+        if (opts->species_name.size > 0) {
+            DrawOptions_set_text_override(
+                &ctx->options, base + name_off + 1,
+                sl_string_cstr(&opts->species_name));
+            snprintf(buf, sizeof buf, "Version %d",
+                     opts->species_version);
+            DrawOptions_set_text_override(&ctx->options, base + name_off + 2,
+                                          buf);
+        }
+    }
     const int main_idx = opts->mode == MainMode_Map ? 1 : 0;
     const int ribbon_idx = opts->mode == MainMode_Map ? 3 : 4;
     const int strip_obj = opts->mode == MainMode_Map ? 0x24 : 0x28;
@@ -1479,10 +1567,10 @@ void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
         }
     }
     if (has_strip) {
-        draw_dashboard_species_strip(
+        draw_dashboard_species_strip_ex(
             fb, ctx, strip_rect, opts->species.data, opts->species.size,
             opts->species_scroll, opts->species_selected, stats, hits,
-            (ribbon_idx << 16) | (strip_obj << 8));
+            (ribbon_idx << 16) | (strip_obj << 8), &opts->tile_draw);
     }
     if (has_clock) {
         const Picture *pic = DrawContext_picture(ctx, 0x1cb2);
@@ -1490,6 +1578,27 @@ void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
             blit_picture(fb, pic, clock_rect.left, clock_rect.top,
                          sl_optional_recti_none(), sl_optional_u8_none());
             if (stats) ++stats->bitmaps_drawn;
+            if (opts->have_clock) {
+                /* Session 26: sun/moon hand in the pentagon gauge.
+                 * Angle from time of day; noon at top.  Integer
+                 * trig table (16 directions) avoids libm in draw. */
+                static const int kDir[16][2] = {
+                    {0,-10},{4,-9},{7,-7},{9,-4},{10,0},{9,4},{7,7},
+                    {4,9},{0,10},{-4,9},{-7,7},{-9,4},{-10,0},
+                    {-9,-4},{-7,-7},{-4,-9}};
+                const int cx = (clock_rect.left + clock_rect.right) / 2;
+                const int cy = (clock_rect.top + clock_rect.bottom) / 2;
+                int dir = (opts->clock_permille * 16 / 1000 + 8) % 16;
+                if (dir < 0) dir += 16;
+                const int ex = cx + kDir[dir][0] * 2;
+                const int ey = cy + kDir[dir][1] * 2;
+                for (int i = 0; i <= 20; ++i) {
+                    const int px = cx + (ex - cx) * i / 20;
+                    const int py = cy + (ey - cy) * i / 20;
+                    Framebuffer_fill_rect(fb, px - 1, py - 1, 3, 3, 12);
+                }
+                Framebuffer_fill_rect(fb, cx - 2, cy - 2, 5, 5, 0);
+            }
         }
     }
 }

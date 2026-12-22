@@ -369,6 +369,9 @@ void DrawOptions_set_gauge_value(DrawOptions *self, int object_id,
                                  int value);
 void DrawOptions_set_selected_override(DrawOptions *self, int object_id,
                                        bool selected);
+/* Session 26: clear per-frame live overrides (text/gauge/selected)
+ * before repopulating from sim state; hooks/flags are kept. */
+void DrawOptions_clear_overrides(DrawOptions *self);
 
 typedef struct {
     const WingalfArchive *archive; /* not owned */
@@ -417,7 +420,15 @@ typedef struct {
     uint8_t color;
     bool present;
     int picture_id;
+    int tile_id; /* session 26: tile-bank icon, -1 none */
+    bool display_on; /* ON/OFF caption under the strip icon */
 } SpeciesSlot;
+/* Session 26: tile-bank icon painter for the dashboard strip
+ * (returns false when the tile is unavailable). */
+typedef struct {
+    bool (*fn)(void *ctx, Framebuffer *fb, int tile_id, int x, int y);
+    void *ctx;
+} UiTileDrawHook;
 void SpeciesSlot_init(SpeciesSlot *self);
 void SpeciesSlot_free(SpeciesSlot *self);
 static const int kDashboardSlots = 12;
@@ -430,6 +441,14 @@ void draw_dashboard_species_strip(Framebuffer *fb, DrawContext *ctx,
                                   size_t species_count, int scroll_offset,
                                   int selected_index, DrawStats *stats,
                                   HitRectVec *hits, int hit_id_base);
+void draw_dashboard_species_strip_ex(Framebuffer *fb, DrawContext *ctx,
+                                     RectI strip,
+                                     const SpeciesSlot *species,
+                                     size_t species_count,
+                                     int scroll_offset, int selected_index,
+                                     DrawStats *stats, HitRectVec *hits,
+                                     int hit_id_base,
+                                     const UiTileDrawHook *tile_draw);
 
 /* Vertical species scroll list (species-lab style; reconstructed
  * layout, same slot/tile rules as the dashboard strip). */
@@ -453,6 +472,15 @@ typedef struct {
     int species_scroll;
     int species_selected;
     uint8_t background;
+    /* Session 26 live dashboard values (format objects). */
+    bool have_clock;
+    int tick, day, year;
+    int clock_permille; /* time of day 0..1000 for clock hands */
+    SlString species_name; /* dropdown selected name */
+    SlString species_kind; /* Plant/Animal line above name */
+    SlString species_info; /* info box under TICK/DAY/YEAR */
+    int species_version;
+    UiTileDrawHook tile_draw;
 } MainScreenOptions;
 void MainScreenOptions_init(MainScreenOptions *self);
 void MainScreenOptions_free(MainScreenOptions *self);

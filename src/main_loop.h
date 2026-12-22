@@ -423,6 +423,8 @@ typedef struct {
     /* Open window ids, sorted array (was std::set<int>). */
     struct { int *data; size_t size, cap; } open_windows;
     MainPanelState panel;
+    bool edit_mode; /* session 26: edit window/ribbon vs map */
+    bool species_popup_open; /* session 26 dashboard popup */
     /* Session 15 modal dialog/news (dialog_render.h plans):
      * _ShowDisasterDialog 5:0xada0 / _DisasterOver 5:0xae54 /
      * _ShowGeneralDialog 5:0xa968 stop the simulation
