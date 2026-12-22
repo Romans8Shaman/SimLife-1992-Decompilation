@@ -67,6 +67,7 @@ typedef struct {
     bool tutor;               /* --tutor: _SetupTutorial */
     MainPanel panel;          /* --panel NAME (session 10) */
     bool panel_chosen;
+    int dialog; /* --dialog datalog|saveas|species (s28) */
     SlString audio_wav_path;  /* --audio-wav PATH sink */
     SlString song_path;       /* --song PATH.MID */
     /* Session 13 main adoption (opt-in; defaults preserve
@@ -162,6 +163,8 @@ static void print_help(const char *argv0) {
         "                      attractor | mortality | population |\n"
         "                      foodweb | history (needs --data\n"
         "                      WINGALF window definitions)\n"
+        "  --dialog NAME       open a dialog: datalog | saveas |\n"
+        "                      species (session 28)\n"
         "  --help-file PATH    load WinHelp file (SL31.HLP/SL30.HLP\n"
         "                      from your disc; session 15 viewer)\n"
         "  --help-contents     open help contents topic\n"
@@ -282,6 +285,21 @@ static bool parse_options(int argc, char **argv, CliOptions *options) {
                 return false;
             }
             options->panel_chosen = true;
+        } else if (strcmp(arg, "--dialog") == 0) {
+            const char *value = need_value(argc, argv, &i,
+                                           "--dialog");
+            if (value == NULL) return false;
+            if (strcmp(value, "datalog") == 0) options->dialog = 6;
+            else if (strcmp(value, "saveas") == 0)
+                options->dialog = 2;
+            else if (strcmp(value, "species") == 0)
+                options->dialog = 7;
+            else {
+                fprintf(stderr,
+                        "simlife_port: unknown dialog '%s' "
+                        "(datalog|saveas|species)\n", value);
+                return false;
+            }
         } else if (strcmp(arg, "--menu-command") == 0) {
             const char *value =
                 need_value(argc, argv, &i, "--menu-command");
@@ -733,6 +751,16 @@ static const WingalfRecord *find_wingalf_record(
             return &records->data[i];
     return NULL;
 }
+/* Session 28 item 4: WINGALF payload provider for
+ * World_load_scenario / World_load_gdefs. */
+static bool main_wingalf_provider(void *ctx, int type, int index,
+                                  SlConstByteSpan *out) {
+    const WingalfRecord *rec = find_wingalf_record(
+        (const WingalfRecordVec *)ctx, type, index);
+    if (!rec) return false;
+    *out = sl_const_byte_span(rec->payload.data, rec->payload.size);
+    return true;
+}
 static bool load_dump_tables(const WingalfRecordVec *records,
                              DataLogState *state) {
     const WingalfRecord *tags = find_wingalf_record(
@@ -771,7 +799,7 @@ static int data_log_note(DataLogState *state, World *world, int note) {
 }
 static bool data_log_open(DataLogState *state, World *world,
                           const char *path, bool append,
-                          int sim_speed) {
+                          int sim_speed, uint32_t options) {
     if (state->open || !state->tables_loaded || !path || !*path)
         return false;
     FILE *file = sl_fopen(path, append ? "ab" : "wb");
@@ -789,7 +817,7 @@ static bool data_log_open(DataLogState *state, World *world,
     DumpLog_init(&state->log);
     state->log.out = file;
     state->log.on = true;
-    state->log.options = DUMP_OPT_ALL;
+    state->log.options = options ? options : DUMP_OPT_ALL;
     state->log.tables = &state->tables;
     state->open = true;
     ++state->opens;
@@ -797,7 +825,8 @@ static bool data_log_open(DataLogState *state, World *world,
      * the open already sees the log (single-threaded here). */
     world->data_log_on = true;
     world->data_log_file = file;
-    world->data_log_options = DUMP_OPT_ALL;
+    world->data_log_options =
+        options ? options : DUMP_OPT_ALL;
     world->dump_tables = &state->tables;
     world->dump_history_texts =
         state->history_loaded ? &state->history_texts : NULL;
@@ -1037,11 +1066,26 @@ typedef struct {
 static void sync_panel_data(MainLoop *loop, World *world);
 
 /* Tile bank supply/read-back (session 13 task a). */
+/* Item 6: the 128 KB tile bank was copied and FNV-checksummed
+ * twice on every timer frame (readback) and copied on every
+ * supply, ~0.6 ms/frame for a bank that almost never changes.
+ * A memcmp (~0.003 ms) now gates both copies; state and the
+ * supplies/readbacks/changes counters are identical. */
+static bool main_tile_bank_in_sync(MainRunContext *ctx) {
+    return ctx->world->species_tile_bank_tiles ==
+               TILE_SET_BANK_TILES &&
+           ctx->world->species_tile_bank.size ==
+               TILE_SET_BANK_BYTES &&
+           TileSet_loaded(ctx->tile_set) &&
+           memcmp(ctx->world->species_tile_bank.data,
+                  ctx->tile_set->tiles.data, TILE_SET_BANK_BYTES) == 0;
+}
 static bool main_supply_tile_bank(MainRunContext *ctx) {
     if (!ctx->have_world || !ctx->tile_set ||
         !TileSet_loaded(ctx->tile_set))
         return false;
-    if (!World_set_species_tile_bank(
+    if (!main_tile_bank_in_sync(ctx) &&
+        !World_set_species_tile_bank(
             ctx->world, ctx->tile_set->tiles.data,
             TILE_SET_BANK_TILES))
         return false;
@@ -1050,16 +1094,22 @@ static bool main_supply_tile_bank(MainRunContext *ctx) {
 }
 static bool main_readback_tile_bank(MainRunContext *ctx) {
     if (!ctx->have_world || !ctx->tile_set) return false;
-    const uint64_t before = tile_set_checksum(ctx->tile_set);
+    if (main_tile_bank_in_sync(ctx)) {
+        ctx->tile_set->bank_loaded = true;
+        ++ctx->tile_readbacks;
+        return true;
+    }
     if (!TileSet_loaded(ctx->tile_set)) tile_set_clear(ctx->tile_set);
+    /* Change detection without the FNV pair: the copy changes
+     * the TileSet iff it was not already byte-equal (checked
+     * above), or was not loaded at all. */
     if (!World_read_species_tile_bank(ctx->world,
                                       ctx->tile_set->tiles.data,
                                       TILE_SET_BANK_TILES))
         return false;
     ctx->tile_set->bank_loaded = true;
     ++ctx->tile_readbacks;
-    if (tile_set_checksum(ctx->tile_set) != before)
-        ++ctx->tile_readback_changes;
+    ++ctx->tile_readback_changes;
     return true;
 }
 
@@ -1111,8 +1161,10 @@ static bool main_lab_pop_to_proto(void *vctx, bool plant_mode,
     if (!ctx->have_world) return false;
     if (ctx->loop) MainLoop_lab_flush_gauges(ctx->loop);
     main_supply_tile_bank(ctx);
-    return World_population_to_prototype(ctx->world, !plant_mode,
-                                         (int16_t)species_index);
+    const bool ok = World_population_to_prototype(
+        ctx->world, !plant_mode, (int16_t)species_index);
+    if (ok) main_readback_tile_bank(ctx);
+    return ok;
 }
 static bool main_lab_proto_to_pop(void *vctx, bool plant_mode,
                                   int species_index) {
@@ -1120,23 +1172,35 @@ static bool main_lab_proto_to_pop(void *vctx, bool plant_mode,
     if (!ctx->have_world) return false;
     if (ctx->loop) MainLoop_lab_flush_gauges(ctx->loop);
     main_supply_tile_bank(ctx);
-    return World_prototype_to_population(ctx->world, !plant_mode,
-                                         (int16_t)species_index);
+    const bool ok = World_prototype_to_population(
+        ctx->world, !plant_mode, (int16_t)species_index);
+    if (ok) main_readback_tile_bank(ctx);
+    return ok;
 }
 static bool main_lab_biolab_create(void *vctx, bool plant_mode) {
     MainRunContext *ctx = (MainRunContext *)vctx;
     if (!ctx->have_world) return false;
     main_supply_tile_bank(ctx);
-    return World_create_species(ctx->world, !plant_mode);
+    const bool ok = World_create_species(ctx->world, !plant_mode);
+    /* Session 28 item 5: read the bank back, or the next save
+     * supply overwrites the new species' blank icon slot with
+     * the TileSet's stale slot. */
+    if (ok) main_readback_tile_bank(ctx);
+    return ok;
 }
 static bool main_lab_biolab_copy(void *vctx, bool plant_mode,
                                  int species_index) {
     MainRunContext *ctx = (MainRunContext *)vctx;
     if (!ctx->have_world) return false;
     main_supply_tile_bank(ctx);
-    return World_copy_species(ctx->world, !plant_mode,
-                              (int16_t)species_index);
+    const bool ok = World_copy_species(ctx->world, !plant_mode,
+                                       (int16_t)species_index);
+    if (ok) main_readback_tile_bank(ctx);
+    return ok;
 }
+static bool main_lab_biolab_action(void *vctx, int action,
+                                   bool plant_mode,
+                                   int species_index);
 static void main_install_lab_hooks(MainRunContext *ctx) {
     if (!ctx->loop) return;
     MainLoopSpeciesLabHooks hooks;
@@ -1148,6 +1212,7 @@ static void main_install_lab_hooks(MainRunContext *ctx) {
     hooks.prototype_to_population = main_lab_proto_to_pop;
     hooks.biolab_create_species = main_lab_biolab_create;
     hooks.biolab_copy_species = main_lab_biolab_copy;
+    hooks.biolab_action = main_lab_biolab_action;
     hooks.edited = main_lab_edited;
     hooks.ctx = ctx;
     MainLoop_set_species_lab_hooks(ctx->loop, &hooks);
@@ -1229,6 +1294,7 @@ static void main_publish_census_open(MainRunContext *ctx) {
  * --data-log path, else SIMLIFE.DTL in the cwd (extension
  * recovered session 15: _AddFileExt type 5 -> "DTL"); reopening
  * appends, as the original append option bit does). */
+static void picker_open_datalog(MainRunContext *ctx);
 static void main_toggle_data_log(MainRunContext *ctx) {
     if (!ctx->have_world || !ctx->data_log) {
         printf("simlife_port: data log toggle (no world)\n");
@@ -1240,12 +1306,10 @@ static void main_toggle_data_log(MainRunContext *ctx) {
         printf("simlife_port: data log toggle (no WINGALF "
                "type-4 tables)\n");
     } else {
-        const char *path =
-            !sl_string_empty(&ctx->options->data_log_path)
-                ? sl_string_cstr(&ctx->options->data_log_path)
-                : "SIMLIFE.DTL";
-        data_log_open(ctx->data_log, ctx->world, path, true,
-                      ctx->sim_speed);
+        /* Session 28 item 2: _gShowDataLogDLOG shows the
+         * options dialog (template 100) instead of opening
+         * SIMLIFE.DTL directly. */
+        picker_open_datalog(ctx);
     }
 }
 
@@ -1262,10 +1326,16 @@ static void hook_dialog_action(void *ctx, int action, int a, int b) {
     const int species = b & 0xff;
     const int placement = (b >> 16) & 0xff;
     const int grouping = (b >> 24) & 0xff;
+    /* Session 28 item 5: supply the tile bank first (build
+     * scramble/populate icon writes land in the World bank)
+     * and read it back after, or the next save supply clobbers
+     * them with the TileSet's stale slots. */
+    main_supply_tile_bank(run_ctx);
     if (action == 3) {
         /* Build: gauges/size already written to SimState by the
          * dialog; scramble extinct species in. */
         World_build_world(world, a);
+        main_readback_tile_bank(run_ctx);
         printf("simlife_port: build world (size code %d)\n", a);
         return;
     }
@@ -1281,6 +1351,7 @@ static void hook_dialog_action(void *ctx, int action, int a, int b) {
         printf("simlife_port: populate killed %d of species %d\n",
                killed, species);
     }
+    main_readback_tile_bank(run_ctx);
     if (run_ctx->loop) sync_panel_data(run_ctx->loop, world);
 }
 static void hook_beep(void *ctx) {
@@ -1299,21 +1370,70 @@ static void hook_tick_world(void *ctx, int ticks) {
     }
 }
 
-/* Session 26: modal file picker / About overlay (Open, Save As,
- * New Scenario were printf-only).  Lists .LIF worlds beside the
- * data; click a name to load, Esc cancels.  Save As writes
- * SAVE.LIF in the current folder (name shown in the box). */
-static int g_picker_mode; /* 0 none 1 open 2 saveas 3 about 4 scenario 5 overwrite-confirm */
+/* Session 26 picker, extended session 28 item 2: Save As
+ * filename editor (NE dialog 300: Name/File Name edits,
+ * Make Backup? 0x6c, Windows Format? 0x12d), Data Log
+ * options dialog (NE dialog 100 via DumpLogDialog), BioLab
+ * species load/save file dialog (ORGOTS ANL/PNT/ZAN/ZPL).
+ * Modes: 0 none 1 open 2 saveas 3 about 4 scenario
+ * 5 overwrite-confirm 6 datalog 7 species-file. */
+static int g_picker_mode;
 static char g_picker_names[64][64];
 static char g_picker_paths[64][1024];
+static int g_picker_scenario[64]; /* -1 file, else scenario 0..7 */
 static int g_picker_count;
 static int g_picker_scroll;
 static char g_picker_dir[1024];
+static char g_picker_ext[8]; /* species-file extension filter */
+/* Save As editor state (SAVEASDLGPROC 7:0x098e). */
+static char g_saveas_name[128];
+static bool g_saveas_backup;   /* control 0x6c, DGROUP 0x60de */
+static bool g_saveas_windows;  /* control 0x12d, DGROUP 0x08c2 */
+static char g_saveas_target[512];
+/* Data Log dialog state (DATALOGDLGPROC 7:0x97d0). */
+static DumpLogDialog g_datalog_dlg;
+static uint32_t g_datalog_options = DUMP_OPT_ALL;
+static bool g_datalog_need_name;
+/* BioLab species file pending action. */
+static int g_species_action; /* MainBioLabAction */
+static bool g_species_plant;
+static int g_species_sel;
+static char g_species_name[128];
+/* Session 28 item 2 cursors: EXE bytes kept for RT_CURSOR
+ * decode (bring-your-own-data; freed at exit via atexit-less
+ * static, process-lifetime like the picker state). */
+static SlBytes g_exe_bytes;
+static int g_cursor_applied = -2; /* -2 none, -1 help, else num */
+static void main_apply_cursor(Platform *platform, int cursor_num,
+                              bool help_mode) {
+    const int want = help_mode ? -1 : cursor_num;
+    if (want == g_cursor_applied) return;
+    g_cursor_applied = want;
+    if (want == 0 || want == 1) {
+        Platform_set_system_cursor(platform, want);
+        return;
+    }
+    const char *name = want == -1 ? "HELPCURSOR"
+                                  : shim_cursor_name_for_num(want);
+    int hot_x = 0, hot_y = 0;
+    uint8_t and_mask[128], xor_mask[128];
+    if (name && g_exe_bytes.data &&
+        shim_cursor_from_ne(
+            shim_byte_span(g_exe_bytes.data, g_exe_bytes.size),
+            name, &hot_x, &hot_y, and_mask, xor_mask))
+        Platform_set_cursor_image(platform, hot_x, hot_y,
+                                  and_mask, xor_mask);
+    else
+        Platform_set_system_cursor(platform, 0);
+}
 static void picker_collect_cb(const char *name, bool is_dir,
                               void *ctx) {
     (void)ctx;
     if (is_dir || g_picker_count >= 64) return;
-    if (!sl_name_has_ext_ci(name, ".LIF")) return;
+    if (!sl_name_has_ext_ci(name, g_picker_ext[0] ? g_picker_ext
+                                                 : ".LIF"))
+        return;
+    g_picker_scenario[g_picker_count] = -1;
     snprintf(g_picker_names[g_picker_count],
              sizeof g_picker_names[0], "%s", name);
     if (!sl_path_join(g_picker_paths[g_picker_count],
@@ -1322,10 +1442,34 @@ static void picker_collect_cb(const char *name, bool is_dir,
                  sizeof g_picker_paths[0], "%s", name);
     ++g_picker_count;
 }
+static char g_picker_subdirs[32][256];
+static int g_picker_subdir_count;
+static void picker_subdir_cb(const char *name, bool is_dir,
+                             void *ctx) {
+    (void)ctx;
+    if (!is_dir || g_picker_subdir_count >= 32) return;
+    if (name[0] == '.') return;
+    snprintf(g_picker_subdirs[g_picker_subdir_count],
+             sizeof g_picker_subdirs[0], "%s", name);
+    ++g_picker_subdir_count;
+}
 static bool picker_collect_dir(const char *dir) {
-    snprintf(g_picker_dir, sizeof g_picker_dir, "%s", dir);
     const int before = g_picker_count;
+    snprintf(g_picker_dir, sizeof g_picker_dir, "%s", dir);
     sl_list_dir(dir, picker_collect_cb, NULL);
+    /* Shipped ORGOTS keeps species in subfolders
+     * (ANIMALS/FANCIFUL/*.ANL); descend one level. */
+    g_picker_subdir_count = 0;
+    sl_list_dir(dir, picker_subdir_cb, NULL);
+    for (int i = 0; i < g_picker_subdir_count; ++i) {
+        char sub[1024];
+        if (!sl_path_join(sub, sizeof sub, dir,
+                          g_picker_subdirs[i]))
+            continue;
+        snprintf(g_picker_dir, sizeof g_picker_dir, "%s", sub);
+        sl_list_dir(sub, picker_collect_cb, NULL);
+    }
+    snprintf(g_picker_dir, sizeof g_picker_dir, "%s", dir);
     return g_picker_count > before;
 }
 static void picker_open(MainRunContext *run_ctx, int mode) {
@@ -1344,7 +1488,8 @@ static void picker_open(MainRunContext *run_ctx, int mode) {
     g_picker_mode = mode;
     g_picker_count = 0;
     g_picker_scroll = 0;
-    if (mode == 1 || mode == 4) {
+    g_picker_ext[0] = '\0';
+    if (mode == 1 || mode == 4 || mode == 2) {
         const char *data =
             sl_string_cstr(&run_ctx->options->data_path);
         char games[1024];
@@ -1354,6 +1499,55 @@ static void picker_open(MainRunContext *run_ctx, int mode) {
             any = picker_collect_dir(games);
         if (!any && data[0]) any = picker_collect_dir(data);
         if (!any) picker_collect_dir(".");
+        if (mode == 4 && run_ctx->wingalf_records) {
+            /* Session 28 item 4: New Game is the scenario
+             * dialog (_SelectScenarioDialog): 8 scenarios
+             * named by type-4 table 1019, ahead of the .LIF
+             * list (the dialog's Load arm). */
+            SlConstByteSpan payload;
+            DumpStringTable names;
+            DumpStringTable_init(&names);
+            if (main_wingalf_provider(
+                    (void *)run_ctx->wingalf_records, 4, 1019,
+                    &payload) &&
+                dump_string_table_parse(payload, &names)) {
+                const int files = g_picker_count;
+                const int keep = files < 56 ? files : 56;
+                memmove(&g_picker_names[8], &g_picker_names[0],
+                        (size_t)keep * sizeof g_picker_names[0]);
+                memmove(&g_picker_paths[8], &g_picker_paths[0],
+                        (size_t)keep * sizeof g_picker_paths[0]);
+                memmove(&g_picker_scenario[8],
+                        &g_picker_scenario[0],
+                        (size_t)keep * sizeof g_picker_scenario[0]);
+                for (int i = 0; i < 8; ++i) {
+                    const char *nm =
+                        dump_string_table_get(&names, (size_t)i);
+                    snprintf(g_picker_names[i],
+                             sizeof g_picker_names[i], "%s",
+                             nm && nm[0] ? nm : "Scenario");
+                    for (char *c = g_picker_names[i]; *c; ++c)
+                        if (*c == '_') *c = ' ';
+                    g_picker_paths[i][0] = '\0';
+                    g_picker_scenario[i] = i;
+                }
+                g_picker_count = 8 + keep;
+            }
+            DumpStringTable_free(&names);
+        }
+        if (mode == 2) {
+            /* Save As editor: default to the current save
+             * path basename, else SAVE.LIF. */
+            const char *cur =
+                sl_string_cstr(&run_ctx->options->save_path);
+            const char *base = cur;
+            for (const char *p = cur; *p; ++p)
+                if (*p == '/' || *p == '\\') base = p + 1;
+            snprintf(g_saveas_name, sizeof g_saveas_name, "%s",
+                     *base ? base : "SAVE.LIF");
+            g_saveas_windows =
+                run_ctx->options->save_original_windows;
+        }
     }
 }
 static void picker_resync(MainRunContext *run_ctx, const char *path) {
@@ -1397,43 +1591,265 @@ static void picker_resync(MainRunContext *run_ctx, const char *path) {
     }
     sl_string_assign(&run_ctx->options->save_path, path);
 }
+/* Species resync after BioLab load/delete: tiles from
+ * records (slots shifted), panel presence/selection clamp. */
+static void picker_species_resync(MainRunContext *run_ctx) {
+    World *world = run_ctx->world;
+    if (run_ctx->tile_set) {
+        tile_set_clear_species(run_ctx->tile_set);
+        const uint8_t color_flag =
+            world->has_lif_base ? world->lif_base.header.color_flag
+                                : 0;
+        for (size_t i = 0; i < world->animal_records.size && i < 32;
+             ++i)
+            tile_set_load_species_record(
+                run_ctx->tile_set, &world->animal_records.data[i],
+                (int)i, color_flag);
+        for (size_t i = 0; i < world->plant_records.size && i < 32;
+             ++i)
+            tile_set_load_species_record(
+                run_ctx->tile_set, &world->plant_records.data[i],
+                (int)i, color_flag);
+        main_supply_tile_bank(run_ctx);
+    }
+    if (run_ctx->loop) {
+        run_ctx->loop->panel.lab_gauges_loaded = false;
+        run_ctx->loop->panel.lab_editor_loaded = false;
+        sync_panel_data(run_ctx->loop, world);
+    }
+}
 static bool picker_do_save_as(MainRunContext *run_ctx) {
     if (!run_ctx->have_world) return false;
     if (run_ctx->loop) MainLoop_lab_flush_gauges(run_ctx->loop);
     main_supply_tile_bank(run_ctx);
+    /* Make Backup? (_gMakeBackupFileName 7:0x1718): copy the
+     * existing target to <base>.BAK before overwriting (the
+     * backup extension string is an XIndString, not recovered;
+     * .BAK is the labelled reconstruction). */
+    if (g_saveas_backup && sl_file_exists(g_saveas_target)) {
+        char bak[560];
+        snprintf(bak, sizeof bak, "%s", g_saveas_target);
+        char *dot = strrchr(bak, '.');
+        if (dot) *dot = '\0';
+        strncat(bak, ".BAK", sizeof bak - strlen(bak) - 1);
+        SlBytes old;
+        sl_bytes_init(&old);
+        const bool backed_up =
+            sl_read_file(g_saveas_target, &old) &&
+            sl_write_file_atomic(bak, old.data, old.size);
+        sl_bytes_free(&old);
+        if (!backed_up) {
+            /* Session 28 item 5: Make Backup was requested;
+             * do not destroy the only copy when the backup
+             * could not be written. */
+            fprintf(stderr,
+                    "simlife_port: save as aborted: backup %s "
+                    "failed\n", bak);
+            return false;
+        }
+    }
     CliOptions opts = *run_ctx->options;
     sl_string_init(&opts.save_path);
-    sl_string_assign(&opts.save_path, "SAVE.LIF");
+    sl_string_assign(&opts.save_path, g_saveas_target);
+    opts.save_original_windows = g_saveas_windows;
     SlString error;
     sl_string_init(&error);
     const bool ok = save_world_lif(run_ctx->world, &opts, &error);
     if (!ok)
         fprintf(stderr, "simlife_port: save as failed: %s\n",
                 sl_string_cstr(&error));
-    else
-        sl_string_assign(&run_ctx->options->save_path, "SAVE.LIF");
+    else {
+        sl_string_assign(&run_ctx->options->save_path,
+                         g_saveas_target);
+        run_ctx->options->save_original_windows =
+            g_saveas_windows;
+    }
     sl_string_free(&error);
     sl_string_free(&opts.save_path);
     return ok;
+}
+/* Save As OK: sanitise (_AddFileExt, .LIF), confirm
+ * overwrite of an existing different file, else save. */
+static void picker_saveas_ok(MainRunContext *run_ctx) {
+    SlString name;
+    sl_string_init(&name);
+    if (!dump_data_log_sanitise_filename(g_saveas_name, ".LIF",
+                                         &name) ||
+        sl_string_empty(&name)) {
+        sl_string_free(&name);
+        return; /* empty name: stay in the editor */
+    }
+    snprintf(g_saveas_target, sizeof g_saveas_target, "%s",
+             sl_string_cstr(&name));
+    sl_string_free(&name);
+    if (sl_file_exists(g_saveas_target) &&
+        strcmp(g_saveas_target,
+               sl_string_cstr(&run_ctx->options->save_path)) != 0) {
+        g_picker_mode = 5; /* confirm overwrite */
+        return;
+    }
+    g_picker_mode = 0;
+    if (!picker_do_save_as(run_ctx))
+        g_picker_mode = 2; /* retry: typed name still in editor */
+}
+static void picker_datalog_ok(MainRunContext *run_ctx) {
+    const DumpLogDialogResult r =
+        DumpLogDialog_click(&g_datalog_dlg, 1, false);
+    if (r == DumpLogDialog_NeedName) {
+        g_datalog_need_name = true;
+        return;
+    }
+    if (r != DumpLogDialog_Ok) return;
+    g_picker_mode = 0;
+    g_datalog_options = g_datalog_dlg.options;
+    SlString name;
+    sl_string_init(&name);
+    if (dump_data_log_sanitise_filename(g_datalog_dlg.filename,
+                                        ".DTL", &name) &&
+        run_ctx->data_log && run_ctx->have_world)
+        data_log_open(run_ctx->data_log, run_ctx->world,
+                      sl_string_cstr(&name),
+                      (g_datalog_options & DUMP_OPT_APPEND) != 0,
+                      run_ctx->sim_speed, g_datalog_options);
+    sl_string_free(&name);
+}
+static void picker_species_ok(MainRunContext *run_ctx) {
+    const bool load = g_species_action == MainBioLab_LoadOne ||
+                      g_species_action == MainBioLab_LoadSet;
+    if (load) {
+        /* Filename must match a listed file (click fills it)
+         * or be a readable path as typed. */
+        char path[1024];
+        snprintf(path, sizeof path, "%s", g_species_name);
+        for (int i = 0; i < g_picker_count; ++i)
+            if (strcmp(g_picker_names[i], g_species_name) == 0)
+                snprintf(path, sizeof path, "%s",
+                         g_picker_paths[i]);
+        SlBytes data;
+        sl_bytes_init(&data);
+        if (!sl_read_file(path, &data)) {
+            fprintf(stderr,
+                    "simlife_port: species load: cannot read %s\n",
+                    path);
+            sl_bytes_free(&data);
+            return;
+        }
+        const int loaded = World_load_species_bytes(
+            run_ctx->world, !g_species_plant,
+            g_species_action == MainBioLab_LoadSet, &data);
+        sl_bytes_free(&data);
+        if (loaded < 0) {
+            fprintf(stderr,
+                    "simlife_port: species load failed (%s)\n",
+                    path);
+            return;
+        }
+        printf("simlife_port: loaded %d species from %s\n",
+               loaded, path);
+        g_picker_mode = 0;
+        picker_species_resync(run_ctx);
+        return;
+    }
+    /* Save one/set: sanitise with the kind extension. */
+    const char *ext = g_species_action == MainBioLab_SaveSet
+                          ? (g_species_plant ? ".ZPL" : ".ZAN")
+                          : (g_species_plant ? ".PNT" : ".ANL");
+    SlString name;
+    sl_string_init(&name);
+    if (!dump_data_log_sanitise_filename(g_species_name, ext,
+                                         &name) ||
+        sl_string_empty(&name)) {
+        sl_string_free(&name);
+        return;
+    }
+    if (run_ctx->loop) MainLoop_lab_flush_gauges(run_ctx->loop);
+    main_supply_tile_bank(run_ctx);
+    SlBytes out;
+    sl_bytes_init(&out);
+    const bool ok = World_save_species_bytes(
+        run_ctx->world, !g_species_plant,
+        g_species_action == MainBioLab_SaveSet
+            ? -1
+            : (int16_t)g_species_sel,
+        &out);
+    if (ok && sl_write_file_atomic(sl_string_cstr(&name),
+                                   out.data, out.size)) {
+        printf("simlife_port: saved species %s (%zu bytes)\n",
+               sl_string_cstr(&name), out.size);
+        g_picker_mode = 0;
+    } else {
+        fprintf(stderr, "simlife_port: species save failed (%s)\n",
+                sl_string_cstr(&name));
+    }
+    sl_bytes_free(&out);
+    sl_string_free(&name);
 }
 static bool picker_click(MainRunContext *run_ctx, int x, int y) {
     if (!g_picker_mode) return false;
     const int mode = g_picker_mode;
     if (mode == 5) { /* overwrite confirm */
         g_picker_mode = 0;
-        if (x >= 190 && x < 300 && y >= 260 && y < 300)
-            picker_do_save_as(run_ctx);
+        if (x >= 190 && x < 300 && y >= 260 && y < 300 &&
+            !picker_do_save_as(run_ctx))
+            g_picker_mode = 2; /* retry with name preserved */
         return true;
     }
     if (mode == 3) { g_picker_mode = 0; return true; }
-    if (mode == 2) {
-        g_picker_mode = 0;
-        if (x >= 170 && x < 470 && y >= 150 && y < 350 &&
-            run_ctx->have_world) {
-            if (sl_file_exists("SAVE.LIF"))
-                g_picker_mode = 5; /* confirm overwrite */
-            else
-                picker_do_save_as(run_ctx);
+    if (mode == 2 || mode == 6 || mode == 7) {
+        /* Editor dialogs share geometry (drawn 120,90 400x320):
+         * filename box, list, checkboxes, OK/Cancel. */
+        if (x >= 400 && x < 470 && y >= 370 && y < 398) {
+            if (mode == 2) picker_saveas_ok(run_ctx);
+            else if (mode == 6) picker_datalog_ok(run_ctx);
+            else picker_species_ok(run_ctx);
+            return true;
+        }
+        if (x >= 320 && x < 395 && y >= 370 && y < 398) {
+            if (mode == 6)
+                DumpLogDialog_click(&g_datalog_dlg, 2, false);
+            g_picker_mode = 0;
+            return true;
+        }
+        if (mode == 2) {
+            if (x >= 150 && x < 320 && y >= 300 && y < 320)
+                g_saveas_backup = !g_saveas_backup;
+            else if (x >= 150 && x < 320 && y >= 326 && y < 346)
+                g_saveas_windows = !g_saveas_windows;
+            else {
+                const int row = (y - 190) / 16;
+                if (x >= 150 && x < 470 && row >= 0 && row < 6 &&
+                    g_picker_scroll + row < g_picker_count)
+                    snprintf(g_saveas_name, sizeof g_saveas_name,
+                             "%s",
+                             g_picker_names[g_picker_scroll + row]);
+            }
+            return true;
+        }
+        if (mode == 7) {
+            const int row = (y - 190) / 16;
+            if (x >= 150 && x < 470 && row >= 0 && row < 9 &&
+                g_picker_scroll + row < g_picker_count)
+                snprintf(g_species_name, sizeof g_species_name,
+                         "%s",
+                         g_picker_names[g_picker_scroll + row]);
+            return true;
+        }
+        /* Data Log: checkbox grid + append/select/unselect.
+         * Ctrl state comes from the shim key registry (fed
+         * from platform modifiers before routing). */
+        const bool ctrl = shim_modifier_keys().control;
+        if (x >= 150 && x < 380 && y >= 300 && y < 320)
+            DumpLogDialog_click(&g_datalog_dlg, 0x82, ctrl);
+        else if (x >= 390 && x < 470 && y >= 296 && y < 316)
+            DumpLogDialog_click(&g_datalog_dlg, 0x80, ctrl);
+        else if (x >= 390 && x < 470 && y >= 322 && y < 342)
+            DumpLogDialog_click(&g_datalog_dlg, 0x81, ctrl);
+        else {
+            const int col = (x - 150) / 82;
+            const int row = (y - 190) / 24;
+            if (col >= 0 && col < 4 && row >= 0 && row < 4)
+                DumpLogDialog_click(&g_datalog_dlg,
+                                    0x6d + col * 4 + row, ctrl);
         }
         return true;
     }
@@ -1445,6 +1861,28 @@ static bool picker_click(MainRunContext *run_ctx, int x, int y) {
     const int idx = g_picker_scroll + row;
     if (idx >= g_picker_count) return true;
     g_picker_mode = 0;
+    if (mode == 4 && g_picker_scenario[idx] >= 0) {
+        /* _g_SelectScenarioNumber: load scenario resources,
+         * then build the world. */
+        main_supply_tile_bank(run_ctx);
+        if (run_ctx->have_world &&
+            World_load_scenario(
+                run_ctx->world, g_picker_scenario[idx],
+                main_wingalf_provider,
+                (void *)run_ctx->wingalf_records)) {
+            World_build_world(
+                run_ctx->world,
+                run_ctx->world->state.gWorldSize);
+            picker_resync(run_ctx, "");
+            printf("simlife_port: scenario %d (%s) loaded\n",
+                   g_picker_scenario[idx], g_picker_names[idx]);
+        } else {
+            fprintf(stderr,
+                    "simlife_port: scenario %d load failed\n",
+                    g_picker_scenario[idx]);
+        }
+        return true;
+    }
     World fresh;
     World_init(&fresh);
     LoadOptions load_options;
@@ -1467,11 +1905,47 @@ static bool picker_click(MainRunContext *run_ctx, int x, int y) {
     LoadOptions_free(&load_options);
     return true;
 }
+static char *picker_edit_buffer(void) {
+    if (g_picker_mode == 2) return g_saveas_name;
+    if (g_picker_mode == 6) return g_datalog_dlg.filename;
+    if (g_picker_mode == 7) return g_species_name;
+    return NULL;
+}
+static bool picker_char(MainRunContext *run_ctx, int ch) {
+    char *buf = picker_edit_buffer();
+    if (!buf) return false;
+    const size_t cap = g_picker_mode == 6
+                           ? sizeof g_datalog_dlg.filename
+                           : 128;
+    size_t n = strlen(buf);
+    if (ch == '\r' || ch == '\n') {
+        if (g_picker_mode == 2) picker_saveas_ok(run_ctx);
+        else if (g_picker_mode == 6) picker_datalog_ok(run_ctx);
+        else picker_species_ok(run_ctx);
+    } else if (ch == 8 || ch == 127) {
+        if (n > 0) buf[n - 1] = '\0';
+    } else if (ch >= 32 && ch < 127 && n + 1 < cap) {
+        buf[n] = (char)ch;
+        buf[n + 1] = '\0';
+        g_datalog_need_name = false;
+    }
+    return true;
+}
 static bool picker_key(MainRunContext *run_ctx, int vk) {
-    (void)run_ctx;
     if (!g_picker_mode) return false;
     switch (vk) {
-        case 0x1b: g_picker_mode = 0; break; /* Esc */
+        case 0x1b: /* Esc */
+            if (g_picker_mode == 6)
+                DumpLogDialog_click(&g_datalog_dlg, 2, false);
+            g_picker_mode = 0;
+            break;
+        case 0x0d: /* Enter = OK in editor dialogs */
+            if (g_picker_mode == 2) picker_saveas_ok(run_ctx);
+            else if (g_picker_mode == 6)
+                picker_datalog_ok(run_ctx);
+            else if (g_picker_mode == 7)
+                picker_species_ok(run_ctx);
+            break;
         case 0x26: /* Up */
             if (g_picker_scroll > 0) --g_picker_scroll;
             break;
@@ -1494,6 +1968,151 @@ static bool picker_key(MainRunContext *run_ctx, int vk) {
     return true;
 }
 
+static void picker_open_datalog(MainRunContext *ctx) {
+    const char *path =
+        !sl_string_empty(&ctx->options->data_log_path)
+            ? sl_string_cstr(&ctx->options->data_log_path)
+            : "SIMLIFE.DTL";
+    DumpLogDialog_init(&g_datalog_dlg, g_datalog_options, path);
+    g_datalog_need_name = false;
+    g_picker_mode = 6;
+    g_picker_count = 0;
+    g_picker_scroll = 0;
+}
+/* BioLab action hook (session 28 item 2): delete runs
+ * immediately (confirm already handled in MainLoop);
+ * load/save open the species file dialog listing ORGOTS
+ * files of the matching extension beside the data. */
+static bool main_lab_biolab_action(void *vctx, int action,
+                                   bool plant_mode,
+                                   int species_index) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (!ctx->have_world) return false;
+    if (action == MainBioLab_DeleteOne ||
+        action == MainBioLab_DeleteAll) {
+        main_supply_tile_bank(ctx);
+        const int32_t n =
+            action == MainBioLab_DeleteOne
+                ? World_delete_species(ctx->world, !plant_mode,
+                                       (int16_t)species_index)
+                : World_delete_all_species(ctx->world,
+                                           !plant_mode);
+        if (n < 0) return false;
+        printf("simlife_port: biolab delete %s (%d)\n",
+               action == MainBioLab_DeleteOne ? "one" : "all",
+               (int)n);
+        picker_species_resync(ctx);
+        return true;
+    }
+    g_species_action = action;
+    g_species_plant = plant_mode;
+    g_species_sel = species_index;
+    const bool set = action == MainBioLab_LoadSet ||
+                     action == MainBioLab_SaveSet;
+    snprintf(g_picker_ext, sizeof g_picker_ext, "%s",
+             set ? (plant_mode ? ".ZPL" : ".ZAN")
+                 : (plant_mode ? ".PNT" : ".ANL"));
+    g_species_name[0] = '\0';
+    if (action == MainBioLab_SaveOne &&
+        species_index >= 0 &&
+        (size_t)species_index <
+            (plant_mode ? ctx->world->plant_records.size
+                        : ctx->world->animal_records.size)) {
+        const SpeciesRecord *rec =
+            plant_mode
+                ? &ctx->world->plant_records.data[species_index]
+                : &ctx->world->animal_records.data[species_index];
+        snprintf(g_species_name, sizeof g_species_name, "%s",
+                 sl_string_cstr(&rec->name));
+    }
+    g_picker_mode = 7;
+    g_picker_count = 0;
+    g_picker_scroll = 0;
+    {
+        const char *data =
+            sl_string_cstr(&ctx->options->data_path);
+        char dir[1024];
+        bool any = false;
+        const char *sub = set ? "ORGOTS/ZOOS"
+                              : (plant_mode ? "ORGOTS/PLANTS"
+                                            : "ORGOTS/ANIMALS");
+        /* Disc layout nests ORGOTS under SIMLIFE/. */
+        const char *prefixes[2] = {"", "SIMLIFE"};
+        for (int pi = 0; pi < 2 && !any && data[0]; ++pi) {
+            char base[1024];
+            if (prefixes[pi][0]) {
+                if (!sl_path_join(base, sizeof base, data,
+                                  prefixes[pi]))
+                    continue;
+            } else {
+                snprintf(base, sizeof base, "%s", data);
+            }
+            if (sl_path_join(dir, sizeof dir, base, sub))
+                any = picker_collect_dir(dir);
+            if (!any &&
+                sl_path_join(dir, sizeof dir, base,
+                             "ORGOTS/ZOOS"))
+                any = picker_collect_dir(dir);
+        }
+        if (!any && data[0]) any = picker_collect_dir(data);
+        if (!any) picker_collect_dir(".");
+    }
+    return true;
+}
+/* Session 28 item 2 edit viewport: origin lives in
+ * input.edit_view.view_cell_x/y (DGROUP edit origin);
+ * view size 22x18 cells (red viewport rect evidence).
+ * _CenterEdit 8:0x4e50 / _BoundEditPosition 8:0x4d50:
+ * origin = clamp(target - view/2, 0, cols-view). */
+enum { kEditViewW = 22, kEditViewH = 18 };
+static int g_follow_cell_x = -1, g_follow_cell_y = -1;
+static void main_edit_bound(MainRunContext *ctx) {
+    if (!ctx->input || !ctx->have_world) return;
+    EditView *v = &ctx->input->edit_view;
+    const int max_x = ctx->world->cols - kEditViewW;
+    const int max_y = ctx->world->rows - kEditViewH;
+    if (v->view_cell_x < 0) v->view_cell_x = 0;
+    if (v->view_cell_y < 0) v->view_cell_y = 0;
+    if (max_x >= 0 && v->view_cell_x > max_x)
+        v->view_cell_x = max_x;
+    if (max_y >= 0 && v->view_cell_y > max_y)
+        v->view_cell_y = max_y;
+    if (max_x < 0) v->view_cell_x = 0;
+    if (max_y < 0) v->view_cell_y = 0;
+}
+static void hook_center_edit(void *vctx, int cx, int cy) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (!ctx->input) return;
+    ctx->input->edit_view.view_cell_x = cx - kEditViewW / 2;
+    ctx->input->edit_view.view_cell_y = cy - kEditViewH / 2;
+    main_edit_bound(ctx);
+}
+static void hook_edit_scroll(void *vctx, int dx, int dy) {
+    MainRunContext *ctx = (MainRunContext *)vctx;
+    if (!ctx->input) return;
+    ctx->input->edit_view.view_cell_x += dx;
+    ctx->input->edit_view.view_cell_y += dy;
+    main_edit_bound(ctx);
+}
+/* _UpdateOrTrackEdit 8:0x7a80: with follow on, scroll the
+ * minimum amount to keep the hilite orgot in view.  The
+ * port's hilite position is the last inspected cell
+ * (producer unlifted; labelled). */
+static void main_edit_follow(MainRunContext *ctx) {
+    if (!ctx->input || !ctx->have_world) return;
+    if (ctx->world->state.gFollowSelectedOn == 0) return;
+    if (g_follow_cell_x < 0) return;
+    EditView *v = &ctx->input->edit_view;
+    if (g_follow_cell_x < v->view_cell_x)
+        v->view_cell_x = g_follow_cell_x;
+    else if (g_follow_cell_x >= v->view_cell_x + kEditViewW)
+        v->view_cell_x = g_follow_cell_x - kEditViewW + 1;
+    if (g_follow_cell_y < v->view_cell_y)
+        v->view_cell_y = g_follow_cell_y;
+    else if (g_follow_cell_y >= v->view_cell_y + kEditViewH)
+        v->view_cell_y = g_follow_cell_y - kEditViewH + 1;
+    main_edit_bound(ctx);
+}
 static void hook_new_scenario(void *ctx) {
     MainRunContext *run_ctx = (MainRunContext *)ctx;
     run_ctx->picker_after_prompt = true;
@@ -1690,15 +2309,31 @@ static void hook_close_window(void *ctx, int window_id) {
  * (session 11, _UpdateCensusGraph filler; replaces the
  * session-10 port sampling).  Filling may apply the original
  * selected-species fixup to world->state, hence non-const. */
+/* Session 28 item 4: census history strings are WINGALF
+ * type-4 table 1000 (_InitStrings _gHistoryStringPtrs;
+ * ptrs[i] = parsed[i-1]), not hardcoded English.  The
+ * fallback below only covers a run with no WINGALF. */
+static const WingalfRecordVec *g_history_records;
 static const char *main_history_string(void *ctx, int idx) {
     (void)ctx;
+    static DumpStringTable table;
+    static bool tried;
+    if (!tried && g_history_records) {
+        SlConstByteSpan payload;
+        tried = true;
+        DumpStringTable_init(&table);
+        if (main_wingalf_provider((void *)g_history_records, 4,
+                                  1000, &payload))
+            dump_string_table_parse(payload, &table);
+    }
+    if (tried && idx >= 1) {
+        const char *s =
+            dump_string_table_get(&table, (size_t)(idx - 1));
+        if (s && s[0]) return s;
+    }
     if (idx == 68) return "History";
     if (idx == 67) return "- end -";
     if (idx == 57) return "Species";
-    static const char *kEvents[] = {
-        "event", "born", "died", "speciated", "extinct",
-        "migrated", "mutated", "disaster", "plague", "fire"};
-    if (idx >= 0 && idx < 10) return kEvents[idx];
     return "event";
 }
 static const char *main_history_species(void *ctx,
@@ -1740,17 +2375,19 @@ static void sync_panel_data(MainLoop *loop, World *world) {
             (world->animal_member_model.data[i * 0x26 + 8] & 1))
             counts[member_species]++; /* live alive only */
     }
+    /* Item 6: plant counts computed once (evaluation/diversity
+     * below reuse them; plant mode used to scan members twice
+     * per frame). */
+    uint32_t plant_counts[64] = {0};
+    for (size_t i = 0; i < world->plant_member_species.size; ++i) {
+        const uint16_t ms = world->plant_member_species.data[i];
+        if (ms < 64 &&
+            (i + 1) * 0x26 <= world->plant_member_model.size &&
+            (world->plant_member_model.data[i * 0x26 + 8] & 1))
+            plant_counts[ms]++;
+    }
     if (plant_mode) {
-        uint32_t pc[64] = {0};
-        for (size_t i = 0; i < world->plant_member_species.size;
-             ++i) {
-            const uint16_t ms = world->plant_member_species.data[i];
-            if (ms < 64 &&
-                (i + 1) * 0x26 <= world->plant_member_model.size &&
-                (world->plant_member_model.data[i * 0x26 + 8] & 1))
-                pc[ms]++;
-        }
-        MainLoop_set_census_counts(loop, pc, 64, false);
+        MainLoop_set_census_counts(loop, plant_counts, 64, false);
     } else {
         MainLoop_set_census_counts(loop, counts, 24, true);
     }
@@ -1833,15 +2470,6 @@ static void sync_panel_data(MainLoop *loop, World *world) {
         int animal_div = 0, plant_div = 0;
         for (size_t i = 0; i < world->animal_records.size; ++i)
             if (counts[i] > 0) ++animal_div;
-        uint32_t plant_counts[64] = {0};
-        for (size_t i = 0; i < world->plant_member_species.size;
-             ++i) {
-            const uint16_t ms = world->plant_member_species.data[i];
-            if (ms < 64 &&
-                (i + 1) * 0x26 <= world->plant_member_model.size &&
-                (world->plant_member_model.data[i * 0x26 + 8] & 1))
-                plant_counts[ms]++;
-        }
         for (int i = 0; i < 64; ++i)
             if (plant_counts[i] > 0) ++plant_div;
         overlay.evaluation.animal_diversity = animal_div;
@@ -1863,8 +2491,8 @@ static void sync_panel_data(MainLoop *loop, World *world) {
             (uint32_t)world->plant_records.size;
         overlay.eco_label_values[4] = overlay.evaluation.score;
         overlay.eco_label_values[5] = (uint32_t)world->state.gYear;
-        /* Gene pool: no lifted allele-count source; show no
-         * bars rather than fabricated proto%6 buckets. */
+        /* Gene pool (session 28 item 2): real discrete
+         * allele counts/present from the lifted pool. */
         overlay.genepool_tile_id =
             biolab_icon_tile_id(plant_mode,
                                 selected >= 0 ? selected : 0, true);
@@ -1872,6 +2500,16 @@ static void sync_panel_data(MainLoop *loop, World *world) {
         for (int i = 0; i < 6; ++i) {
             overlay.allele_counts[i] = 0;
             overlay.allele_present[i] = false;
+        }
+        if (selected >= 0) {
+            const bool animal = !plant_mode;
+            const int dgene = animal
+                                  ? world->state.gDgeneSelAnimal
+                                  : world->state.gDgeneSelPlant;
+            World_genepool_alleles(
+                world, animal, (int16_t)selected,
+                dgene >= 1 ? dgene : 1, overlay.allele_counts,
+                &overlay.allele_total, overlay.allele_present);
         }
         /* Attractor: species population scatter (normalised). */
         static CensusAttractorPoint points[32];
@@ -1929,6 +2567,8 @@ static void hook_single_step(void *ctx) {
 }
 
 static void hook_inspect_cell(void *ctx, int cx, int cy, int cell_num) {
+    g_follow_cell_x = cx;
+    g_follow_cell_y = cy;
     MainRunContext *run_ctx = (MainRunContext *)ctx;
     if (run_ctx->loop && MainLoop_modal_open(run_ctx->loop)) return;
     if (run_ctx->loop) MainLoop_on_edit_tool_use(run_ctx->loop, 1);
@@ -2917,7 +3557,17 @@ static int run(CliOptions *options) {
          * -- so autospeciate/icon edits and daily dump records
          * during --ticks see them. */
         load_wingalf_records(options, &world, &wingalf_records);
+        g_history_records = &wingalf_records;
         load_dump_tables(&wingalf_records, &data_log);
+        {
+            /* _LoadGDefs: type-9 id 10001 -> gDefsWords
+             * (session 28 item 4; was never populated). */
+            SlConstByteSpan gdefs;
+            if (main_wingalf_provider(&wingalf_records, 9, 10001,
+                                      &gdefs) &&
+                World_load_gdefs(&world, gdefs))
+                printf("simlife_port: gDefs loaded\n");
+        }
         read_sound_config(options, &world, &sound_config,
                           &cfg_found, &profile_keys);
         apply_sound_config(&sound_config, &world.state);
@@ -2940,7 +3590,7 @@ static int run(CliOptions *options) {
             if (!data_log_open(
                     &data_log, &world,
                     sl_string_cstr(&options->data_log_path),
-                    options->data_log_append, 0)) {
+                    options->data_log_append, 0, DUMP_OPT_ALL)) {
                 result = 1;
                 goto cleanup;
             }
@@ -3210,6 +3860,10 @@ static int run(CliOptions *options) {
     input_hooks.inspect_cell.ctx = &run_ctx;
     input_hooks.apply_tool.fn = hook_apply_tool;
     input_hooks.apply_tool.ctx = &run_ctx;
+    input_hooks.center_edit.fn = hook_center_edit;
+    input_hooks.center_edit.ctx = &run_ctx;
+    input_hooks.edit_scroll.fn = hook_edit_scroll;
+    input_hooks.edit_scroll.ctx = &run_ctx;
     GameInputHandler_init(&input_handler, sim_state, &input_hooks);
     input_handler_ready = true;
     MainLoop_bind_input(&main_loop, &input_handler);
@@ -3302,7 +3956,27 @@ static int run(CliOptions *options) {
                                shim_accelerator_count(accel),
                                dialogs);
                     }
-                    sl_bytes_free(&exe);
+                    /* Keep EXE bytes for cursor decode. */
+                    sl_bytes_free(&g_exe_bytes);
+                    g_exe_bytes = exe;
+                    {
+                        /* _InitApplication: SIMLIFE window
+                         * icon (session 28 item 4).  HELIX0-2
+                         * iconic animation needs an iconic
+                         * state the platform does not expose;
+                         * documented remainder. */
+                        uint8_t icon_rgba[32 * 32 * 4];
+                        if (platform &&
+                            shim_icon_from_ne(
+                                shim_byte_span(g_exe_bytes.data,
+                                               g_exe_bytes.size),
+                                "SIMLIFE", icon_rgba) &&
+                            Platform_set_window_icon(platform,
+                                                     icon_rgba))
+                            printf("simlife_port: window icon "
+                                   "set (SIMLIFE)\n");
+                    }
+                    sl_bytes_init(&exe);
                     sl_string_free(&exe_path);
                     break;
                 }
@@ -3345,6 +4019,11 @@ static int run(CliOptions *options) {
                                 framebuffer.height);
         main_publish_census_open(&run_ctx);
     }
+    if (options->dialog == 6) picker_open_datalog(&run_ctx);
+    else if (options->dialog == 2) picker_open(&run_ctx, 2);
+    else if (options->dialog == 7)
+        main_lab_biolab_action(&run_ctx, MainBioLab_LoadOne,
+                               false, 0);
     for (size_t i = 0; i < options->menu_commands.size; ++i) {
         const long command = options->menu_commands.data[i];
         MainLoop_dispatch_command(&main_loop, (int)command);
@@ -3394,9 +4073,17 @@ static int run(CliOptions *options) {
     bool quit = false;
     bool splash_open = !headless && have_wingalf_ui;
     bool mouse_left_down = false;
-    /* Hunt 4: present stretches the framebuffer to the window,
-     * so mouse coords must scale back after a resize. */
+    /* Hunt 4 + item 6: present letterboxes the framebuffer into
+     * the window (aspect preserved), so mouse coords map back
+     * through the same letterbox rect after a resize. */
     int window_w = framebuffer.width, window_h = framebuffer.height;
+    /* Item 6 input-draw state: windowed until-quit mode draws
+     * immediately after input (throttled to one input-only draw
+     * per 8 ms) instead of waiting up to a full 34 ms timer
+     * period for the click/key/resize to become visible.  Timer
+     * frames still own ticking/tutor/audio/hold-repeat. */
+    bool pending_input_draw = false;
+    uint64_t last_input_draw_ms = 0;
     while (!quit && (frame_limit == 0 || frames_done < frame_limit)) {
         if (headless) {
             /* Deterministic manual clock: one timer interval/frame. */
@@ -3407,8 +4094,22 @@ static int run(CliOptions *options) {
         }
         PlatformEvent event;
         bool saw_timer = false;
+        bool saw_input = false;
+        int events_this_frame = 0;
+        /* Menu font is fixed for the drain (fonts load once);
+         * resolving it per event was pure overhead (item 6). */
+        ResolvedFont menu_font = resolve_font(&draw_ctx.fonts, 1);
+        if (!ResolvedFont_ok(&menu_font))
+            menu_font = resolve_font(&draw_ctx.fonts, 0);
         PlatformEvent_init(&event);
-        while (Platform_poll_event(platform, &event)) {
+        /* Item 6 event budget: an input flood backlog must not
+         * delay the frame/timer behind unbounded dispatch; the
+         * remainder stays queued for the next iteration. */
+        while (events_this_frame < 1024 &&
+               Platform_poll_event(platform, &event)) {
+            ++events_this_frame;
+            if (event.type != PlatformEventType_Timer)
+                saw_input = true;
             if (event.type == PlatformEventType_Resize &&
                 event.width > 0 && event.height > 0) {
                 window_w = event.width;
@@ -3421,13 +4122,19 @@ static int run(CliOptions *options) {
                 window_w > 0 && window_h > 0 &&
                 (window_w != framebuffer.width ||
                  window_h != framebuffer.height)) {
-                /* Floor-division scaling (sweep 3): truncating
-                 * division mapped off-window negative coords
-                 * onto framebuffer edge column/row 0. */
-                event.x = platform_scale_coord(event.x, window_w,
-                                               framebuffer.width);
-                event.y = platform_scale_coord(event.y, window_h,
-                                               framebuffer.height);
+                /* Letterbox mapping (item 6; floor division as
+                 * sweep 3: truncating division mapped off-window
+                 * negative coords onto framebuffer edge 0, and
+                 * clicks in the letterbox bars now map outside
+                 * the surface instead of onto stretched edge
+                 * objects). */
+                const PlatformLetterbox box = platform_letterbox(
+                    window_w, window_h, framebuffer.width,
+                    framebuffer.height);
+                event.x = platform_letterbox_map_coord(
+                    event.x, box.x, box.w, framebuffer.width);
+                event.y = platform_letterbox_map_coord(
+                    event.y, box.y, box.h, framebuffer.height);
             }
             /* Overlay precedence: modal > rename > help >
              * picker > splash > species popup.  Picker/splash/
@@ -3447,6 +4154,14 @@ static int run(CliOptions *options) {
                 picker_key(&run_ctx,
                            translate_event(&event,
                                            options->backend).vk);
+                continue;
+            }
+            if (g_picker_mode && !overlay_blocked &&
+                event.type == PlatformEventType_Char) {
+                picker_char(&run_ctx,
+                            translate_event(&event,
+                                            options->backend)
+                                .w_param);
                 continue;
             }
             if (g_picker_mode && !overlay_blocked &&
@@ -3521,9 +4236,6 @@ static int run(CliOptions *options) {
                 !MainLoop_rename_active(&main_loop) &&
                 !MainLoop_help_open(&main_loop))
                 MainLoop_close_menu(&main_loop);
-            ResolvedFont menu_font = resolve_font(&draw_ctx.fonts, 1);
-            if (!ResolvedFont_ok(&menu_font))
-                menu_font = resolve_font(&draw_ctx.fonts, 0);
             /* Sweep 3: DoubleClick is a press (drag after it
              * was dead) and FocusLost releases (the up may
              * never arrive; drag-paint stuck on). */
@@ -3615,6 +4327,11 @@ static int run(CliOptions *options) {
                     shim_set_key_state(
                         translate_event(&event, options->backend).vk,
                         false);
+            } else if (MainLoop_help_text_open(&main_loop) &&
+                       (event.type == PlatformEventType_KeyDown ||
+                        event.type == PlatformEventType_MouseDown)) {
+                /* _DoHelpText popup: dismiss on next press. */
+                MainLoop_dismiss_help_text(&main_loop);
             } else if (MainLoop_help_open(&main_loop) &&
                        event.type == PlatformEventType_KeyDown &&
                        MainLoop_on_help_key(
@@ -3715,11 +4432,32 @@ static int run(CliOptions *options) {
                         event.type == PlatformEventType_MouseMove) &&
                        event.x >= kMapX && event.x < kMapX + kMapW &&
                        event.y >= kMapY && event.y < kMapY + kMapH) {
-                /* Drag painting in the edit viewport. */
-                const int cx = (event.x - kMapX) * world.cols / kMapW;
-                const int cy = (event.y - kMapY) * world.rows / kMapH;
-                hook_apply_tool(&run_ctx, world.state.gBioEditTool,
-                                cx, cy, cy * world.cols + cx);
+                /* Drag painting in the edit viewport: cell
+                 * from view origin (22x18 cells across the
+                 * map area).  _AutoScrollTest 8:0x72c8: at
+                 * the viewport edge with gAutoscrollOn, scroll
+                 * one cell toward the edge. */
+                if (world.state.gAutoscrollOn != 0) {
+                    if (event.x < kMapX + 8)
+                        hook_edit_scroll(&run_ctx, -1, 0);
+                    else if (event.x >= kMapX + kMapW - 8)
+                        hook_edit_scroll(&run_ctx, 1, 0);
+                    if (event.y < kMapY + 8)
+                        hook_edit_scroll(&run_ctx, 0, -1);
+                    else if (event.y >= kMapY + kMapH - 8)
+                        hook_edit_scroll(&run_ctx, 0, 1);
+                }
+                const int cx =
+                    input_handler.edit_view.view_cell_x +
+                    (event.x - kMapX) * kEditViewW / kMapW;
+                const int cy =
+                    input_handler.edit_view.view_cell_y +
+                    (event.y - kMapY) * kEditViewH / kMapH;
+                if (cx >= 0 && cy >= 0 && cx < world.cols &&
+                    cy < world.rows)
+                    hook_apply_tool(&run_ctx,
+                                    world.state.gBioEditTool, cx,
+                                    cy, cy * world.cols + cx);
             } else if ((event.type == PlatformEventType_MouseMove ||
                         event.type == PlatformEventType_MouseDown ||
                         event.type == PlatformEventType_MouseUp) &&
@@ -3779,11 +4517,17 @@ static int run(CliOptions *options) {
                         int wx = cpos.x, wy = cpos.y;
                         if (framebuffer.width > 0 &&
                             framebuffer.height > 0) {
-                            wx = (int)((int64_t)cpos.x * window_w /
-                                       framebuffer.width);
-                            wy = (int)((int64_t)(cpos.y + kMenuH) *
-                                       window_h /
-                                       framebuffer.height);
+                            const PlatformLetterbox box =
+                                platform_letterbox(
+                                    window_w, window_h,
+                                    framebuffer.width,
+                                    framebuffer.height);
+                            wx = platform_letterbox_unmap_coord(
+                                cpos.x, box.x, box.w,
+                                framebuffer.width);
+                            wy = platform_letterbox_unmap_coord(
+                                cpos.y + kMenuH, box.y, box.h,
+                                framebuffer.height);
                         }
                         Platform_warp_cursor(platform, wx, wy);
                         /* Sweep 3: keyboard cursor movement
@@ -3799,13 +4543,34 @@ static int run(CliOptions *options) {
             }
         }
         if (quit) break;
-        if (!headless && frame_limit == 0 && !saw_timer) {
-            /* Windowed until-quit mode: tick on the timer like the
-             * original, sleeping instead of spinning between events. */
-            sleep_ms(1);
-            continue;
+        /* Timer frames own ticking (original _Dawdle pacing).
+         * Headless/frame-limited runs draw every iteration as
+         * before, so checksums/frame counts are unchanged. */
+        const bool timer_frame =
+            headless || frame_limit != 0 || saw_timer;
+        bool input_draw = false;
+        if (!timer_frame) {
+            if (saw_input) pending_input_draw = true;
+            const uint64_t now_ms = steady_now_ms();
+            if (pending_input_draw &&
+                now_ms - last_input_draw_ms >= 8) {
+                input_draw = true;
+                pending_input_draw = false;
+                last_input_draw_ms = now_ms;
+            } else {
+                /* Sleep instead of spinning between events;
+                 * 1 ms keeps event->draw latency ~1 ms + draw. */
+                sleep_ms(1);
+                continue;
+            }
+        } else {
+            pending_input_draw = false;
         }
+        (void)input_draw;
 
+        if (timer_frame)
+            MainLoop_hold_repeat_tick(&main_loop, mouse_left_down);
+        main_edit_follow(&run_ctx);
         if (!have_world)
             make_synthetic_grid(cols, rows,
                                 seed + (uint32_t)frames_done,
@@ -3987,7 +4752,9 @@ static int run(CliOptions *options) {
                 PanelStats_init(&ps);
                 draw_edit_window(&framebuffer, &draw_ctx, edit_win,
                                  edit_win->rect[0],
-                                 edit_win->rect[1] + kMenuH, 0, 0,
+                                 edit_win->rect[1] + kMenuH,
+                                 input_handler.edit_view.view_cell_x,
+                                 input_handler.edit_view.view_cell_y,
                                  &layers, NULL, &ds, &ps, NULL);
                 DrawStats_free(&ds);
             }
@@ -3998,9 +4765,17 @@ static int run(CliOptions *options) {
              * (oracle shot_dialog2). */
             const int vw = kMapW * 22 / (world.cols > 0 ? world.cols : 64);
             const int vh = kMapH * 18 / (world.rows > 0 ? world.rows : 32);
+            const int vx = kMapX + (world.cols > 0
+                ? input_handler.edit_view.view_cell_x * kMapW /
+                      world.cols
+                : 0);
+            const int vy = kMapY + (world.rows > 0
+                ? input_handler.edit_view.view_cell_y * kMapH /
+                      world.rows
+                : 0);
             panel_outline_rect(
                 &framebuffer,
-                RectI_make(kMapX, kMapY, kMapX + vw, kMapY + vh),
+                RectI_make(vx, vy, vx + vw, vy + vh),
                 12, 2);
         }
         if (main_loop.species_popup_open && have_world) {
@@ -4062,6 +4837,24 @@ static int run(CliOptions *options) {
                                   15);
             panel_outline_rect(
                 &framebuffer, RectI_make(60, 414, 579, 465), 0, 2);
+            /* Session 28 item 4: tutor bitmap (help_id_a,
+             * _win_DrawHelpWindow) at the box left; text
+             * shifts right when present. */
+            int tutor_text_x = 72;
+            if (main_loop.tutor.state.help_id_a > 0) {
+                const Picture *tutor_bitmap = DrawContext_picture(
+                    &draw_ctx, main_loop.tutor.state.help_id_a);
+                if (tutor_bitmap) {
+                    blit_picture(
+                        &framebuffer, tutor_bitmap, 66, 418,
+                        sl_optional_recti_some(
+                            RectI_make(66, 418, 66 + 44, 418 + 44)),
+                        tutor_bitmap->byte3 == 13
+                            ? sl_optional_u8_some(13)
+                            : sl_optional_u8_none());
+                    tutor_text_x = 118;
+                }
+            }
             /* Wrap at ~64 chars, up to 3 lines. */
             {
                 const char *p = tline;
@@ -4078,24 +4871,132 @@ static int run(CliOptions *options) {
                     if (nl && (size_t)(nl - p) < n) n = (size_t)(nl - p);
                     memcpy(buf, p, n);
                     buf[n] = '\0';
-                    main_draw_text(&framebuffer, &draw_ctx, 72,
+                    main_draw_text(&framebuffer, &draw_ctx, tutor_text_x,
                                    420 + line * 15, buf, 0, 15);
                     p += n;
                     while (*p == ' ' || *p == '\n') ++p;
                 }
             }
         }
-        if (g_picker_mode) {
+        if (g_picker_mode == 2 || g_picker_mode == 6 ||
+            g_picker_mode == 7) {
+            /* Editor dialogs (session 28 item 2), geometry
+             * shared with picker_click: box 120,90 400x320,
+             * filename 150,140, list/grid from y190,
+             * checkboxes y300+, OK/Cancel y370. */
+            Framebuffer_fill_rect(&framebuffer, 120, 90, 400, 320,
+                                  7);
+            panel_outline_rect(
+                &framebuffer, RectI_make(120, 90, 519, 409), 0, 2);
+            const char *title =
+                g_picker_mode == 2   ? "Save As..."
+                : g_picker_mode == 6 ? "Data Log"
+                : g_species_action == MainBioLab_LoadOne
+                    ? "Load Species"
+                : g_species_action == MainBioLab_LoadSet
+                    ? "Load Species Set"
+                : g_species_action == MainBioLab_SaveSet
+                    ? "Save Species Set"
+                    : "Save Species";
+            main_draw_text(&framebuffer, &draw_ctx, 140, 104,
+                           title, 0, 7);
+            main_draw_text(&framebuffer, &draw_ctx, 140, 126,
+                           g_picker_mode == 6
+                               ? "Save Data Log File As:"
+                               : "File Name:",
+                           0, 7);
+            Framebuffer_fill_rect(&framebuffer, 148, 138, 324, 22,
+                                  15);
+            panel_outline_rect(
+                &framebuffer, RectI_make(148, 138, 471, 159), 0, 1);
+            {
+                char line[160];
+                const char *buf = g_picker_mode == 2
+                                      ? g_saveas_name
+                                  : g_picker_mode == 6
+                                      ? g_datalog_dlg.filename
+                                      : g_species_name;
+                snprintf(line, sizeof line, "%s_", buf);
+                main_draw_text(&framebuffer, &draw_ctx, 154, 142,
+                               line, 0, 15);
+            }
+            if (g_picker_mode == 6) {
+                for (int col = 0; col < 4; ++col)
+                    for (int row = 0; row < 4; ++row) {
+                        const int id = 0x6d + col * 4 + row;
+                        const bool on =
+                            (g_datalog_dlg.options &
+                             DumpLogDialog_checkbox_bit(id)) != 0;
+                        char cell[24];
+                        snprintf(cell, sizeof cell, "(%c) %s",
+                                 on ? 'x' : ' ',
+                                 DumpLogDialog_checkbox_label(id));
+                        main_draw_text(&framebuffer, &draw_ctx,
+                                       150 + col * 82,
+                                       190 + row * 24, cell, 0, 7);
+                    }
+                char line[64];
+                snprintf(line, sizeof line, "(%c) %s",
+                         (g_datalog_dlg.options &
+                          DUMP_OPT_APPEND)
+                             ? 'x'
+                             : ' ',
+                         "Append To Existing File");
+                main_draw_text(&framebuffer, &draw_ctx, 150, 304,
+                               line, 0, 7);
+                main_draw_text(&framebuffer, &draw_ctx, 388, 300,
+                               "( Select All )", 0, 7);
+                main_draw_text(&framebuffer, &draw_ctx, 382, 326,
+                               "( Unselect All )", 0, 7);
+                if (g_datalog_need_name)
+                    main_draw_text(
+                        &framebuffer, &draw_ctx, 150, 348,
+                        "Please specify filename or Never Mind",
+                        0, 7);
+            } else {
+                const int rows = g_picker_mode == 2 ? 6 : 9;
+                if (g_picker_count == 0)
+                    main_draw_text(&framebuffer, &draw_ctx, 154,
+                                   196, "(no files listed)", 0, 7);
+                for (int i = 0; i < rows &&
+                                g_picker_scroll + i < g_picker_count;
+                     ++i)
+                    main_draw_text(
+                        &framebuffer, &draw_ctx, 154, 192 + i * 16,
+                        g_picker_names[g_picker_scroll + i], 0, 7);
+                if (g_picker_mode == 2) {
+                    char line[48];
+                    snprintf(line, sizeof line, "(%c) Make Backup?",
+                             g_saveas_backup ? 'x' : ' ');
+                    main_draw_text(&framebuffer, &draw_ctx, 150,
+                                   304, line, 0, 7);
+                    snprintf(line, sizeof line,
+                             "(%c) Windows Format?",
+                             g_saveas_windows ? 'x' : ' ');
+                    main_draw_text(&framebuffer, &draw_ctx, 150,
+                                   330, line, 0, 7);
+                }
+            }
+            main_draw_text(&framebuffer, &draw_ctx, 286, 376,
+                           "( Never Mind )", 0, 7);
+            main_draw_text(&framebuffer, &draw_ctx, 394, 376,
+                           g_picker_mode == 2 ? "( OK )"
+                                              : "( Make It So )",
+                           0, 7);
+        } else if (g_picker_mode) {
             Framebuffer_fill_rect(&framebuffer, 170, 150, 300, 200,
                                   7);
             panel_outline_rect(
                 &framebuffer, RectI_make(170, 150, 469, 349), 0, 2);
+            char title_buf[560];
             const char *title = g_picker_mode == 1   ? "Open Game"
-                                : g_picker_mode == 2 ? "Save As"
                                 : g_picker_mode == 3 ? "About SimLife"
                                 : g_picker_mode == 5
-                                    ? "Overwrite SAVE.LIF?"
+                                    ? title_buf
                                                      : "New Scenario";
+            if (g_picker_mode == 5)
+                snprintf(title_buf, sizeof title_buf,
+                         "Overwrite %s?", g_saveas_target);
             main_draw_text(&framebuffer, &draw_ctx, 186, 162, title,
                            0, 7);
             if (g_picker_mode == 3) {
@@ -4108,20 +5009,16 @@ static int run(CliOptions *options) {
                                "Bring your own SimLife data.", 0, 7);
                 main_draw_text(&framebuffer, &draw_ctx, 186, 276,
                                "Click to close", 0, 7);
-            } else if (g_picker_mode == 2) {
-                main_draw_text(&framebuffer, &draw_ctx, 186, 196,
-                               "Save world as SAVE.LIF", 0, 7);
-                main_draw_text(&framebuffer, &draw_ctx, 186, 226,
-                               "Click in this box to save,", 0, 7);
-                main_draw_text(&framebuffer, &draw_ctx, 186, 246,
-                               "Esc to cancel.", 0, 7);
             } else if (g_picker_mode == 5) {
+                char line[560];
+                snprintf(line, sizeof line, "%s already exists.",
+                         g_saveas_target);
                 main_draw_text(&framebuffer, &draw_ctx, 186, 196,
-                               "SAVE.LIF already exists.", 0, 7);
+                               line, 0, 7);
                 main_draw_text(&framebuffer, &draw_ctx, 210, 270,
-                               "[ Yes ]", 0, 7);
+                               "( Yes )", 0, 7);
                 main_draw_text(&framebuffer, &draw_ctx, 340, 270,
-                               "[ No ]", 0, 7);
+                               "( No )", 0, 7);
             } else if (g_picker_count == 0) {
                 main_draw_text(&framebuffer, &draw_ctx, 186, 196,
                                "No .LIF worlds found beside data.",
@@ -4141,6 +5038,7 @@ static int run(CliOptions *options) {
         }
         MainLoop_draw_modal_ex(&main_loop, &framebuffer, &draw_ctx);
         MainLoop_draw_help_ex(&main_loop, &framebuffer, &draw_ctx);
+        MainLoop_draw_help_text(&main_loop, &framebuffer, &draw_ctx);
         if (splash_open) {
             /* Session 26: original splash (oracle shot_startup):
              * title art pictures 7327+7328 stacked, centred on
@@ -4173,6 +5071,9 @@ static int run(CliOptions *options) {
                            kSurfaceH - 28,
                            "Click to continue", 0, 8);
         }
+        main_apply_cursor(platform,
+                          input_handler.state.cursor_num,
+                          shim_help_mode());
         if (!Platform_present(platform, &framebuffer) &&
             !present_warned) {
             /* Hunt 3: a transient present failure (minimized /
@@ -4183,6 +5084,13 @@ static int run(CliOptions *options) {
                     "(backend '%s'); continuing\n",
                     Platform_backend_name(platform));
             present_warned = true;
+        }
+        if (!timer_frame) {
+            /* Input-only draw: present already done above; no
+             * tick/tutor/audio/hold-repeat/frame count, so the
+             * sim cadence and headless semantics are untouched. */
+            if (input_quit) quit = true;
+            continue;
         }
         ++frames_done;
         /* Session 8: one 34 ms timer frame of menu/tutor/audio.

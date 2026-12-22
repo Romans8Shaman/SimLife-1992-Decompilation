@@ -842,3 +842,121 @@ if(BUILD_TESTING)
   set_tests_properties(session27_bughunt_test
       PROPERTIES TIMEOUT 60)
 endif()
+
+# Session 28 item 1: GUI journey fuzzing (world-backed random
+# click/key sequences across all GUI surfaces; ctest mode short,
+# long campaign env-gated SIMLIFE_S28_*; disc arg rotates the six
+# shipped GAMES worlds and enables real save/reload probes).
+if(BUILD_TESTING)
+  add_executable(session28_journey_test
+      tests/session28_journey_test.c)
+  target_link_libraries(session28_journey_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session28_journey_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session28_journey_test
+             COMMAND session28_journey_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session28_journey_test
+             COMMAND session28_journey_test)
+  endif()
+  set_tests_properties(session28_journey_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 28 item 2: deferred features (Data Log dialog,
+# BioLab load/save/delete, Save As editor logic, edit
+# scroll/center/follow, EXE cursors, hold-repeat, GenePool).
+if(BUILD_TESTING)
+  add_executable(session28_item2_test
+      tests/session28_item2_test.c)
+  target_link_libraries(session28_item2_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session28_item2_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session28_item2_test
+             COMMAND session28_item2_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session28_item2_test
+             COMMAND session28_item2_test)
+  endif()
+  set_tests_properties(session28_item2_test PROPERTIES TIMEOUT 120)
+endif()
+
+# Session 28 item 3: metamorphic testing (same world via
+# different paths must agree: GUI vs direct vs file/record,
+# populate/kill vs load, climate/physics, SpeciesLab/genome/
+# BioLab, rename/save-as/load, Data Log options, edit paint,
+# disasters, speed/timer, SZDD/folder/ISO/floppy edited saves).
+if(BUILD_TESTING)
+  add_executable(session28_item3_test
+      tests/session28_item3_test.c)
+  target_link_libraries(session28_item3_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session28_item3_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session28_item3_test
+             COMMAND session28_item3_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session28_item3_test
+             COMMAND session28_item3_test)
+  endif()
+  set_tests_properties(session28_item3_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 28 item 4: original-evidence sweep regressions
+# (gDefs, scenario resources, help-text popup, part pictures,
+# NE icon decode).
+if(BUILD_TESTING)
+  add_executable(session28_item4_test
+      tests/session28_item4_test.c)
+  target_link_libraries(session28_item4_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session28_item4_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session28_item4_test
+             COMMAND session28_item4_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session28_item4_test
+             COMMAND session28_item4_test)
+  endif()
+  set_tests_properties(session28_item4_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 28 item 5: adversarial save/edit round-trips (all six
+# disc worlds x every species, cancel/switch/save-fail/overwrite/
+# backup/corruption arms).
+if(BUILD_TESTING)
+  add_executable(session28_item5_test
+      tests/session28_item5_test.c)
+  target_link_libraries(session28_item5_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session28_item5_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session28_item5_test
+             COMMAND session28_item5_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session28_item5_test
+             COMMAND session28_item5_test)
+  endif()
+  set_tests_properties(session28_item5_test PROPERTIES TIMEOUT 600)
+endif()
+
+# Session 28 item 6: performance/interaction (frame pacing,
+# render cost, input latency proxies, large population,
+# resize/letterbox scaling, timer coalescing/starvation,
+# present dirty-skip; printed benches + loose budgets).
+if(BUILD_TESTING)
+  add_executable(session28_item6_test
+      tests/session28_item6_test.c)
+  target_link_libraries(session28_item6_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session28_item6_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session28_item6_test
+             COMMAND session28_item6_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session28_item6_test
+             COMMAND session28_item6_test)
+  endif()
+  set_tests_properties(session28_item6_test PROPERTIES TIMEOUT 300)
+endif()

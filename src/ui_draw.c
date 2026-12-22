@@ -258,10 +258,16 @@ void DrawContext_free(DrawContext *self) {
 }
 const Picture *DrawContext_picture(DrawContext *self, int index) {
     if (!self->archive || index <= 0) return NULL;
-    size_t lo = 0;
-    while (lo < self->picture_cache.size &&
-           self->picture_cache.data[lo].key < index)
-        ++lo;
+    /* Item 6: binary search (cache is key-sorted); the linear
+     * scan ran per picture blit, hundreds per frame. */
+    size_t lo = 0, hi = self->picture_cache.size;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (self->picture_cache.data[mid].key < index)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
     if (lo >= self->picture_cache.size ||
         self->picture_cache.data[lo].key != index) {
         SL_VEC_RESERVE(self->picture_cache, self->picture_cache.size + 1);
@@ -570,18 +576,49 @@ int blit_picture(Framebuffer *fb, const Picture *pic, int dst_x, int dst_y,
         (int64_t)dst_y + pic->height <= 0 ||
         dst_x >= fb->width || dst_y >= fb->height)
         return 0;
-    int written = 0;
-    for (int y = 0; y < pic->height; ++y) {
-        for (int x = 0; x < pic->width; ++x) {
-            const uint8_t v =
-                pic->pixels.data[(size_t)y * (size_t)pic->width + (size_t)x];
-            if (transparent.has && v == transparent.value) continue;
-            const int dx = dst_x + x, dy = dst_y + y;
-            if (clip.has && !RectI_contains(clip.value, dx, dy)) continue;
-            if (Framebuffer_set_pixel(fb, dx, dy, v)) ++written;
-        }
+    /* Item 6: intersect picture, clip and framebuffer once,
+     * then write rows directly.  The per-pixel form (bounds +
+     * clip test + Framebuffer_set_pixel call per pixel) was the
+     * top frame cost with panel/chrome art.  Written count and
+     * pixels are identical: clip rect is inclusive
+     * (RectI_contains), transparency skips its index. */
+    int64_t x0 = dst_x, y0 = dst_y;
+    int64_t x1 = (int64_t)dst_x + pic->width - 1;
+    int64_t y1 = (int64_t)dst_y + pic->height - 1;
+    if (clip.has) {
+        if (clip.value.left > x0) x0 = clip.value.left;
+        if (clip.value.top > y0) y0 = clip.value.top;
+        if (clip.value.right < x1) x1 = clip.value.right;
+        if (clip.value.bottom < y1) y1 = clip.value.bottom;
     }
-    return written;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > fb->width - 1) x1 = fb->width - 1;
+    if (y1 > fb->height - 1) y1 = fb->height - 1;
+    if (x1 < x0 || y1 < y0) return 0;
+    {
+        const int sx = (int)(x0 - dst_x), sy = (int)(y0 - dst_y);
+        const int w = (int)(x1 - x0 + 1), h = (int)(y1 - y0 + 1);
+        int written = 0;
+        for (int row = 0; row < h; ++row) {
+            const uint8_t *src = pic->pixels.data +
+                (size_t)(sy + row) * (size_t)pic->width + (size_t)sx;
+            uint8_t *dst = fb->pixels.data +
+                (size_t)(y0 + row) * (size_t)fb->width + (size_t)x0;
+            if (!transparent.has) {
+                memcpy(dst, src, (size_t)w);
+                written += w;
+            } else {
+                for (int col = 0; col < w; ++col) {
+                    if (src[col] != transparent.value) {
+                        dst[col] = src[col];
+                        ++written;
+                    }
+                }
+            }
+        }
+        return written;
+    }
 }
 
 void parse_win_colors(const WingalfArchive *archive,
@@ -738,18 +775,29 @@ int draw_text_clipped(Framebuffer *fb, RectI clip, int x, int y,
     }
     const RectI vis = RectI_make((int)ix0, (int)iy0, (int)ix1, (int)iy1);
     /* Render into a temp copy of the visible clip region, then
-     * blit back: font.c draws unclipped, the original clips. */
-    Framebuffer tmp;
-    memset(&tmp, 0, sizeof tmp);
-    sl_bytes_init(&tmp.pixels);
-    Framebuffer_init(&tmp, RectI_width(vis), RectI_height(vis), 0);
-    for (int row = 0; row < RectI_height(vis); ++row) {
-        for (int col = 0; col < RectI_width(vis); ++col) {
-            uint8_t px = 0;
-            Framebuffer_get_pixel(fb, vis.left + col, vis.top + row, &px);
-            Framebuffer_set_pixel(&tmp, col, row, px);
-        }
+     * blit back: font.c draws unclipped, the original clips.
+     * Item 6: row memcpy both ways into a grow-only reused
+     * temp (single-threaded, non-reentrant: font draws never
+     * call back here).  The per-pixel get/set copy of the whole
+     * clip rect per label made the History panel ~66 ms/frame
+     * (many lines x panel-sized clip); pixels are identical. */
+    static Framebuffer tmp;
+    static bool tmp_ready;
+    if (!tmp_ready) {
+        memset(&tmp, 0, sizeof tmp);
+        sl_bytes_init(&tmp.pixels);
+        tmp_ready = true;
     }
+    tmp.width = RectI_width(vis);
+    tmp.height = RectI_height(vis);
+    sl_bytes_resize(&tmp.pixels,
+                    (size_t)tmp.width * (size_t)tmp.height);
+    for (int row = 0; row < tmp.height; ++row)
+        memcpy(tmp.pixels.data + (size_t)row * (size_t)tmp.width,
+               fb->pixels.data +
+                   (size_t)(vis.top + row) * (size_t)fb->width +
+                   (size_t)vis.left,
+               (size_t)tmp.width);
     /* Text origin relative to the visible region, clamped so the
      * font pen arithmetic stays in range; glyphs that far out are
      * clipped either way, but the advance must stay exact, so it
@@ -778,15 +826,12 @@ int draw_text_clipped(Framebuffer *fb, RectI clip, int x, int y,
     }
     if (tx != rel_x || ty != rel_y)
         advance = text_width(f, text);
-    for (int row = 0; row < RectI_height(vis); ++row) {
-        for (int col = 0; col < RectI_width(vis); ++col) {
-            uint8_t px = 0;
-            if (Framebuffer_get_pixel(&tmp, col, row, &px))
-                Framebuffer_set_pixel(fb, vis.left + col, vis.top + row,
-                                      px);
-        }
-    }
-    Framebuffer_free(&tmp);
+    for (int row = 0; row < tmp.height; ++row)
+        memcpy(fb->pixels.data +
+                   (size_t)(vis.top + row) * (size_t)fb->width +
+                   (size_t)vis.left,
+               tmp.pixels.data + (size_t)row * (size_t)tmp.width,
+               (size_t)tmp.width);
     return advance;
 }
 

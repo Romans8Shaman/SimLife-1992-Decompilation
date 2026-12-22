@@ -450,6 +450,30 @@ bool shim_register_dialog_template_by_name(const char *name,
 Haccel shim_load_ne_ui_resources(ShimByteSpan exe, int *dialogs_loaded);
 const Win16DialogTemplate *shim_dialog_template(int id);
 
+/* Session 28 item 2: NE RT_CURSOR_GROUP (12) + RT_CURSOR (1)
+ * decode.  _LoadFancyCursor (7:0xc866) loads named cursors;
+ * _QSetCursorNum (2:0x009a) maps cursor numbers 0 (arrow),
+ * 1 (wait) and 0x3e9..0x3fd (tools) to those handles, storing
+ * the handle for WM_SETCURSOR (only 0/1 call SetCursor
+ * immediately -- preserved quirk, noted for the caller).
+ * shim_cursor_name_for_num returns the resource name for a
+ * tool cursor number, or NULL for 0/1/unknown (system
+ * cursors).  shim_cursor_from_ne resolves group -> image id
+ * -> DIB (hotspot words, BITMAPINFOHEADER 32x64 1bpp,
+ * 2-entry palette, XOR mask then AND mask, bottom-up rows)
+ * and returns top-down AND/XOR masks for the platform. */
+const char *shim_cursor_name_for_num(int cursor_num);
+bool shim_cursor_from_ne(ShimByteSpan exe, const char *name,
+                         int *hot_x, int *hot_y,
+                         uint8_t and_mask[128],
+                         uint8_t xor_mask[128]);
+/* Session 28 item 4: NE RT_GROUP_ICON (14) + RT_ICON (3)
+ * decode to top-down RGBA 32x32 (AND mask -> alpha).
+ * _InitApplication loads SIMLIFE; MYTIMERFUNC cycles
+ * HELIX0..2 while iconic. */
+bool shim_icon_from_ne(ShimByteSpan exe, const char *name,
+                       uint8_t rgba[32 * 32 * 4]);
+
 /* --- Session 6: dialog rendering into a shim surface ---
  * Dialog units convert as Win16 defines them (x unit = 1/4 average
  * char width, y unit = 1/8 char height); the default scale 2x2 px

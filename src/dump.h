@@ -484,4 +484,54 @@ int dump_data_log_toggle(DumpDataLog *self,
 int dump_data_log_note(DumpDataLog *self, int note,
                        const char *ctime_text);
 
+/* ---- Session 28 item 2: Data Log options dialog -------------
+ * DATALOGDLGPROC (7:0x97d0) over NE dialog template 100
+ * (170x190 dialog units, 26 items; labels/geometry read from
+ * the supplied EXE resource at runtime evidence time, not
+ * bundled).  Control map [V decompiled body + template]:
+ *   0x65 "Path:" static, 0x68 path text, 0x69 file listbox,
+ *   0x6b "Save Data Log File As:", 0x7f filename edit
+ *   (EM_LIMITTEXT 0x7f), 0x82 "Append To Existing File"
+ *   (bit 0), checkboxes 0x6d..0x7c = bits 1..16 in tag order
+ *   NOTE HIST DIED LIVE / BORN SEED MATE ASEX /
+ *   KILL POPU DATA YEAR / DELE CREA LEGN GENE,
+ *   0x80 "Select All", 0x81 "Unselect All",
+ *   1 "Make It So", 2 "Never Mind".
+ * Semantics [V]: WM_INITDIALOG snapshots the 24-bit option
+ * word (seg14:0xc978..0xc97a); a checkbox click toggles its
+ * bit in place; Ctrl-click (ms_CheckKeyState(0x11)) instead
+ * sets ALL record bits when the toggled bit ended set, or
+ * clears all record bits when it ended clear (append bit
+ * preserved either way -- the original quirk); Select All =
+ * word |= 0xfffe, byte2 |= 1; Unselect All = word &= 1,
+ * byte2 &= 0xfe; Append toggles bit 0 (no Ctrl arm);
+ * Make It So rejects an empty filename (message box
+ * "Please specify filename or Never Mind"), else sanitises
+ * via _AddFileExt type 5 and ends with result 1; Never Mind
+ * restores the snapshot, clears the filename and ends 0. */
+typedef enum {
+    DumpLogDialog_None = 0,   /* unhandled control */
+    DumpLogDialog_Changed,    /* option word changed */
+    DumpLogDialog_Ok,         /* Make It So, filename valid */
+    DumpLogDialog_Cancel,     /* Never Mind, snapshot restored */
+    DumpLogDialog_NeedName    /* Make It So, empty filename */
+} DumpLogDialogResult;
+typedef struct {
+    uint32_t options;  /* live word (bits 0..16 used) */
+    uint32_t saved;    /* WM_INITDIALOG snapshot */
+    char filename[128]; /* edit 0x7f, EM_LIMITTEXT 0x7f */
+    bool finished;
+    bool accepted;
+} DumpLogDialog;
+void DumpLogDialog_init(DumpLogDialog *self, uint32_t options,
+                        const char *filename);
+/* One WM_COMMAND control id; ctrl = Ctrl/Option held. */
+DumpLogDialogResult DumpLogDialog_click(DumpLogDialog *self,
+                                        int control_id, bool ctrl);
+/* Checkbox label for control 0x6d..0x7c / 0x82, else NULL.
+ * Labels are the template captions (tag names). */
+const char *DumpLogDialog_checkbox_label(int control_id);
+/* Option bit for a checkbox control, or 0. */
+uint32_t DumpLogDialog_checkbox_bit(int control_id);
+
 #endif /* SIMLIFE_DUMP_H */

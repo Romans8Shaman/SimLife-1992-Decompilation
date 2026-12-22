@@ -5595,3 +5595,180 @@ Haccel shim_load_ne_ui_resources(ShimByteSpan exe,
     Win16NeParseResult_free(&parsed);
     return accel;
 }
+
+/* ---- Session 28 item 2: NE cursor resources ------------- */
+const char *shim_cursor_name_for_num(int cursor_num) {
+    /* _QSetCursorNum 2:0x009a + _LoadFancyCursor 7:0xc866.
+     * 0x3ef's string at DGROUP 0x22e8 is unnamed in the
+     * decompile; the resource list (notes/resources.md) and
+     * the food-artifact tool identify it as FOOD. */
+    switch (cursor_num) {
+        case 0x3e9: return "TEMPERATURE";
+        case 0x3ea: return "ALTITUDE";
+        case 0x3eb: return "WATER";
+        case 0x3ec: return "BARRIER";
+        case 0x3ed: return "TOXIN";
+        case 0x3ee: return "MUTAGEN";
+        case 0x3ef: return "FOOD";
+        case 0x3f0: return "POPULATE";
+        case 0x3f1: return "MOISTURE";
+        case 0x3f2: return "CLONE";
+        case 0x3f3: return "CARROT";
+        case 0x3f4: return "PENCIL";
+        case 0x3f5: return "HIGHLIGHT";
+        case 0x3f6: return "SMITE";
+        case 0x3f7: return "OPENHAND";
+        case 0x3f8: return "SHOWGENE";
+        case 0x3f9: return "SHOWPHENOTYPE";
+        case 0x3fa: return "SPECIATE";
+        case 0x3fb: return "SHOWVARIABLE";
+        case 0x3fc: return "CLONEINACTION";
+        case 0x3fd: return "CLOSEDHAND";
+        default: return NULL;
+    }
+}
+static uint16_t shim_rd16(const uint8_t *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+static uint32_t shim_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+bool shim_cursor_from_ne(ShimByteSpan exe, const char *name,
+                         int *hot_x, int *hot_y,
+                         uint8_t and_mask[128],
+                         uint8_t xor_mask[128]) {
+    Win16NeParseResult parsed;
+    const Win16NeResource *group;
+    const Win16NeResource *image = NULL;
+    const uint8_t *g;
+    const uint8_t *im;
+    size_t gsize, isize;
+    int image_id = -1;
+    int row;
+    if (!exe.data || !name || !and_mask || !xor_mask)
+        return false;
+    parsed = shim_parse_ne_resources(exe);
+    if (!parsed.ok) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    group = shim_find_ne_resource_by_name(&parsed, 12, name);
+    if (group && group->offset < exe.size) {
+        g = exe.data + group->offset;
+        gsize = sl_min_sz(group->size, exe.size - group->offset);
+        /* NE cursor group: reserved, type(2=cursor), count;
+         * entry WORDs w,h,planes,bitcount, bytes DWORD,
+         * id WORD (14 bytes).  Verified on disc groups:
+         * 32x64 1bpp, 0x134 bytes. */
+        if (gsize >= 6 + 14 && shim_rd16(g + 2) == 2 &&
+            shim_rd16(g + 4) >= 1)
+            image_id = shim_rd16(g + 6 + 12);
+    }
+    if (image_id >= 0)
+        image = shim_find_ne_resource_by_id(&parsed, 1, image_id);
+    if (!image || image->offset >= exe.size) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    im = exe.data + image->offset;
+    isize = sl_min_sz(image->size, exe.size - image->offset);
+    /* RT_CURSOR payload: hotspot x/y WORDs, then a 1bpp DIB
+     * (BITMAPINFOHEADER, height = 2*32, 2 palette entries),
+     * XOR mask (128 B) then AND mask (128 B), rows bottom-up. */
+    if (isize < 4 + 40 + 8 + 256 || shim_rd32(im + 4) != 40 ||
+        (int32_t)shim_rd32(im + 8) != 32 ||
+        (int32_t)shim_rd32(im + 12) != 64 ||
+        shim_rd16(im + 16) != 1 || shim_rd16(im + 18) != 1) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    if (hot_x) *hot_x = shim_rd16(im);
+    if (hot_y) *hot_y = shim_rd16(im + 2);
+    for (row = 0; row < 32; ++row) {
+        const uint8_t *xor_row = im + 4 + 40 + 8 + (31 - row) * 4;
+        const uint8_t *and_row =
+            im + 4 + 40 + 8 + 128 + (31 - row) * 4;
+        memcpy(xor_mask + row * 4, xor_row, 4);
+        memcpy(and_mask + row * 4, and_row, 4);
+    }
+    Win16NeParseResult_free(&parsed);
+    return true;
+}
+bool shim_icon_from_ne(ShimByteSpan exe, const char *name,
+                       uint8_t rgba[32 * 32 * 4]) {
+    Win16NeParseResult parsed;
+    const Win16NeResource *group;
+    const Win16NeResource *image = NULL;
+    const uint8_t *g;
+    const uint8_t *im;
+    size_t gsize, isize;
+    int image_id = -1;
+    int bpp, colors, row_bytes, x, y;
+    const uint8_t *palette, *xor_bits, *and_bits;
+    if (!exe.data || !name || !rgba) return false;
+    parsed = shim_parse_ne_resources(exe);
+    if (!parsed.ok) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    group = shim_find_ne_resource_by_name(&parsed, 14, name);
+    if (group && group->offset < exe.size) {
+        g = exe.data + group->offset;
+        gsize = sl_min_sz(group->size, exe.size - group->offset);
+        /* Icon group entry is 14 bytes like cursor, type 1. */
+        if (gsize >= 6 + 14 && shim_rd16(g + 2) == 1 &&
+            shim_rd16(g + 4) >= 1)
+            image_id = shim_rd16(g + 6 + 12);
+    }
+    if (image_id >= 0)
+        image = shim_find_ne_resource_by_id(&parsed, 3, image_id);
+    if (!image || image->offset >= exe.size) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    im = exe.data + image->offset;
+    isize = sl_min_sz(image->size, exe.size - image->offset);
+    if (isize < 40 || shim_rd32(im) != 40 ||
+        (int32_t)shim_rd32(im + 4) != 32 ||
+        (int32_t)shim_rd32(im + 8) != 64 ||
+        shim_rd16(im + 12) != 1) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    bpp = shim_rd16(im + 14);
+    if (bpp != 1 && bpp != 4 && bpp != 8) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    colors = 1 << bpp;
+    row_bytes = ((32 * bpp + 31) / 32) * 4;
+    palette = im + 40;
+    xor_bits = palette + (size_t)colors * 4;
+    and_bits = xor_bits + (size_t)row_bytes * 32;
+    if ((size_t)(and_bits - im) + 128 > isize) {
+        Win16NeParseResult_free(&parsed);
+        return false;
+    }
+    for (y = 0; y < 32; ++y) {
+        const uint8_t *xr = xor_bits + (size_t)(31 - y) * row_bytes;
+        const uint8_t *ar = and_bits + (31 - y) * 4;
+        for (x = 0; x < 32; ++x) {
+            int idx;
+            uint8_t *px = rgba + ((size_t)y * 32 + x) * 4;
+            if (bpp == 8)
+                idx = xr[x];
+            else if (bpp == 4)
+                idx = (x & 1) ? (xr[x / 2] & 0xf) : (xr[x / 2] >> 4);
+            else
+                idx = (xr[x / 8] >> (7 - (x & 7))) & 1;
+            if (idx >= colors) idx = 0;
+            px[0] = palette[idx * 4 + 2];
+            px[1] = palette[idx * 4 + 1];
+            px[2] = palette[idx * 4 + 0];
+            px[3] = ((ar[x / 8] >> (7 - (x & 7))) & 1) ? 0 : 255;
+        }
+    }
+    Win16NeParseResult_free(&parsed);
+    return true;
+}

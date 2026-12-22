@@ -878,3 +878,73 @@ int dump_data_log_toggle(DumpDataLog *self,
                ? 1
                : -1;
 }
+
+/* ---- Session 28 item 2: Data Log options dialog ---------- */
+static const char *const kDumpLogLabels[16] = {
+    "NOTE", "HIST", "DIED", "LIVE", "BORN", "SEED",
+    "MATE", "ASEX", "KILL", "POPU", "DATA", "YEAR",
+    "DELE", "CREA", "LEGN", "GENE"};
+uint32_t DumpLogDialog_checkbox_bit(int control_id) {
+    if (control_id == 0x82) return DUMP_OPT_APPEND;
+    if (control_id >= 0x6d && control_id <= 0x7c)
+        return 1u << (control_id - 0x6d + 1);
+    return 0;
+}
+const char *DumpLogDialog_checkbox_label(int control_id) {
+    if (control_id == 0x82) return "Append To Existing File";
+    if (control_id >= 0x6d && control_id <= 0x7c)
+        return kDumpLogLabels[control_id - 0x6d];
+    return NULL;
+}
+void DumpLogDialog_init(DumpLogDialog *self, uint32_t options,
+                        const char *filename) {
+    if (!self) return;
+    memset(self, 0, sizeof *self);
+    /* Only bits 0..16 are dialog-owned; higher bits of the
+     * 24-bit word pass through untouched, as in the original
+     * (its writes never touch byte 2 above bit 0). */
+    self->options = options & 0xffffffu;
+    self->saved = self->options;
+    if (filename)
+        snprintf(self->filename, sizeof self->filename, "%s",
+                 filename);
+}
+DumpLogDialogResult DumpLogDialog_click(DumpLogDialog *self,
+                                        int control_id, bool ctrl) {
+    if (!self || self->finished) return DumpLogDialog_None;
+    if (control_id == 1) { /* Make It So */
+        if (self->filename[0] == '\0')
+            return DumpLogDialog_NeedName;
+        self->finished = true;
+        self->accepted = true;
+        return DumpLogDialog_Ok;
+    }
+    if (control_id == 2) { /* Never Mind: restore snapshot */
+        self->options = self->saved;
+        self->filename[0] = '\0';
+        self->finished = true;
+        self->accepted = false;
+        return DumpLogDialog_Cancel;
+    }
+    if (control_id == 0x80) { /* Select All */
+        self->options |= 0x1fffeu;
+        return DumpLogDialog_Changed;
+    }
+    if (control_id == 0x81) { /* Unselect All (append kept) */
+        self->options &= ~0x1fffeu;
+        return DumpLogDialog_Changed;
+    }
+    const uint32_t bit = DumpLogDialog_checkbox_bit(control_id);
+    if (!bit) return DumpLogDialog_None;
+    self->options ^= bit;
+    if (ctrl && control_id != 0x82) {
+        /* Ctrl arm [V]: bit ended set -> set every record
+         * bit; ended clear -> clear every record bit.  The
+         * append bit and bits above 16 are preserved. */
+        if (self->options & bit)
+            self->options |= 0x1fffeu;
+        else
+            self->options &= ~0x1fffeu;
+    }
+    return DumpLogDialog_Changed;
+}

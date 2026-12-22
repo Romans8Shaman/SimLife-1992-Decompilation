@@ -490,6 +490,10 @@ void draw_biolab_window(Framebuffer *fb, DrawContext *ctx,
     }
 }
 
+int species_part_picture_id(bool plant_mode, int part, int value) {
+    if (part < 0 || part > 2) return -1;
+    return (plant_mode ? 5000 : 2000) + part * 1000 + (value & 0xff);
+}
 void draw_species_lab_window(Framebuffer *fb, DrawContext *ctx,
                              const WindowDef *window, int origin_x,
                              int origin_y, const BioLabState *state,
@@ -511,6 +515,33 @@ void draw_species_lab_window(Framebuffer *fb, DrawContext *ctx,
             fb, RectI_make(r.left, r.top, r.left + 18, r.top + 18),
             part == state->selected_part ? 0xd : 8, 1);
         if (stats) stats->objects_overlaid++;
+    }
+    /* Session 28 item 4: part pictures (objects 0xd05/0xd0a/
+     * 0xd0b animal, 0xd0f/0xd10/0xd11 plant; authored bitmap
+     * ids are the 2000/3000/... bases). */
+    if (state->has_picture) {
+        static const int kAnimalObj[3] = {0xd05, 0xd0a, 0xd0b};
+        static const int kPlantObj[3] = {0xd0f, 0xd10, 0xd11};
+        for (int part = 0; part < 3; ++part) {
+            RectI pr;
+            const int oid = state->plant_mode ? kPlantObj[part]
+                                              : kAnimalObj[part];
+            if (!panel_object_rect(window, oid, origin_x, origin_y,
+                                   &pr))
+                continue;
+            const Picture *pic = DrawContext_picture(
+                ctx, species_part_picture_id(state->plant_mode,
+                                             part,
+                                             state->picture[part]));
+            if (pic) {
+                blit_picture(fb, pic, pr.left, pr.top,
+                             sl_optional_recti_some(pr),
+                             pic->byte3 == 13
+                                 ? sl_optional_u8_some(13)
+                                 : sl_optional_u8_none());
+                if (stats) stats->objects_overlaid++;
+            }
+        }
     }
     RectI r;
     if (panel_object_rect(window, 0xd2e, origin_x, origin_y, &r)) {

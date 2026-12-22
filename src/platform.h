@@ -188,6 +188,20 @@ typedef struct {
      * original's SetCursorPos in _DoKeyDown arrow handling).
      * May be NULL; dispatcher no-ops then. */
     void (*warp_cursor)(Platform *self, int x, int y);
+    /* Session 28 item 2: per-tool cursors.  set_cursor_image
+     * takes a 32x32 monochrome cursor as Win16 AND/XOR masks,
+     * 128 bytes each, rows top-down, MSB first (the caller
+     * converts the NE RT_CURSOR DIB, which is bottom-up).
+     * set_system_cursor selects arrow (0) / wait (1).  Either
+     * may be NULL; dispatchers no-op then. */
+    bool (*set_cursor_image)(Platform *self, int hot_x, int hot_y,
+                             const uint8_t and_mask[128],
+                             const uint8_t xor_mask[128]);
+    bool (*set_system_cursor)(Platform *self, int which);
+    /* Session 28 item 4: window icon, top-down RGBA 32x32
+     * (NE RT_GROUP_ICON decode in the shim).  May be NULL. */
+    bool (*set_window_icon)(Platform *self,
+                            const uint8_t rgba[32 * 32 * 4]);
 } PlatformVTable;
 struct Platform {
     const PlatformVTable *vtable;
@@ -202,6 +216,14 @@ uint64_t Platform_now_ms(Platform *self);
 const char *Platform_backend_name(Platform *self);
 void Platform_destroy(Platform *self); /* NULL-safe, heap only */
 void Platform_warp_cursor(Platform *self, int x, int y);
+bool Platform_set_cursor_image(Platform *self, int hot_x, int hot_y,
+                               const uint8_t and_mask[128],
+                               const uint8_t xor_mask[128]);
+/* which: 0 arrow (IDC_ARROW 0x7f00), 1 wait (IDC_WAIT 0x7f02)
+ * -- _LoadFancyCursor 7:0xc866 cursor numbers 0 and 1. */
+bool Platform_set_system_cursor(Platform *self, int which);
+bool Platform_set_window_icon(Platform *self,
+                              const uint8_t rgba[32 * 32 * 4]);
 
 /* Deterministic, display-free backend.  Time only moves when
  * advance_time() is called; timer firings become queued Timer events.
@@ -215,6 +237,10 @@ typedef struct {
     uint64_t frames_presented_;
     uint64_t last_checksum_;
     int cursor_x_, cursor_y_; /* hunt 7 warp record */
+    int cursor_hot_x_, cursor_hot_y_; /* s28 image record */
+    int cursor_system_; /* s28: -1 image, 0 arrow, 1 wait */
+    uint64_t cursor_checksum_; /* s28: FNV over AND+XOR */
+    uint64_t icon_checksum_;   /* s28 item4: FNV over RGBA */
 } HeadlessPlatform;
 void HeadlessPlatform_init(HeadlessPlatform *self);
 void HeadlessPlatform_free(HeadlessPlatform *self);
@@ -242,6 +268,9 @@ uint64_t HeadlessPlatform_frames_presented(const HeadlessPlatform *self);
 uint64_t HeadlessPlatform_last_checksum(const HeadlessPlatform *self);
 void HeadlessPlatform_cursor_pos(const HeadlessPlatform *self,
                                  int *x, int *y);
+void HeadlessPlatform_cursor_state(const HeadlessPlatform *self,
+                                   int *system, int *hot_x,
+                                   int *hot_y, uint64_t *checksum);
 const PlatformWindowConfig *HeadlessPlatform_config(
     const HeadlessPlatform *self);
 
@@ -323,5 +352,52 @@ int platform_scale_coord(int coord, int window, int surface);
  * Up releases, FocusLost releases (the matching up may never
  * arrive), everything else keeps the previous state. */
 bool platform_left_down_after(const PlatformEvent *event, bool was);
+
+/* Session 28 item 6 (performance/interaction): pure helpers the
+ * backends and main.c share, unit-tested in
+ * tests/session28_item6_test.c.
+ *
+ * Letterbox: present used to stretch the 640x498 surface to fill
+ * any window, distorting aspect (and mouse mapping matched the
+ * distortion).  platform_letterbox is the centred
+ * aspect-preserving destination rect inside the window;
+ * map_coord converts a window client coord to framebuffer
+ * coords (floor division, int16-clamped, clicks in the bars map
+ * outside the surface), unmap_coord converts back to the centre
+ * of the destination pixel (cursor warp).  Degenerate sizes
+ * (window or surface <= 0) yield the window rect / identity. */
+typedef struct {
+    int x, y, w, h;
+} PlatformLetterbox;
+PlatformLetterbox platform_letterbox(int window_w, int window_h,
+                                     int surface_w, int surface_h);
+int platform_letterbox_map_coord(int coord, int origin, int dest_len,
+                                 int surface_len);
+int platform_letterbox_unmap_coord(int coord, int origin, int dest_len,
+                                   int surface_len);
+/* Enqueue one Timer event if the timer is due at now_ms,
+ * regardless of other queued events.  The SDL/Win32 pollers
+ * used to generate the timer only when the queue was empty, so
+ * a continuous input stream (1000 Hz mouse) starved the timer
+ * and the frame never drew while the mouse moved.  One firing
+ * per call: a caller behind by k intervals gets k successive
+ * firings and coalesces them (main.c saw_timer), like WM_TIMER.
+ * Returns true when an event was enqueued. */
+bool platform_queue_timer_if_due(PlatformTimer *timer,
+                                 PlatformEventQueue *queue,
+                                 uint64_t now_ms);
+/* Present dirty check: true when the framebuffer is byte-equal
+ * to the previously presented pixels at the same surface and
+ * window size, so the backend can skip the palette conversion,
+ * upload and blit (paused/modal/splash/static panel frames).
+ * A resize (window size change) always re-presents. */
+bool platform_present_unchanged(const uint8_t *prev_pixels, int prev_w,
+                                int prev_h, int prev_window_w,
+                                int prev_window_h,
+                                const Framebuffer *framebuffer,
+                                int window_w, int window_h);
+/* ARGB8888 palette lookup table for present conversion
+ * (0xff<<24 | r<<16 | g<<8 | b per index, default_palette). */
+void platform_palette_argb_lut(uint32_t lut[256]);
 
 #endif /* SIMLIFE_PLATFORM_H */

@@ -183,6 +183,8 @@ typedef struct {
     bool species_present[32];
     int selected_part;  /* 0..3, SpeciesLab part objects */
     int selected_color; /* 0..15, SpeciesLab colour grid */
+    int picture[3];     /* proto+0x3f0..2 part picture bytes */
+    bool has_picture;
 } BioLabState;
 static inline void BioLabState_init(BioLabState *self) {
     memset(self, 0, sizeof *self);
@@ -198,6 +200,10 @@ int biolab_main_tile_id(bool plant_mode, int species_index,
 int biolab_icon_tile_id(bool plant_mode, int index, bool present);
 int species_lab_part_tile_id(bool plant_mode, int species_index,
                              int part);
+/* Session 28 item 4: SpeciesLab part picture id
+ * (_DrawGenomePicture): animal 2000/3000/4000 + byte, plant
+ * 5000/6000/7000 + byte.  -1 on bad part. */
+int species_part_picture_id(bool plant_mode, int part, int value);
 
 /* 4x8 icon grid with tiles at (origin_x+2+col*18,
  * origin_y+2+row*18).  Returns cells drawn (32). */

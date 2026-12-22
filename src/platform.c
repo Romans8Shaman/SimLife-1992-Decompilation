@@ -200,6 +200,25 @@ void Platform_warp_cursor(Platform *self, int x, int y) {
     if (self && self->vtable->warp_cursor)
         self->vtable->warp_cursor(self, x, y);
 }
+bool Platform_set_cursor_image(Platform *self, int hot_x, int hot_y,
+                               const uint8_t and_mask[128],
+                               const uint8_t xor_mask[128]) {
+    if (!self || !and_mask || !xor_mask ||
+        !self->vtable->set_cursor_image)
+        return false;
+    return self->vtable->set_cursor_image(self, hot_x, hot_y,
+                                          and_mask, xor_mask);
+}
+bool Platform_set_system_cursor(Platform *self, int which) {
+    if (!self || !self->vtable->set_system_cursor) return false;
+    return self->vtable->set_system_cursor(self, which);
+}
+bool Platform_set_window_icon(Platform *self,
+                              const uint8_t rgba[32 * 32 * 4]) {
+    if (!self || !rgba || !self->vtable->set_window_icon)
+        return false;
+    return self->vtable->set_window_icon(self, rgba);
+}
 
 /* ------------------------------------------------------------------ */
 /* Headless backend (always available; the tested path)              */
@@ -239,10 +258,54 @@ static void headless_warp_cursor(Platform *self, int x, int y) {
     impl->cursor_x_ = x;
     impl->cursor_y_ = y;
 }
+static bool headless_set_cursor_image(Platform *self, int hot_x,
+                                      int hot_y,
+                                      const uint8_t and_mask[128],
+                                      const uint8_t xor_mask[128]) {
+    HeadlessPlatform *impl = (HeadlessPlatform *)self->impl;
+    uint64_t h = 14695981039346656037ull;
+    int i;
+    for (i = 0; i < 128; ++i) {
+        h = (h ^ and_mask[i]) * 1099511628211ull;
+        h = (h ^ xor_mask[i]) * 1099511628211ull;
+    }
+    impl->cursor_hot_x_ = hot_x;
+    impl->cursor_hot_y_ = hot_y;
+    impl->cursor_system_ = -1;
+    impl->cursor_checksum_ = h;
+    return true;
+}
+static bool headless_set_system_cursor(Platform *self, int which) {
+    HeadlessPlatform *impl = (HeadlessPlatform *)self->impl;
+    impl->cursor_system_ = which;
+    impl->cursor_checksum_ = 0;
+    return true;
+}
+static bool headless_set_window_icon(
+    Platform *self, const uint8_t rgba[32 * 32 * 4]) {
+    HeadlessPlatform *impl = (HeadlessPlatform *)self->impl;
+    uint64_t h = 14695981039346656037ull;
+    int i;
+    for (i = 0; i < 32 * 32 * 4; ++i)
+        h = (h ^ rgba[i]) * 1099511628211ull;
+    impl->icon_checksum_ = h;
+    return true;
+}
 static const PlatformVTable kHeadlessVTable = {
     headless_create_window, headless_poll_event, headless_present,
     headless_set_timer,     headless_now_ms,     headless_backend_name,
-    headless_destroy,       headless_warp_cursor};
+    headless_destroy,       headless_warp_cursor,
+    headless_set_cursor_image, headless_set_system_cursor,
+    headless_set_window_icon};
+void HeadlessPlatform_cursor_state(const HeadlessPlatform *self,
+                                   int *system, int *hot_x,
+                                   int *hot_y, uint64_t *checksum) {
+    if (!self) return;
+    if (system) *system = self->cursor_system_;
+    if (hot_x) *hot_x = self->cursor_hot_x_;
+    if (hot_y) *hot_y = self->cursor_hot_y_;
+    if (checksum) *checksum = self->cursor_checksum_;
+}
 void HeadlessPlatform_cursor_pos(const HeadlessPlatform *self,
                                  int *x, int *y) {
     if (x) *x = self->cursor_x_;
@@ -553,6 +616,18 @@ typedef struct {
     PlatformEventQueue queue_;
     PlatformTimer timer_;
     int buttons_; /* kButtonHeld* tracked in queue order */
+    SDL_Cursor *cursor_; /* s28 owned custom/system cursor */
+    /* Session 28 item 6 present cache: reused ARGB conversion
+     * buffer + previous presented pixels/window size for the
+     * unchanged-frame skip.  Previously present malloc'd
+     * 1.27 MB and converted/uploaded the full surface every
+     * frame, static or not. */
+    uint32_t *argb_;
+    size_t argb_cap_;
+    uint8_t *prev_pixels_;
+    int prev_w_, prev_h_, prev_window_w_, prev_window_h_;
+    uint32_t lut_[256];
+    bool lut_ready_;
 } SdlPlatform;
 
 static int sdl_modifiers(int mod) {
@@ -724,7 +799,13 @@ static void sdl_pump_events(SdlPlatform *self) {
                     event.type = PlatformEventType_FocusGained;
                     break;
                 }
-                if (sdl_event.window.event != SDL_WINDOWEVENT_RESIZED) {
+                /* SIZE_CHANGED fires for every resize (maximize,
+                 * restore, programmatic); RESIZED alone left the
+                 * main loop's window size -- and mouse mapping --
+                 * stale after those (item 6). */
+                if (sdl_event.window.event != SDL_WINDOWEVENT_RESIZED &&
+                    sdl_event.window.event !=
+                        SDL_WINDOWEVENT_SIZE_CHANGED) {
                     continue;
                 }
                 event.type = PlatformEventType_Resize;
@@ -814,30 +895,41 @@ static bool sdl_create_window(Platform *platform,
 static bool sdl_poll_event(Platform *platform, PlatformEvent *event) {
     SdlPlatform *self = (SdlPlatform *)platform->impl;
     sdl_pump_events(self);
-    if (PlatformEventQueue_empty(&self->queue_) &&
-        PlatformTimer_poll(&self->timer_, steady_now_ms())) {
-        PlatformEvent timer_event;
-        PlatformEvent_init(&timer_event);
-        timer_event.type = PlatformEventType_Timer;
-        timer_event.timestamp_ms = steady_now_ms();
-        PlatformEventQueue_push(&self->queue_, &timer_event);
-    }
+    /* Item 6: enqueue a due timer even when input is queued.
+     * Generating it only on an empty queue starved the timer
+     * (and the frame) under a continuous mouse-move stream. */
+    platform_queue_timer_if_due(&self->timer_, &self->queue_,
+                                steady_now_ms());
     return PlatformEventQueue_pop(&self->queue_, event);
 }
 
 static bool sdl_present(Platform *platform,
                         const Framebuffer *framebuffer) {
     SdlPlatform *self = (SdlPlatform *)platform->impl;
-    Palette palette;
     const SlBytes *pixels;
-    uint32_t *argb;
     size_t i;
     bool ok;
+    int window_w = 0, window_h = 0;
+    PlatformLetterbox box;
     if (self->renderer_ == NULL || Framebuffer_empty(framebuffer))
         return false;
+    if (self->window_ != NULL)
+        SDL_GetWindowSize(self->window_, &window_w, &window_h);
+    if (window_w <= 0) window_w = Framebuffer_width(framebuffer);
+    if (window_h <= 0) window_h = Framebuffer_height(framebuffer);
+    /* Item 6: skip conversion/upload/blit for an unchanged
+     * frame at an unchanged window size (paused, modal, splash,
+     * static panel).  A resize re-presents via the size check. */
+    if (platform_present_unchanged(
+            self->prev_pixels_, self->prev_w_, self->prev_h_,
+            self->prev_window_w_, self->prev_window_h_, framebuffer,
+            window_w, window_h))
+        return true;
     if (self->texture_ == NULL ||
         self->texture_w_ != Framebuffer_width(framebuffer) ||
         self->texture_h_ != Framebuffer_height(framebuffer)) {
+        /* (A stray SDL_FreeCursor here used to dangle cursor_
+         * for a later double-free; removed, item 6.) */
         if (self->texture_ != NULL) SDL_DestroyTexture(self->texture_);
         self->texture_ = SDL_CreateTexture(
             self->renderer_, SDL_PIXELFORMAT_ARGB8888,
@@ -846,32 +938,69 @@ static bool sdl_present(Platform *platform,
         self->texture_w_ = Framebuffer_width(framebuffer);
         self->texture_h_ = Framebuffer_height(framebuffer);
         if (self->texture_ == NULL) return false;
+        /* Crisp pixels at integer/non-integer scales, matching
+         * the Win32 COLORONCOLOR blit (SDL default is linear). */
+#if SIMLIFE_SDL_MAJOR >= 3
+        SDL_SetTextureScaleMode(self->texture_, SDL_SCALEMODE_NEAREST);
+#else
+        SDL_SetTextureScaleMode(self->texture_, SDL_ScaleModeNearest);
+#endif
     }
-    default_palette(&palette);
     pixels = Framebuffer_pixels(framebuffer);
-    argb = (uint32_t *)sl_malloc((pixels->size ? pixels->size : 1) *
-                                 sizeof *argb);
-    for (i = 0; i < pixels->size; ++i) {
-        Rgb c = palette.entries[pixels->data[i]];
-        argb[i] = (0xffu << 24) | ((uint32_t)c.r << 16) |
-                  ((uint32_t)c.g << 8) | (uint32_t)c.b;
+    if (self->argb_cap_ < pixels->size) {
+        free(self->argb_);
+        self->argb_ = (uint32_t *)sl_malloc(
+            (pixels->size ? pixels->size : 1) * sizeof *self->argb_);
+        self->argb_cap_ = pixels->size;
     }
-    ok = SDL_UpdateTexture(self->texture_, NULL, argb,
+    if (!self->lut_ready_) {
+        platform_palette_argb_lut(self->lut_);
+        self->lut_ready_ = true;
+    }
+    for (i = 0; i < pixels->size; ++i)
+        self->argb_[i] = self->lut_[pixels->data[i]];
+    ok = SDL_UpdateTexture(self->texture_, NULL, self->argb_,
                            Framebuffer_width(framebuffer) * 4) ==
 #if SIMLIFE_SDL_MAJOR >= 3
          true;
 #else
          0;
 #endif
-    free(argb);
     if (!ok) return false;
-    SDL_RenderClear(self->renderer_);
+    /* Aspect-preserving letterbox (item 6); bars are the clear
+     * colour.  Mouse mapping in main.c uses the same rect. */
+    box = platform_letterbox(window_w, window_h,
+                             Framebuffer_width(framebuffer),
+                             Framebuffer_height(framebuffer));
 #if SIMLIFE_SDL_MAJOR >= 3
-    SDL_RenderTexture(self->renderer_, self->texture_, NULL, NULL);
+    SDL_SetRenderDrawColor(self->renderer_, 0, 0, 0, 255);
+    SDL_RenderClear(self->renderer_);
+    {
+        SDL_FRect dst = {(float)box.x, (float)box.y, (float)box.w,
+                         (float)box.h};
+        SDL_RenderTexture(self->renderer_, self->texture_, NULL, &dst);
+    }
 #else
-    SDL_RenderCopy(self->renderer_, self->texture_, NULL, NULL);
+    SDL_SetRenderDrawColor(self->renderer_, 0, 0, 0, 255);
+    SDL_RenderClear(self->renderer_);
+    {
+        SDL_Rect dst = {box.x, box.y, box.w, box.h};
+        SDL_RenderCopy(self->renderer_, self->texture_, NULL, &dst);
+    }
 #endif
     SDL_RenderPresent(self->renderer_);
+    if (self->prev_w_ != Framebuffer_width(framebuffer) ||
+        self->prev_h_ != Framebuffer_height(framebuffer) ||
+        self->prev_pixels_ == NULL) {
+        free(self->prev_pixels_);
+        self->prev_pixels_ =
+            (uint8_t *)sl_malloc(pixels->size ? pixels->size : 1);
+    }
+    memcpy(self->prev_pixels_, pixels->data, pixels->size);
+    self->prev_w_ = Framebuffer_width(framebuffer);
+    self->prev_h_ = Framebuffer_height(framebuffer);
+    self->prev_window_w_ = window_w;
+    self->prev_window_h_ = window_h;
     return true;
 }
 
@@ -889,10 +1018,13 @@ static const char *sdl_backend_name(Platform *platform) {
 }
 static void sdl_destroy(Platform *platform) {
     SdlPlatform *self = (SdlPlatform *)platform->impl;
+    if (self->cursor_ != NULL) SDL_FreeCursor(self->cursor_);
     if (self->texture_ != NULL) SDL_DestroyTexture(self->texture_);
     if (self->renderer_ != NULL) SDL_DestroyRenderer(self->renderer_);
     if (self->window_ != NULL) SDL_DestroyWindow(self->window_);
     if (self->initialised_) SDL_Quit();
+    free(self->argb_);
+    free(self->prev_pixels_);
     PlatformEventQueue_free(&self->queue_);
     free(self);
 }
@@ -901,9 +1033,70 @@ static void sdl_warp_cursor(Platform *platform, int x, int y) {
     if (self->window_ != NULL)
         SDL_WarpMouseInWindow(self->window_, x, y);
 }
+static bool sdl_set_cursor_image(Platform *platform, int hot_x,
+                                 int hot_y,
+                                 const uint8_t and_mask[128],
+                                 const uint8_t xor_mask[128]) {
+    SdlPlatform *self = (SdlPlatform *)platform->impl;
+    uint8_t data[128], mask[128];
+    SDL_Cursor *cursor;
+    int i;
+    /* Win16 AND/XOR -> SDL data/mask (see platform.h note):
+     * data = XOR, mask = ~AND. */
+    for (i = 0; i < 128; ++i) {
+        data[i] = xor_mask[i];
+        mask[i] = (uint8_t)~and_mask[i];
+    }
+    cursor = SDL_CreateCursor(data, mask, 32, 32, hot_x, hot_y);
+    if (!cursor) return false;
+    SDL_SetCursor(cursor);
+    if (self->cursor_) SDL_FreeCursor(self->cursor_);
+    self->cursor_ = cursor;
+    return true;
+}
+static bool sdl_set_system_cursor(Platform *platform, int which) {
+    SdlPlatform *self = (SdlPlatform *)platform->impl;
+#if SIMLIFE_SDL_MAJOR >= 3
+    SDL_Cursor *cursor = SDL_CreateSystemCursor(
+        which == 1 ? SDL_SYSTEM_CURSOR_WAIT
+                   : SDL_SYSTEM_CURSOR_DEFAULT);
+#else
+    SDL_Cursor *cursor = SDL_CreateSystemCursor(
+        which == 1 ? SDL_SYSTEM_CURSOR_WAIT
+                   : SDL_SYSTEM_CURSOR_ARROW);
+#endif
+    if (!cursor) return false;
+    SDL_SetCursor(cursor);
+    if (self->cursor_) SDL_FreeCursor(self->cursor_);
+    self->cursor_ = cursor;
+    return true;
+}
+static bool sdl_set_window_icon(Platform *platform,
+                                const uint8_t rgba[32 * 32 * 4]) {
+    SdlPlatform *self = (SdlPlatform *)platform->impl;
+    SDL_Surface *surface;
+    if (!self->window_) return false;
+#if SIMLIFE_SDL_MAJOR >= 3
+    surface = SDL_CreateSurfaceFrom(32, 32, SDL_PIXELFORMAT_RGBA32,
+                                    (void *)rgba, 32 * 4);
+#else
+    surface = SDL_CreateRGBSurfaceWithFormatFrom(
+        (void *)rgba, 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_RGBA32);
+#endif
+    if (!surface) return false;
+    SDL_SetWindowIcon(self->window_, surface);
+#if SIMLIFE_SDL_MAJOR >= 3
+    SDL_DestroySurface(surface);
+#else
+    SDL_FreeSurface(surface);
+#endif
+    return true;
+}
 static const PlatformVTable kSdlVTable = {
     sdl_create_window, sdl_poll_event, sdl_present, sdl_set_timer,
-    sdl_now_ms,        sdl_backend_name, sdl_destroy, sdl_warp_cursor};
+    sdl_now_ms,        sdl_backend_name, sdl_destroy, sdl_warp_cursor,
+    sdl_set_cursor_image, sdl_set_system_cursor,
+    sdl_set_window_icon};
 
 static Platform *sdl_platform_create(void) {
     SdlPlatform *self = (SdlPlatform *)sl_calloc(1, sizeof *self);
@@ -929,6 +1122,22 @@ typedef struct {
     Framebuffer *last_frame_; /* heap clone, for WM_PAINT repaints */
     int buttons_; /* kButtonHeld* at last mouse event */
     int mouse_x_, mouse_y_;
+    HCURSOR cursor_; /* s28 owned custom cursor */
+    HICON icon_;     /* s28 item4 owned window icon */
+    /* Session 28 item 6 present cache: DIB section + memory DC
+     * created once per surface size (previously GetDC +
+     * CreateCompatibleDC + CreateDIBSection + a framebuffer
+     * clone on every present), palette LUT, and the last
+     * presented client size for the unchanged-frame skip
+     * (last_frame_ holds the pixels, for WM_PAINT + compare). */
+    HDC memory_dc_;
+    HBITMAP dib_;
+    HGDIOBJ dib_old_;
+    void *dib_bits_;
+    int dib_w_, dib_h_;
+    int prev_window_w_, prev_window_h_;
+    uint32_t lut_[256];
+    bool lut_ready_;
 } Win32Platform;
 
 static const wchar_t *const kWin32ClassName = L"SimLifePortWindow";
@@ -978,57 +1187,80 @@ static bool win32_blit(Win32Platform *self,
                        const Framebuffer *framebuffer) {
     int w = Framebuffer_width(framebuffer);
     int h = Framebuffer_height(framebuffer);
-    BITMAPINFO info;
-    HDC window_dc, memory_dc;
-    void *bits = NULL;
-    HBITMAP bitmap;
+    HDC window_dc;
     bool ok = false;
-    memset(&info, 0, sizeof info);
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h; /* top-down */
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-
+    RECT client;
+    PlatformLetterbox box;
     window_dc = GetDC(self->hwnd_);
     if (window_dc == NULL) return false;
-    memory_dc = CreateCompatibleDC(window_dc);
-    bitmap = CreateDIBSection(window_dc, &info, DIB_RGB_COLORS, &bits,
-                              NULL, 0);
-    if (memory_dc != NULL && bitmap != NULL && bits != NULL) {
-        Palette palette; default_palette(&palette);
-        const SlBytes *pixels = Framebuffer_pixels(framebuffer);
-        uint32_t *bgra = (uint32_t *)bits;
-        size_t i;
-        HGDIOBJ old;
-        RECT client;
-        for (i = 0; i < pixels->size; ++i) {
-            Rgb c = palette.entries[pixels->data[i]];
-            bgra[i] = (0xffu << 24) | ((uint32_t)c.r << 16) |
-                      ((uint32_t)c.g << 8) | (uint32_t)c.b;
-        }
-        old = SelectObject(memory_dc, bitmap);
-        GetClientRect(self->hwnd_, &client);
-        if (client.right <= client.left ||
-            client.bottom <= client.top) {
-            /* Minimized (0x0 client): nothing to draw is not a
-             * present failure (hunt 3; Wine StretchBlt succeeds
-             * here, real GDI behaviour is not relied on). */
-            SelectObject(memory_dc, old);
-            DeleteObject(bitmap);
-            DeleteDC(memory_dc);
-            ReleaseDC(self->hwnd_, window_dc);
-            return true;
-        }
-        SetStretchBltMode(window_dc, COLORONCOLOR);
-        ok = StretchBlt(window_dc, 0, 0, client.right - client.left,
-                        client.bottom - client.top, memory_dc, 0, 0, w, h,
-                        SRCCOPY) != FALSE;
-        SelectObject(memory_dc, old);
+    GetClientRect(self->hwnd_, &client);
+    if (client.right <= client.left ||
+        client.bottom <= client.top) {
+        /* Minimized (0x0 client): nothing to draw is not a
+         * present failure (hunt 3; Wine StretchBlt succeeds
+         * here, real GDI behaviour is not relied on). */
+        ReleaseDC(self->hwnd_, window_dc);
+        return true;
     }
-    if (bitmap != NULL) DeleteObject(bitmap);
-    if (memory_dc != NULL) DeleteDC(memory_dc);
+    if (self->dib_ == NULL || self->dib_w_ != w ||
+        self->dib_h_ != h || self->memory_dc_ == NULL) {
+        BITMAPINFO info;
+        if (self->memory_dc_ != NULL && self->dib_ != NULL)
+            SelectObject(self->memory_dc_, self->dib_old_);
+        if (self->dib_ != NULL) DeleteObject(self->dib_);
+        if (self->memory_dc_ != NULL) DeleteDC(self->memory_dc_);
+        self->dib_ = NULL;
+        self->memory_dc_ = NULL;
+        self->dib_bits_ = NULL;
+        memset(&info, 0, sizeof info);
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h; /* top-down */
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        self->memory_dc_ = CreateCompatibleDC(window_dc);
+        self->dib_ = CreateDIBSection(window_dc, &info,
+                                     DIB_RGB_COLORS,
+                                     &self->dib_bits_, NULL, 0);
+        if (self->memory_dc_ == NULL || self->dib_ == NULL ||
+            self->dib_bits_ == NULL) {
+            if (self->dib_ != NULL) DeleteObject(self->dib_);
+            if (self->memory_dc_ != NULL)
+                DeleteDC(self->memory_dc_);
+            self->dib_ = NULL;
+            self->memory_dc_ = NULL;
+            self->dib_bits_ = NULL;
+            ReleaseDC(self->hwnd_, window_dc);
+            return false;
+        }
+        self->dib_old_ = SelectObject(self->memory_dc_, self->dib_);
+        self->dib_w_ = w;
+        self->dib_h_ = h;
+    }
+    {
+        const SlBytes *pixels = Framebuffer_pixels(framebuffer);
+        uint32_t *bgra = (uint32_t *)self->dib_bits_;
+        size_t i;
+        if (!self->lut_ready_) {
+            platform_palette_argb_lut(self->lut_);
+            self->lut_ready_ = true;
+        }
+        for (i = 0; i < pixels->size; ++i)
+            bgra[i] = self->lut_[pixels->data[i]];
+    }
+    /* Aspect-preserving letterbox (item 6), black bars; mouse
+     * mapping in main.c uses the same rect. */
+    box = platform_letterbox(client.right - client.left,
+                             client.bottom - client.top, w, h);
+    if (box.x > 0 || box.y > 0 ||
+        box.w != client.right - client.left ||
+        box.h != client.bottom - client.top)
+        FillRect(window_dc, &client,
+                 (HBRUSH)GetStockObject(BLACK_BRUSH));
+    SetStretchBltMode(window_dc, COLORONCOLOR);
+    ok = StretchBlt(window_dc, box.x, box.y, box.w, box.h,
+                    self->memory_dc_, 0, 0, w, h, SRCCOPY) != FALSE;
     ReleaseDC(self->hwnd_, window_dc);
     return ok;
 }
@@ -1251,20 +1483,46 @@ static bool win32_poll_event(Platform *platform, PlatformEvent *event) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if (PlatformEventQueue_empty(&self->queue_) &&
-        PlatformTimer_poll(&self->timer_, steady_now_ms())) {
-        win32_push_event(self, PlatformEventType_Timer);
-    }
+    /* Item 6: due timer enqueues even with input queued (see
+     * platform_queue_timer_if_due); empty-queue-only generation
+     * starved the frame under a continuous mouse stream. */
+    platform_queue_timer_if_due(&self->timer_, &self->queue_,
+                                steady_now_ms());
     return PlatformEventQueue_pop(&self->queue_, event);
 }
 
 static bool win32_present(Platform *platform,
                           const Framebuffer *framebuffer) {
     Win32Platform *self = (Win32Platform *)platform->impl;
+    RECT client;
+    int window_w, window_h;
     if (self->hwnd_ == NULL || Framebuffer_empty(framebuffer))
         return false;
-    Framebuffer_destroy(self->last_frame_);
-    self->last_frame_ = Framebuffer_clone(framebuffer);
+    GetClientRect(self->hwnd_, &client);
+    window_w = client.right - client.left;
+    window_h = client.bottom - client.top;
+    /* Item 6: unchanged frame at unchanged client size skips
+     * the clone/conversion/blit (last_frame_ still serves
+     * WM_PAINT).  Minimized (0x0) is not a failure. */
+    if (window_w > 0 && window_h > 0 && self->last_frame_ &&
+        platform_present_unchanged(
+            self->last_frame_->pixels.data, self->last_frame_->width,
+            self->last_frame_->height, self->prev_window_w_,
+            self->prev_window_h_, framebuffer, window_w, window_h))
+        return true;
+    if (self->last_frame_ &&
+        self->last_frame_->width == Framebuffer_width(framebuffer) &&
+        self->last_frame_->height ==
+            Framebuffer_height(framebuffer)) {
+        const SlBytes *pixels = Framebuffer_pixels(framebuffer);
+        memcpy(self->last_frame_->pixels.data, pixels->data,
+               pixels->size);
+    } else {
+        Framebuffer_destroy(self->last_frame_);
+        self->last_frame_ = Framebuffer_clone(framebuffer);
+    }
+    self->prev_window_w_ = window_w;
+    self->prev_window_h_ = window_h;
     return win32_blit(self, framebuffer);
 }
 
@@ -1282,10 +1540,16 @@ static const char *win32_backend_name(Platform *platform) {
 }
 static void win32_destroy(Platform *platform) {
     Win32Platform *self = (Win32Platform *)platform->impl;
+    if (self->cursor_) DestroyCursor(self->cursor_);
+    if (self->icon_) DestroyIcon(self->icon_);
     if (self->hwnd_ != NULL) DestroyWindow(self->hwnd_);
     if (self->class_registered_) {
         UnregisterClassW(kWin32ClassName, GetModuleHandleW(NULL));
     }
+    if (self->memory_dc_ != NULL && self->dib_ != NULL)
+        SelectObject(self->memory_dc_, self->dib_old_);
+    if (self->dib_ != NULL) DeleteObject(self->dib_);
+    if (self->memory_dc_ != NULL) DeleteDC(self->memory_dc_);
     Framebuffer_destroy(self->last_frame_);
     PlatformEventQueue_free(&self->queue_);
     free(self);
@@ -1298,10 +1562,98 @@ static void win32_warp_cursor(Platform *platform, int x, int y) {
             SetCursorPos(pt.x, pt.y);
     }
 }
+static bool win32_set_cursor_image(Platform *platform, int hot_x,
+                                   int hot_y,
+                                   const uint8_t and_mask[128],
+                                   const uint8_t xor_mask[128]) {
+    Win32Platform *self = (Win32Platform *)platform->impl;
+    HCURSOR cursor = CreateCursor(GetModuleHandleW(NULL), hot_x,
+                                  hot_y, 32, 32, and_mask,
+                                  xor_mask);
+    if (!cursor) return false;
+    SetCursor(cursor);
+    if (self->cursor_) DestroyCursor(self->cursor_);
+    self->cursor_ = cursor;
+    return true;
+}
+static bool win32_set_system_cursor(Platform *platform, int which) {
+    Win32Platform *self = (Win32Platform *)platform->impl;
+    HCURSOR cursor = LoadCursorW(
+        NULL, which == 1 ? IDC_WAIT : IDC_ARROW);
+    if (!cursor) return false;
+    SetCursor(cursor);
+    if (self->cursor_) {
+        DestroyCursor(self->cursor_);
+        self->cursor_ = NULL;
+    }
+    return true;
+}
+static bool win32_set_window_icon(
+    Platform *platform, const uint8_t rgba[32 * 32 * 4]) {
+    Win32Platform *self = (Win32Platform *)platform->impl;
+    uint8_t bgra[32 * 32 * 4];
+    uint8_t and_mask[128];
+    BITMAPV5HEADER bi;
+    HDC dc;
+    HBITMAP color_bmp, mask_bmp;
+    ICONINFO info;
+    HICON icon;
+    int i, x, y;
+    if (!self->hwnd_) return false;
+    for (i = 0; i < 32 * 32; ++i) {
+        bgra[i * 4 + 0] = rgba[i * 4 + 2];
+        bgra[i * 4 + 1] = rgba[i * 4 + 1];
+        bgra[i * 4 + 2] = rgba[i * 4 + 0];
+        bgra[i * 4 + 3] = rgba[i * 4 + 3];
+    }
+    memset(and_mask, 0, sizeof and_mask);
+    for (y = 0; y < 32; ++y)
+        for (x = 0; x < 32; ++x)
+            if (rgba[((size_t)y * 32 + x) * 4 + 3] == 0)
+                and_mask[y * 4 + x / 8] |=
+                    (uint8_t)(0x80u >> (x & 7));
+    memset(&bi, 0, sizeof bi);
+    bi.bV5Size = sizeof bi;
+    bi.bV5Width = 32;
+    bi.bV5Height = -32;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00ff0000;
+    bi.bV5GreenMask = 0x0000ff00;
+    bi.bV5BlueMask = 0x000000ff;
+    bi.bV5AlphaMask = 0xff000000;
+    dc = GetDC(self->hwnd_);
+    color_bmp = CreateDIBitmap(dc, (const BITMAPINFOHEADER *)&bi,
+                               CBM_INIT, bgra,
+                               (const BITMAPINFO *)&bi,
+                               DIB_RGB_COLORS);
+    mask_bmp = CreateBitmap(32, 32, 1, 1, and_mask);
+    ReleaseDC(self->hwnd_, dc);
+    if (!color_bmp || !mask_bmp) {
+        if (color_bmp) DeleteObject(color_bmp);
+        if (mask_bmp) DeleteObject(mask_bmp);
+        return false;
+    }
+    memset(&info, 0, sizeof info);
+    info.fIcon = TRUE;
+    info.hbmColor = color_bmp;
+    info.hbmMask = mask_bmp;
+    icon = CreateIconIndirect(&info);
+    DeleteObject(color_bmp);
+    DeleteObject(mask_bmp);
+    if (!icon) return false;
+    SendMessageW(self->hwnd_, WM_SETICON, ICON_BIG, (LPARAM)icon);
+    SendMessageW(self->hwnd_, WM_SETICON, ICON_SMALL, (LPARAM)icon);
+    if (self->icon_) DestroyIcon(self->icon_);
+    self->icon_ = icon;
+    return true;
+}
 static const PlatformVTable kWin32VTable = {
     win32_create_window, win32_poll_event, win32_present, win32_set_timer,
     win32_now_ms,        win32_backend_name, win32_destroy,
-    win32_warp_cursor};
+    win32_warp_cursor,  win32_set_cursor_image,
+    win32_set_system_cursor, win32_set_window_icon};
 
 static Platform *win32_platform_create(void) {
     Win32Platform *self = (Win32Platform *)sl_calloc(1, sizeof *self);
@@ -1443,6 +1795,94 @@ int platform_scale_coord(int coord, int window, int surface) {
     if (v < -32768) v = -32768;
     if (v > 32767) v = 32767;
     return (int)v;
+}
+
+/* Session 28 item 6 helpers (see platform.h). */
+static int64_t floor_div_i64(int64_t v, int64_t d) {
+    /* d > 0 at every call site. */
+    return v >= 0 ? v / d : -((-v + d - 1) / d);
+}
+static int clamp_i16_i64(int64_t v) {
+    if (v < -32768) return -32768;
+    if (v > 32767) return 32767;
+    return (int)v;
+}
+PlatformLetterbox platform_letterbox(int window_w, int window_h,
+                                     int surface_w, int surface_h) {
+    PlatformLetterbox box;
+    box.x = 0;
+    box.y = 0;
+    box.w = window_w > 0 ? window_w : 0;
+    box.h = window_h > 0 ? window_h : 0;
+    if (window_w <= 0 || window_h <= 0 || surface_w <= 0 ||
+        surface_h <= 0)
+        return box;
+    if ((int64_t)window_w * surface_h <=
+        (int64_t)window_h * surface_w) {
+        box.w = window_w;
+        box.h = (int)((int64_t)window_w * surface_h / surface_w);
+    } else {
+        box.h = window_h;
+        box.w = (int)((int64_t)window_h * surface_w / surface_h);
+    }
+    if (box.w < 1) box.w = 1;
+    if (box.h < 1) box.h = 1;
+    box.x = (window_w - box.w) / 2;
+    box.y = (window_h - box.h) / 2;
+    return box;
+}
+int platform_letterbox_map_coord(int coord, int origin, int dest_len,
+                                 int surface_len) {
+    if (dest_len <= 0 || surface_len <= 0)
+        return clamp_i16_i64(coord);
+    return clamp_i16_i64(floor_div_i64(
+        ((int64_t)coord - origin) * surface_len, dest_len));
+}
+int platform_letterbox_unmap_coord(int coord, int origin, int dest_len,
+                                   int surface_len) {
+    if (dest_len <= 0 || surface_len <= 0)
+        return clamp_i16_i64((int64_t)coord + origin);
+    /* Centre of the destination pixel the surface coord covers. */
+    return clamp_i16_i64(origin + floor_div_i64(
+        ((int64_t)coord * 2 + 1) * dest_len, (int64_t)surface_len * 2));
+}
+bool platform_queue_timer_if_due(PlatformTimer *timer,
+                                 PlatformEventQueue *queue,
+                                 uint64_t now_ms) {
+    PlatformEvent event;
+    if (!timer || !queue || !PlatformTimer_poll(timer, now_ms))
+        return false;
+    PlatformEvent_init(&event);
+    event.type = PlatformEventType_Timer;
+    event.timestamp_ms = now_ms;
+    PlatformEventQueue_push(queue, &event);
+    return true;
+}
+bool platform_present_unchanged(const uint8_t *prev_pixels, int prev_w,
+                                int prev_h, int prev_window_w,
+                                int prev_window_h,
+                                const Framebuffer *framebuffer,
+                                int window_w, int window_h) {
+    const SlBytes *pixels;
+    if (!prev_pixels || !framebuffer || Framebuffer_empty(framebuffer))
+        return false;
+    if (prev_w != Framebuffer_width(framebuffer) ||
+        prev_h != Framebuffer_height(framebuffer) ||
+        prev_window_w != window_w || prev_window_h != window_h)
+        return false;
+    pixels = Framebuffer_pixels(framebuffer);
+    return pixels->size == (size_t)prev_w * (size_t)prev_h &&
+           memcmp(prev_pixels, pixels->data, pixels->size) == 0;
+}
+void platform_palette_argb_lut(uint32_t lut[256]) {
+    Palette palette;
+    int i;
+    default_palette(&palette);
+    for (i = 0; i < 256; ++i) {
+        Rgb c = palette.entries[i];
+        lut[i] = (0xffu << 24) | ((uint32_t)c.r << 16) |
+                 ((uint32_t)c.g << 8) | (uint32_t)c.b;
+    }
 }
 
 bool platform_left_down_after(const PlatformEvent *event, bool was) {

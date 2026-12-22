@@ -223,7 +223,19 @@ static void main_loop_tutor_print_menu_bar(void *ctx) {
     MainLoop_refresh_menu_marks((MainLoop *)ctx);
 }
 static void main_loop_tutor_close_window(void *ctx, int window_id) {
-    main_loop_close_window((MainLoop *)ctx, window_id);
+    MainLoop *self = (MainLoop *)ctx;
+    /* Session 28 journey fuzz: _SetupTutorial closes the lab
+     * windows (0xc00/0xd00/0xe00/0xf00/0x1300...).  If one is the
+     * foreground panel, close the panel properly (flags, gauges,
+     * input kind); pre-fix panel.active stayed set with its
+     * window unregistered, so the panel kept drawing/routing
+     * while is_window_open said closed. */
+    if (self->panel.active != MainPanel_None &&
+        MainPanel_window_id(self->panel.active) == window_id) {
+        MainLoop_close_panel(self);
+        return;
+    }
+    main_loop_close_window(self, window_id);
 }
 static void main_loop_tutor_init_common(void *ctx) {
     main_loop_log((MainLoop *)ctx, "tutor _InitSomeCommonStuff (hook)");
@@ -1308,8 +1320,27 @@ void MainLoop_cancel_input_transients(MainLoop *self) {
 }
 
 static void main_loop_help(MainLoop *self, int topic) {
+    /* WinHelp HELP_CONTEXT (ribbon HELP, menu help mode). */
     if (self->hooks.help_topic.fn)
         self->hooks.help_topic.fn(self->hooks.help_topic.ctx, topic);
+}
+void MainLoop_show_help_text(MainLoop *self, int code) {
+    if (!self) return;
+    self->help_text.open = true;
+    self->help_text.code = code;
+    ++self->help_text.shown;
+}
+bool MainLoop_help_text_open(const MainLoop *self) {
+    return self && self->help_text.open;
+}
+bool MainLoop_dismiss_help_text(MainLoop *self) {
+    if (!self || !self->help_text.open) return false;
+    self->help_text.open = false;
+    return true;
+}
+static void main_loop_help_text(MainLoop *self, int code) {
+    /* _DoHelpText: WINGALF type-10 popup, not WinHelp. */
+    MainLoop_show_help_text(self, code);
 }
 /* Session 27 genome scratch load (animal: gauges write scratch
  * per click; plant: gauge values held, read into scratch on OK). */
@@ -1317,6 +1348,8 @@ static void main_loop_genome_load(MainLoop *self, bool plant) {
     uint8_t *proto, *inner;
     self->panel.genome_scratch_valid = false;
     self->panel.genome_scratch_plant = plant;
+    self->panel.genome_scratch_species =
+        self->panel.bio.species_index;
     if (!main_loop_lab_resolve(self, &proto, &inner)) return;
     memcpy(self->panel.genome_scratch_proto, proto, 1012);
     if (inner) memcpy(self->panel.genome_scratch_inner, inner, 58);
@@ -1377,6 +1410,19 @@ static void main_loop_genome_apply_gauge(MainLoop *self, int idx,
 }
 static bool main_loop_genome_commit(MainLoop *self) {
     if (!self->panel.genome_scratch_valid) return false;
+    /* Session 28 item 3 (metamorphic): the scratch belongs to
+     * the species selected when the panel opened.  If the
+     * strip reselected meanwhile, committing would write
+     * species A's genome into species B; discard instead
+     * (set_panel_species also invalidates the scratch, so a
+     * later toggle reloads the new species). */
+    if (self->panel.genome_scratch_plant !=
+            self->panel.bio.plant_mode ||
+        self->panel.genome_scratch_species !=
+            self->panel.bio.species_index) {
+        self->panel.genome_scratch_valid = false;
+        return false;
+    }
     uint8_t *proto, *inner;
     if (!main_loop_lab_resolve(self, &proto, &inner)) return false;
     uint8_t *p = self->panel.genome_scratch_proto;
@@ -1401,6 +1447,45 @@ static bool main_loop_genome_commit(MainLoop *self) {
     main_loop_lab_edited(self);
     return true;
 }
+
+/* Session 28 item 3 (metamorphic): Physics Never Mind/Esc
+ * restores the open-time snapshot, but only the fields the
+ * dialog can change (arrow rows, erosion gauge, plant limit,
+ * days/ticks exponents, and the Set Defaults fields).
+ * Restoring the whole SimState rewound gTime/gDay and the
+ * population counters to panel-open time while the world
+ * members had ticked on -- the same world reached by
+ * "open Physics, tick, cancel" disagreed with "tick" alone.
+ * Derived values are recomputed by make_physics_consistent
+ * at the call sites (gYear derives from current gTime). */
+static void main_loop_physics_restore(MainLoop *self) {
+    const SimState *snap = &self->panel.physics_snapshot;
+    SimState *s = self->sim;
+#define RESTORE(f) s->f = snap->f
+    RESTORE(gSwimCostExp); RESTORE(gWalkCostExp);
+    RESTORE(gWalkUpCostExp); RESTORE(gClimbCostExp);
+    RESTORE(gFlyCostExp); RESTORE(gAnimalFoodValueExp);
+    RESTORE(gPlantFoodValueExp); RESTORE(gFilterFoodValueExp);
+    RESTORE(gFruitFoodValueExp); RESTORE(gNectarFoodValueExp);
+    RESTORE(gSeedsFoodValueExp); RESTORE(gPreGestationCostExp);
+    RESTORE(gPreGrowthCostExp); RESTORE(gGestationCostExp);
+    RESTORE(gGrowthCostExp); RESTORE(gHealingCostExp);
+    RESTORE(gToxinHealthCostExp); RESTORE(gPlagueHealthCostExp);
+    RESTORE(gOldAgeHealthCostExp);
+    RESTORE(gCrowdingHealthCostExp);
+    RESTORE(gBattleHealthCostExp); RESTORE(gPlantFoodFactor);
+    RESTORE(gPlantEvapFactor); RESTORE(gAnimalNumFactor);
+    RESTORE(gPlantNumFactor); RESTORE(gMutationExp);
+    RESTORE(gLifeSpanExp); RESTORE(gErosionFactor);
+    RESTORE(gDaysPerYearExp); RESTORE(gTicksPerDayExp);
+    /* Set Defaults (initialize_laws_of_physics) fields */
+    RESTORE(gYearDayLenVar); RESTORE(gYearRainfallVar);
+    RESTORE(gYearTempVar); RESTORE(gYearDayLenPeak);
+    RESTORE(gYearRainfallPeak); RESTORE(gYearTempPeak);
+    RESTORE(gKrillOdds); RESTORE(gSunKrillOdds);
+#undef RESTORE
+}
+
 bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
     if (panel < MainPanel_None || panel > MainPanel_PlantGenome)
         return false;
@@ -1415,6 +1500,18 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
         return true;
     }
     if (self->panel.active != MainPanel_None) {
+        /* Session 28 journey fuzz: switching panels is a close of
+         * the previous dialog; clear its open flags (tutor mirrors
+         * them) and pending snapshot/scratch, exactly as
+         * MainLoop_close_panel does.  Pre-fix the flags stayed set
+         * after e.g. Populate -> Census, so the tutor believed the
+         * dialog was still open. */
+        self->sim->gPopulateDialogOpen = 0;
+        self->sim->gBuildWorldDialogOpen = 0;
+        self->sim->gPhysicsDialogOpen = 0;
+        self->sim->gAnimalGenomeEdOpen = 0;
+        self->panel.genome_scratch_valid = false;
+        self->panel.physics_snapshot_valid = false;
         main_loop_clear_census_popup(self);
         main_loop_clear_lab_transients(self);
         if (self->panel.active == MainPanel_SpeciesLab)
@@ -1437,6 +1534,13 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
     if (panel == MainPanel_WorldDesign) {
         self->sim->gBuildWorldDialogOpen = 1;
         for (int i = 0; i < 9; ++i) self->panel.build_gauges[i] = -1;
+        /* Session 28 item 5: seed the pending size from the
+         * live world size.  It used to keep whatever a previous
+         * (possibly cancelled) dialog left, so Never Mind ->
+         * reopen -> Make It So applied the cancelled size.
+         * A non-code gWorldSize (scenario/corrupt save) is
+         * preserved untouched unless a size button is clicked. */
+        self->panel.world_size_code = self->sim->gWorldSize;
     }
     if (panel == MainPanel_AnimalGenome ||
         panel == MainPanel_PlantGenome) {
@@ -1521,6 +1625,10 @@ void MainLoop_set_panel_species(MainLoop *self, bool plant_mode,
      * per-frame sync in main.c passes the same selection, so
      * this does not reload under the user's edits. */
     if (changed) self->species_popup_open = false;
+    if (changed &&
+        (self->panel.active == MainPanel_AnimalGenome ||
+         self->panel.active == MainPanel_PlantGenome))
+        self->panel.genome_scratch_valid = false;
     if (changed && self->panel.active == MainPanel_SpeciesLab)
         MainLoop_species_lab_reload(self);
 }
@@ -1724,6 +1832,11 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                                hook, &draw_stats, &stats, hits);
             break;
         case MainPanel_SpeciesLab:
+            for (int part = 0; part < 3; ++part)
+                self->panel.bio.picture[part] =
+                    self->panel.lab_picture[part];
+            self->panel.bio.has_picture =
+                self->panel.bio.species_index >= 0;
             if (self->panel.lab_editor_loaded) {
                 draw_species_lab_window_editor(
                     fb, ctx, window, ox, oy, &self->panel.bio,
@@ -2365,6 +2478,21 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
         /* Producer 0x4ec on every proto->pop path (8:0x2ff0). */
         MainLoop_tutor_response(self, 0x4ec, 0x96);
     }
+    if ((pending == MainModalPending_BioLabDeleteOne ||
+         pending == MainModalPending_BioLabDeleteAll ||
+         pending == MainModalPending_BioLabLoadSet) &&
+        return_value != 0 && self->panel.lab_hooks.biolab_action) {
+        const int action =
+            pending == MainModalPending_BioLabDeleteOne
+                ? MainBioLab_DeleteOne
+            : pending == MainModalPending_BioLabDeleteAll
+                ? MainBioLab_DeleteAll
+                : MainBioLab_LoadSet;
+        self->panel.lab_hooks.biolab_action(
+            self->panel.lab_hooks.ctx, action,
+            self->panel.bio.plant_mode,
+            self->panel.bio.species_index);
+    }
     if (pending == MainModalPending_BagTutorial) {
         /* Dialog close confirm: Yes bags the tutorial
          * (_BagTheTutorial restores menu 0 via tutor hooks);
@@ -2488,7 +2616,7 @@ bool MainLoop_on_panel_key(MainLoop *self, int vk) {
      * was reachable); dialogs cancel with their semantics. */
     if (self->panel.active == MainPanel_Physics &&
         self->panel.physics_snapshot_valid) {
-        *self->sim = self->panel.physics_snapshot;
+        main_loop_physics_restore(self);
         make_physics_consistent(self->sim, NULL);
     }
     self->panel.genome_scratch_valid = false;
@@ -2923,6 +3051,62 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
 bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb) {
     return MainLoop_draw_help_ex(self, fb, NULL);
 }
+bool MainLoop_draw_help_text(MainLoop *self, Framebuffer *fb,
+                             DrawContext *ctx) {
+    if (!fb || !MainLoop_help_text_open(self)) return false;
+    SlString body;
+    sl_string_init(&body);
+    if (!modal_archive_text(ctx, self->help_text.code, &body))
+        sl_string_assign(&body, "Help text unavailable.");
+    ResolvedFont font = embedded_font();
+    if (ctx) {
+        font = resolve_font(&ctx->fonts, 1);
+        if (!ResolvedFont_ok(&font))
+            font = resolve_font(&ctx->fonts, 0);
+    }
+    const int w = fb->width < 360 ? fb->width - 16 : 344;
+    const int x0 = (fb->width - w) / 2;
+    const int y0 = 90;
+    const int line_h = (font.height > 0 ? font.height : 12) + 2;
+    /* Wrap at ~44 chars, up to 12 lines (original window is
+     * 0x106 wide, height from _win_GetStyleTextHeight). */
+    char lines[12][64];
+    int nlines = 0;
+    const char *p = sl_string_cstr(&body);
+    while (*p && nlines < 12) {
+        size_t n = strlen(p);
+        if (n > 44) {
+            n = 44;
+            while (n > 0 && p[n] != ' ' && p[n] != '\n') --n;
+            if (n == 0) n = 44;
+        }
+        const char *nl = strchr(p, '\n');
+        if (nl && (size_t)(nl - p) < n) n = (size_t)(nl - p);
+        if (n > 63) n = 63;
+        memcpy(lines[nlines], p, n);
+        lines[nlines][n] = '\0';
+        ++nlines;
+        p += n;
+        while (*p == ' ' || *p == '\n') ++p;
+    }
+    const int h = 28 + (nlines > 0 ? nlines : 1) * line_h;
+    Framebuffer_fill_rect(fb, x0, y0, w, h, 15);
+    Framebuffer_fill_rect(fb, x0, y0, w, 18, 1);
+    draw_text_clipped(fb, RectI_make(x0 + 4, y0, x0 + w - 5,
+                                     y0 + 17),
+                      x0 + 8, y0 + 3, sl_string_view("Help"),
+                      &font, 15, sl_optional_u8_some(1));
+    for (int i = 0; i < nlines; ++i)
+        draw_text_clipped(
+            fb,
+            RectI_make(x0 + 4, y0 + 22 + i * line_h, x0 + w - 5,
+                       y0 + 22 + (i + 1) * line_h - 1),
+            x0 + 8, y0 + 22 + i * line_h,
+            sl_string_view(lines[i]), &font, 0,
+            sl_optional_u8_some(15));
+    sl_string_free(&body);
+    return true;
+}
 
 /* Census click dispatch (session 12): translate the _DoEvent
  * click into a CensusProcEvent and run the lifted _Proc* body
@@ -3158,7 +3342,7 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                 case 0x60f: /* help text 0x46f */
                     MainLoop_tutor_response(self, 0x549, 0x96);
                     MainLoop_tutor_response(self, 0x511, 0x96);
-                    main_loop_help(self, 0x46f);
+                    main_loop_help_text(self, 0x46f);
                     return true;
                 case 0x608: /* Make it so: place or kill, then
                              * producers 0x520/0x523/0x516 */
@@ -3199,6 +3383,7 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                 case 0x211: /* Never Mind: discard pending */
                     for (int i = 0; i < 9; ++i)
                         p->build_gauges[i] = -1;
+                    p->world_size_code = self->sim->gWorldSize;
                     return main_loop_dialog_close(self, 0x4f3,
                                                   0x4fa, -1, -1);
                 case 0x212: { /* Make It So: write gauges to fields */
@@ -3219,7 +3404,7 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                     return main_loop_dialog_close(self, 0x4f3,
                                                   0x4fa, -1, -1);
                 }
-                case 0x225: main_loop_help(self, 2000); return true;
+                case 0x225: main_loop_help_text(self, 2000); return true;
                 default:
                     if (id >= 0x21c && id <= 0x224) {
                         /* Gauge click: pending value from click
@@ -3247,11 +3432,11 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                         static const int kHelp[9] = {
                             0x466, 0x464, 0x465, 0x46a, 0x46c,
                             0x46b, 0x46d, 0x467, 0x468};
-                        main_loop_help(self, kHelp[id - 0x213]);
+                        main_loop_help_text(self, kHelp[id - 0x213]);
                         return true;
                     }
-                    if (id == 0x227) { main_loop_help(self, 0x469); return true; }
-                    if (id == 0x228) { main_loop_help(self, 0x46e); return true; }
+                    if (id == 0x227) { main_loop_help_text(self, 0x469); return true; }
+                    if (id == 0x228) { main_loop_help_text(self, 0x46e); return true; }
                     return false;
             }
         case MainPanel_Physics: {
@@ -3269,7 +3454,7 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
             }
             if (id == 0x1052 || id == 0xfa1b) { /* Never Mind */
                 if (p->physics_snapshot_valid)
-                    *self->sim = p->physics_snapshot;
+                    main_loop_physics_restore(self);
                 make_physics_consistent(self->sim, NULL);
                 return main_loop_dialog_close(self, 0x547, 0x54c,
                                               -1, -1);
@@ -3355,7 +3540,7 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                 return true;
             }
             if (id >= 0x1000 && id < 0x1080) {
-                main_loop_help(self, 0x42d + ((id - 0x1000) & 0x1f));
+                main_loop_help_text(self, 0x42d + ((id - 0x1000) & 0x1f));
                 return true;
             }
             return false;
@@ -3476,10 +3661,10 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                                ((sp[0x4c] + 0x40) & 0xc0);
                     return true;
                 }
-                if (id == 0xf28) { main_loop_help(self, 0x458); return true; }
+                if (id == 0xf28) { main_loop_help_text(self, 0x458); return true; }
             }
             if ((id & 0xff00) == (plant ? 0xf00 : 0xe00)) {
-                main_loop_help(self, 0x403 + (id & 0x1f));
+                main_loop_help_text(self, 0x403 + (id & 0x1f));
                 return true;
             }
             return false;
@@ -3714,6 +3899,51 @@ static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev) {
     return false;
 }
 
+/* Session 28 item 2 hold-repeat stepper set: populate
+ * count arrows, physics step arrows, SpeciesLab picture
+ * cyclers.  Gauges already drag-track (_win_ProcGaugeEvent
+ * polls _StillDown); toggles/cyclers that flip state are
+ * deliberately excluded. */
+static bool main_loop_is_stepper(MainPanel panel, int object_id) {
+    if (panel == MainPanel_Populate)
+        return object_id == 0x60d || object_id == 0x60e;
+    if (panel == MainPanel_SpeciesLab)
+        return (object_id >= 0xd03 && object_id <= 0xd09) ||
+               (object_id >= 0xd12 && object_id <= 0xd17);
+    if (panel == MainPanel_Physics) {
+        static const int kArrows[] = {
+            0x1005, 0x1008, 0x100b, 0x100f, 0x1012, 0x1015,
+            0x1018, 0x101b, 0x101e, 0x1022, 0x1030, 0x1033,
+            0x1037, 0x103c, 0x103f, 0x1042, 0x1045, 0x1049,
+            0x104c, 0x104f, 0x1060, 0x1063, 0x1070};
+        for (size_t i = 0; i < sizeof kArrows / sizeof kArrows[0];
+             ++i)
+            if (object_id == kArrows[i]) return true;
+        return false;
+    }
+    return false;
+}
+int MainLoop_hold_repeat_tick(MainLoop *self, bool mouse_down) {
+    int fired = 0;
+    if (!self) return 0;
+    if (!mouse_down || self->modal.open) {
+        self->hold_repeat.armed = false;
+        return 0;
+    }
+    while (self->hold_repeat.armed &&
+           self->clock_ms >= self->hold_repeat.next_ms) {
+        UiEvent ev = self->hold_repeat.event;
+        const uint64_t next = self->hold_repeat.next_ms + 60;
+        self->hold_repeat.armed = false;
+        if (!MainLoop_on_panel_event(self, &ev)) break;
+        /* Re-arm from the dispatch, then restore schedule. */
+        self->hold_repeat.next_ms = next;
+        ++self->hold_repeat.repeats;
+        ++fired;
+        if (fired >= 8) break; /* frame budget */
+    }
+    return fired;
+}
 bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
     if (!ev) return false;
     const bool press =
@@ -3749,6 +3979,14 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
         return false;
     }
     ++self->panel.clicks;
+    if (main_loop_is_stepper(panel, ev->object_id)) {
+        self->hold_repeat.armed = true;
+        self->hold_repeat.event = *ev;
+        self->hold_repeat.press_ms = self->clock_ms;
+        self->hold_repeat.next_ms = self->clock_ms + 350;
+    } else {
+        self->hold_repeat.armed = false;
+    }
     bool changed = false;
     PanelAction action = PanelAction_None;
     /* ev->x/y are input-handler client coords (objects are
@@ -3829,15 +4067,61 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                        ev->object_id == 0xc07 ||
                        ev->object_id == 0xc08 ||
                        ev->object_id == 0xc0b) {
-                /* Remaining _ProcBiologyLab buttons (save/
-                 * delete-all/load species set 0xc02-0xc04,
-                 * load/save one species 0xc07/0xc08, delete
-                 * species 0xc0b): bodies not lifted yet
-                 * (file dialogs, species-file writer,
-                 * _DeleteASpecies 4:0x4be8 semantics).
-                 * Counted, never faked (session 23 item 5
-                 * audit remainder). */
-                ++self->panel.biolab_ignored_clicks;
+                /* Session 28 item 2: _ProcBiologyLab cases
+                 * 0xc02 save set / 0xc03 delete all / 0xc04
+                 * load set / 0xc07 load one / 0xc08 save one
+                 * / 0xc0b delete one.  Validity: save/delete
+                 * one need a valid selection, save set needs
+                 * a non-empty kind (dialog 0x3ec otherwise);
+                 * delete/delete-all/load-set confirm via
+                 * general dialog 0x3f0 when gMessagesOn. */
+                const int action =
+                    ev->object_id == 0xc02 ? MainBioLab_SaveSet
+                    : ev->object_id == 0xc03
+                        ? MainBioLab_DeleteAll
+                    : ev->object_id == 0xc04 ? MainBioLab_LoadSet
+                    : ev->object_id == 0xc07 ? MainBioLab_LoadOne
+                    : ev->object_id == 0xc08 ? MainBioLab_SaveOne
+                                             : MainBioLab_DeleteOne;
+                const int sel = self->panel.bio.species_index;
+                const bool valid =
+                    sel >= 0 && sel < 32 &&
+                    self->panel.bio.species_present[sel];
+                int count = 0;
+                for (int i = 0; i < 32; ++i)
+                    if (self->panel.bio.species_present[i])
+                        ++count;
+                if ((action == MainBioLab_SaveOne ||
+                     action == MainBioLab_DeleteOne) &&
+                    !valid) {
+                    changed = MainLoop_show_general_dialog(
+                        self, 0x3ec, MainModalPending_None);
+                } else if (action == MainBioLab_SaveSet &&
+                           count == 0) {
+                    changed = MainLoop_show_general_dialog(
+                        self, 0x3ec, MainModalPending_None);
+                } else if (!self->panel.lab_hooks.biolab_action) {
+                    ++self->panel.biolab_ignored_clicks;
+                } else if (self->sim->gMessagesOn != 0 &&
+                           (action == MainBioLab_DeleteOne ||
+                            action == MainBioLab_DeleteAll ||
+                            (action == MainBioLab_LoadSet &&
+                             count > 0))) {
+                    changed = MainLoop_show_general_dialog(
+                        self, 0x3f0,
+                        action == MainBioLab_DeleteOne
+                            ? MainModalPending_BioLabDeleteOne
+                        : action == MainBioLab_DeleteAll
+                            ? MainModalPending_BioLabDeleteAll
+                            : MainModalPending_BioLabLoadSet);
+                } else {
+                    changed =
+                        self->panel.lab_hooks.biolab_action(
+                            self->panel.lab_hooks.ctx, action,
+                            self->panel.bio.plant_mode, sel);
+                    if (!changed)
+                        ++self->panel.biolab_ignored_clicks;
+                }
             } else if (ev->object_id == 0xc0c) {
                 RectI grid;
                 if (main_loop_panel_object_rect(self, panel, 0xc0c,
@@ -4113,7 +4397,7 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                  * _DoHelpText(0x45a..0x45c). */
                 MainLoop_tutor_response(
                     self, 0x45a + (object_id - 0xd21), 0x96);
-                main_loop_help(self, 0x45a + (object_id - 0xd21));
+                main_loop_help_text(self, 0x45a + (object_id - 0xd21));
                 changed = true;
             } else if (object_id >= 0xd28 &&
                        object_id <= 0xd2d) {
@@ -4124,7 +4408,7 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                                                 0x45f, 0x460};
                 MainLoop_tutor_response(
                     self, kHelpIds[object_id - 0xd28], 0x96);
-                main_loop_help(self, kHelpIds[object_id - 0xd28]);
+                main_loop_help_text(self, kHelpIds[object_id - 0xd28]);
                 changed = true;
             } else if (object_id == 0xd34) {
                 /* Rename (case 0x31): NE dialog 400 seeded
@@ -4221,20 +4505,25 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 : oid == 0x1310 ? &self->sim->gYearTempPeak
                                 : NULL;
             if (oid == 0x1319) {
-                main_loop_help(self, 0x463);
+                main_loop_help_text(self, 0x463);
                 changed = true;
             }
             if (var) {
+                /* Session 28 item 3 (metamorphic): a gauge
+                 * click and a gauge drag to the same x must
+                 * set the same value.  The click path used
+                 * (x-left)*255/width, which disagrees with
+                 * the drag path's _win_ProcGaugeEvent mapping
+                 * (stored 0..0x400, then *0xff/0x400) at the
+                 * right edge (254 vs 255) and by rounding
+                 * elsewhere; use the shared gauge mapping. */
                 RectI r;
                 RectI_init(&r);
                 int frac = 128;
                 if (main_loop_panel_object_rect(self, panel, oid,
-                                                &r) &&
-                    RectI_width(r) > 0)
-                    frac = (click_x - r.left) * 255 /
-                           RectI_width(r);
-                if (frac < 0) frac = 0;
-                if (frac > 255) frac = 255;
+                                                &r))
+                    frac = main_loop_lab_gauge_value(r, click_x,
+                                                     click_y);
                 *var = (int16_t)frac;
                 changed = true;
             } else if (peak) {

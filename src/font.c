@@ -179,8 +179,9 @@ int draw_nfnt_text(Framebuffer *fb, const NfntFont *font, int x, int y,
                         const int64_t dy = (int64_t)y + row;
                         if (dx >= 0 && dx < fb->width && dy >= 0 &&
                             dy < fb->height)
-                            Framebuffer_set_pixel(fb, (int)dx, (int)dy,
-                                                  fg);
+                            fb->pixels.data[(size_t)dy *
+                                                (size_t)fb->width +
+                                            (size_t)dx] = fg;
                     }
                 }
             }
@@ -327,7 +328,8 @@ int draw_fon_text(Framebuffer *fb, const FonFace *face, int x, int y,
                     const int64_t dy = (int64_t)y + row;
                     if (dx >= 0 && dx < fb->width && dy >= 0 &&
                         dy < fb->height)
-                        Framebuffer_set_pixel(fb, (int)dx, (int)dy, fg);
+                        fb->pixels.data[(size_t)dy * (size_t)fb->width +
+                                        (size_t)dx] = fg;
                 }
             }
         }
@@ -487,7 +489,8 @@ int draw_embedded_text(Framebuffer *fb, int x, int y,
                 const int64_t dy = (int64_t)y + 2 + row;
                 if (dx >= 0 && dx < fb->width && dy >= 0 &&
                     dy < fb->height)
-                    Framebuffer_set_pixel(fb, (int)dx, (int)dy, fg);
+                    fb->pixels.data[(size_t)dy * (size_t)fb->width +
+                                    (size_t)dx] = fg;
             }
         }
         pen_x += EMBEDDED_FONT_CHAR_WIDTH;

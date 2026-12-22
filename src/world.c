@@ -2176,6 +2176,65 @@ static void world_sync_record_icons(World *w, bool is_animal,
     }
     refresh_species_record(r);
 }
+/* Decode a species record's colour icons into its tile-bank
+ * slot (inverse of world_sync_record_icons: row reversal +
+ * load palette remap when the file colour flag is 0; animal
+ * flip parts regenerated).  Session 28 item 5: loaded species
+ * must install their icons, or a stale bank slot overwrites
+ * the loaded record at the next save.  The flag-0 palette
+ * pair is lossy at nibbles 4/14 (original behaviour, see
+ * build_proto). */
+static void world_install_record_icons(World *w, bool is_animal,
+                                       int16_t index,
+                                       uint8_t color_flag) {
+    static const uint8_t kLoadRemap[16] = {
+        13, 11, 9, 1, 13, 5, 4, 12, 10, 2, 3, 6, 8, 7, 7, 0};
+    SpeciesRecordVec *records =
+        is_animal ? &w->animal_records : &w->plant_records;
+    const int base = (index + (is_animal ? 0x40 : 0xc0)) * 4;
+    const int icons = is_animal ? 2 : 4;
+    const size_t color_off = is_animal ? 128 : 168;
+    int icon, row, i;
+    if (!w->species_tile_bank.data || index < 0 ||
+        (size_t)index >= records->size)
+        return;
+    const SpeciesRecord *r = &records->data[index];
+    if (r->raw.size != (is_animal ? 384u : 680u)) return;
+    for (icon = 0; icon < icons; ++icon) {
+        const int tile = base + (is_animal ? icon * 2 : icon);
+        const uint8_t *src;
+        uint8_t *dst;
+        if (tile < 0 || tile >= w->species_tile_bank_tiles)
+            continue;
+        src = r->raw.data + color_off + (size_t)icon * 128;
+        dst = w->species_tile_bank.data + (size_t)tile * 128;
+        for (row = 0; row < 16; ++row) {
+            const uint8_t *src_row = src + (15 - row) * 8;
+            uint8_t *dst_row = dst + row * 8;
+            for (i = 0; i < 8; ++i) {
+                uint8_t hi = (uint8_t)(src_row[i] >> 4);
+                uint8_t lo = (uint8_t)(src_row[i] & 0x0f);
+                if (color_flag == 0) {
+                    hi = kLoadRemap[hi];
+                    lo = kLoadRemap[lo];
+                }
+                dst_row[i] = (uint8_t)((hi << 4) | lo);
+            }
+        }
+        if (is_animal && tile + 1 < w->species_tile_bank_tiles) {
+            uint8_t *flip =
+                w->species_tile_bank.data + (size_t)(tile + 1) * 128;
+            uint8_t tmp[128];
+            for (row = 0; row < 16; ++row)
+                for (i = 0; i < 8; ++i) {
+                    const uint8_t b = dst[row * 8 + (7 - i)];
+                    tmp[row * 8 + i] =
+                        (uint8_t)(((b & 0x0f) << 4) | (b >> 4));
+                }
+            memcpy(flip, tmp, sizeof tmp);
+        }
+    }
+}
 /* Rewrite the save record's non-icon fields from the live proto
  * (+ animal inner genome), then sync icons from the tile bank. */
 static void world_sync_species_record(World *w, bool is_animal,
@@ -4068,15 +4127,20 @@ bool World_prototype_to_population(World *self, bool is_animal,
     if (!self || World_num_cells(self) <= 0) return false;
     protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
     if (index < 0 || (size_t)index >= protos->size) return false;
-    proto = protos->data[index].bytes;
-    if (is_animal) {
-        if (self->zoo_proto_inner.size <
-            ((size_t)index + 1) * 58)
-            return false;
-        proto_inner = self->zoo_proto_inner.data + (size_t)index * 58;
-    }
+    if (is_animal &&
+        self->zoo_proto_inner.size < ((size_t)index + 1) * 58)
+        return false;
     DailyIoOwner owner;
     DailyIoOwner_init(&owner, self);
+    /* Session 28 item 3 (metamorphic, ASan): resolve proto
+     * pointers AFTER DailyIoOwner_init -- its
+     * world_reserve_species_storage can realloc the proto
+     * vector (e.g. a World_copy whose capacity == size), so
+     * pointers taken before it dangle (heap-use-after-free
+     * in lab_modify_one). */
+    proto = protos->data[index].bytes;
+    if (is_animal)
+        proto_inner = self->zoo_proto_inner.data + (size_t)index * 58;
     CellLayers layers;
     DailyIoOwner_layers(&owner, &layers);
     EngineLoopHooks hooks;
@@ -4170,6 +4234,8 @@ bool World_create_species(World *self, bool is_animal) {
                        NULL);
     DailyIoOwner owner;
     DailyIoOwner_init(&owner, self);
+    /* Re-resolve after owner init (reserve may realloc). */
+    proto = protos->data[index].bytes;
     (void)daily_data_log_species_created(&owner.io, proto,
                                          is_animal);
     DailyIoOwner_free(&owner);
@@ -4195,6 +4261,429 @@ bool World_copy_species(World *self, bool is_animal,
         record_history(&self->bio, &self->state, true,
                        (uint8_t)index, is_animal ? 0 : 1, 0x17,
                        NULL);
+    return true;
+}
+
+/* ---- Session 28 item 2: BioLab delete/load/save, GenePool -- */
+int32_t World_delete_species(World *self, bool is_animal,
+                             int16_t index) {
+    Proto1012Vec *protos;
+    SpeciesRecordVec *records;
+    SlBytes *inner;
+    U16Vec *member_species;
+    SlBytes *cell_layer;
+    int32_t killed;
+    size_t i;
+    if (!self || World_num_cells(self) <= 0) return -1;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    records =
+        is_animal ? &self->animal_records : &self->plant_records;
+    inner = is_animal ? &self->zoo_proto_inner
+                      : &self->leaf_proto_inner;
+    member_species = is_animal ? &self->animal_member_species
+                               : &self->plant_member_species;
+    if (index < 0 || (size_t)index >= protos->size) return -1;
+    /* _DeleteASpecies head: data-log DELE for the proto
+     * (daily_data_log_species_deleted, gate DUMP_OPT_DELE),
+     * then free members/storage. */
+    {
+        DailyIoOwner owner;
+        DailyIoOwner_init(&owner, self);
+        (void)daily_data_log_species_deleted(
+            &owner.io, protos->data[index].bytes, is_animal);
+        DailyIoOwner_free(&owner);
+    }
+    killed = World_free_one_species(self, is_animal, index);
+    if (killed < 0) return -1;
+    /* Session 28 item 5: sync records from live protos + tile
+     * bank before shifting, so edited icons survive a caller
+     * resyncing tiles from records (main.c picker_species_
+     * resync) instead of reverting to the last-saved icons. */
+    for (i = 0; i < protos->size; ++i)
+        world_sync_species_record(self, is_animal, (int16_t)i);
+    {
+        const size_t old_size = protos->size;
+        /* Remove proto/record/inner, shift later species down. */
+        for (i = (size_t)index + 1; i < protos->size; ++i) {
+            protos->data[i - 1] = protos->data[i];
+            protos->data[i - 1].bytes[0x3e8] = (uint8_t)(i - 1);
+            put_word(protos->data[i - 1].bytes, 0x3e6,
+                     (uint16_t)(((i - 1) +
+                                 (is_animal ? 0x40 : 0xc0)) * 4));
+        }
+        /* Tile-bank slots and census buffers shift with the
+         * species (owner_delete_species has done this since
+         * session 12; this BioLab path did not, so shifted
+         * species inherited the deleted species' icons and
+         * census stats at the next save -- item 5 regression). */
+        {
+            CensusStatsBuffer **buffers = is_animal
+                ? self->census_buffers.zoo
+                : self->census_buffers.leaf;
+            uint8_t **buffer_protos = is_animal
+                ? self->census_buffers.zoo_proto
+                : self->census_buffers.leaf_proto;
+            census_buffer_free_one(&self->census_buffers, is_animal,
+                                   index);
+            for (i = (size_t)index; i + 1 < old_size && i + 1 < 32;
+                 ++i) {
+                buffers[i] = buffers[i + 1];
+                buffer_protos[i] =
+                    i + 1 < old_size ? protos->data[i].bytes : NULL;
+            }
+            if (old_size > 0 && old_size - 1 < 32) {
+                buffers[old_size - 1] = NULL;
+                buffer_protos[old_size - 1] = NULL;
+            }
+            if (self->species_tile_bank.data && old_size > 0) {
+                const int first =
+                    ((int)index + (is_animal ? 0x40 : 0xc0)) * 4;
+                const int last = ((int)old_size - 1 +
+                                  (is_animal ? 0x40 : 0xc0)) * 4;
+                if (last + 4 <= self->species_tile_bank_tiles) {
+                    if (last > first)
+                        memmove(self->species_tile_bank.data +
+                                    (size_t)first * 128,
+                                self->species_tile_bank.data +
+                                    (size_t)(first + 4) * 128,
+                                (size_t)(last - first) * 128);
+                    memset(self->species_tile_bank.data +
+                               (size_t)last * 128,
+                           0xdd, 4 * 128);
+                }
+            }
+        }
+    }
+    if (protos->size > 0) protos->size--;
+    if ((size_t)index < records->size) {
+        SpeciesRecord_free(&records->data[index]);
+        for (i = (size_t)index + 1; i < records->size; ++i)
+            records->data[i - 1] = records->data[i];
+        records->size--;
+        /* Moved-from tail slot: re-init so a later push/free
+         * of the vector does not double-free. */
+        SpeciesRecord_init(&records->data[records->size]);
+    }
+    if (inner->size >= (size_t)(index + 1) * 58) {
+        memmove(inner->data + (size_t)index * 58,
+                inner->data + (size_t)(index + 1) * 58,
+                inner->size - (size_t)(index + 1) * 58);
+        inner->size -= 58;
+    }
+    /* Renumber member species tags above the deleted index. */
+    for (i = 0; i < member_species->size; ++i)
+        if (member_species->data[i] > (uint16_t)index)
+            member_species->data[i]--;
+    /* Cell layer species field [V _DeleteASpecies tail]:
+     * (byte & 0x1f) > index decrements, high bits kept. */
+    cell_layer = World_layer(self,
+                             is_animal ? kAnimalCell : kPlantCell);
+    if (cell_layer)
+        for (i = 0; i < cell_layer->size; ++i) {
+            const uint8_t sp = cell_layer->data[i] & 0x1f;
+            if (sp > (uint8_t)index)
+                cell_layer->data[i] =
+                    (uint8_t)((cell_layer->data[i] & 0xe0) |
+                              (sp - 1));
+        }
+    {
+        int16_t *count = is_animal
+                             ? &self->state.gNumAnimalSpecies
+                             : &self->state.gNumPlantSpecies;
+        if (*count > (int16_t)protos->size)
+            *count = (int16_t)protos->size;
+    }
+    return killed;
+}
+int World_delete_all_species(World *self, bool is_animal) {
+    Proto1012Vec *protos;
+    int deleted = 0;
+    if (!self) return 0;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    while (protos->size > 0) {
+        if (World_delete_species(
+                self, is_animal,
+                (int16_t)(protos->size - 1)) < 0)
+            break;
+        ++deleted;
+    }
+    return deleted;
+}
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+bool World_save_species_bytes(World *self, bool is_animal,
+                              int16_t index, SlBytes *out) {
+    Proto1012Vec *protos;
+    SpeciesRecordVec *records;
+    const char *tag;
+    size_t first, count, i;
+    uint8_t header[128];
+    uint8_t chunk[22];
+    if (!self || !out) return false;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    records =
+        is_animal ? &self->animal_records : &self->plant_records;
+    if (index >= 0) {
+        if ((size_t)index >= protos->size ||
+            (size_t)index >= records->size)
+            return false;
+        first = (size_t)index;
+        count = 1;
+        tag = is_animal ? "SPAL" : "SPPL";
+    } else {
+        first = 0;
+        count = records->size < protos->size ? records->size
+                                              : protos->size;
+        tag = is_animal ? "SLAS" : "SLPS";
+    }
+    /* Session 28 item 5: an empty set would write a count-0
+     * file the loader rejects; fail instead.  Validate record
+     * sizes before touching *out, so a failed save leaves the
+     * caller's buffer (and any retry) intact. */
+    if (count == 0) return false;
+    for (i = 0; i < count; ++i)
+        if (records->data[first + i].raw.size !=
+            (is_animal ? 384u : 680u))
+            return false;
+    /* Records synced from live protos first (gauges/genome/
+     * icons), exactly as the .LIF save does. */
+    for (i = 0; i < count; ++i)
+        world_sync_species_record(self, is_animal,
+                                  (int16_t)(first + i));
+    sl_bytes_clear(out);
+    memset(header, 0, sizeof header);
+    memcpy(header + 65, tag, 4);      /* MacBinary type */
+    memcpy(header + 69, "SMLS", 4);   /* creator */
+    header[74] = world_color_flag(self);
+    put_be32(header + 83,
+             (uint32_t)(22 + count * (is_animal ? 384 : 680)));
+    sl_bytes_append(out, header, sizeof header);
+    memset(chunk, 0, sizeof chunk);
+    memcpy(chunk, tag, 4);
+    put_be32(chunk + 4,
+             (uint32_t)(count * (is_animal ? 384 : 680)));
+    /* field8 + timestamp: 0 (see world.h). */
+    put_be16(chunk + 16, 1); /* chunk version */
+    put_be16(chunk + 18, is_animal ? 1 : 0);
+    put_be16(chunk + 20, (uint16_t)count);
+    sl_bytes_append(out, chunk, sizeof chunk);
+    for (i = 0; i < count; ++i) {
+        const SpeciesRecord *r = &records->data[first + i];
+        sl_bytes_append(out, r->raw.data, r->raw.size);
+    }
+    return true;
+}
+int World_load_species_bytes(World *self, bool is_animal,
+                             bool replace_set,
+                             const SlBytes *data) {
+    SpeciesFile file;
+    SlString error;
+    Proto1012Vec *protos;
+    SpeciesRecordVec *records;
+    SlBytes *inner;
+    size_t want, i;
+    int loaded = 0;
+    if (!self || !data || World_num_cells(self) <= 0) return -1;
+    SpeciesFile_init(&file);
+    sl_string_init(&error);
+    if (!parse_species_file(data, &file, &error) ||
+        file.is_animal != is_animal || file.records.size == 0) {
+        SpeciesFile_free(&file);
+        sl_string_free(&error);
+        return -1;
+    }
+    sl_string_free(&error);
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    records =
+        is_animal ? &self->animal_records : &self->plant_records;
+    inner = is_animal ? &self->zoo_proto_inner
+                      : &self->leaf_proto_inner;
+    /* Session 28 item 5: load-one at the 32-species cap used
+     * to return 0, which the picker reported as success.
+     * Fail before mutating anything. */
+    if (!replace_set && protos->size >= 32) {
+        SpeciesFile_free(&file);
+        return -1;
+    }
+    /* Sync existing records from protos/bank first (edited
+     * icons survive the caller's tile resync), as delete. */
+    for (i = 0; i < protos->size; ++i)
+        world_sync_species_record(self, is_animal, (int16_t)i);
+    if (replace_set)
+        World_delete_all_species(self, is_animal);
+    want = replace_set ? file.records.size : 1;
+    if (want > 32) want = 32; /* _gLoadSpeciesSet loop bound */
+    for (i = 0; i < want && protos->size < 32; ++i) {
+        const size_t index = protos->size;
+        SpeciesRecord rec;
+        Proto1012 proto;
+        SpeciesRecord_init(&rec);
+        SpeciesRecord_copy(&rec, &file.records.data[i]);
+        /* Keep records/protos index-aligned even if a prior
+         * create left a blank tail record. */
+        while (records->size < index) {
+            SpeciesRecord blank;
+            SpeciesRecord_init(&blank);
+            world_blank_species_record(&blank, is_animal);
+            SL_VEC_PUSH(*records, blank);
+        }
+        if (records->size == index) {
+            SL_VEC_PUSH(*records, rec);
+        } else {
+            SpeciesRecord_free(&records->data[index]);
+            records->data[index] = rec;
+        }
+        build_proto(&records->data[index], index, &proto,
+                    file.header.color_flag);
+        put_word(proto.bytes, 0x3e6,
+                 (uint16_t)((index + (is_animal ? 0x40 : 0xc0)) * 4));
+        SL_VEC_PUSH(*protos, proto);
+        /* Install the loaded icons into the bank slot (a stale
+         * slot would overwrite them at the next save) and drop
+         * any census buffer a previous occupant left behind. */
+        world_install_record_icons(self, is_animal, (int16_t)index,
+                                   file.header.color_flag);
+        census_buffer_free_one(&self->census_buffers, is_animal,
+                               (int16_t)index);
+        while (inner->size < (index + 1) * 58)
+            sl_bytes_append(inner, "\0", 1);
+        memset(inner->data + index * 58, 0, 58);
+        if (is_animal)
+            for (int g = 0; g < 24; ++g)
+                inner->data[index * 58 + 0x1e + (size_t)g] =
+                    byte_at(&records->data[index].raw,
+                            40 + (size_t)g);
+        {
+            int16_t *count =
+                is_animal ? &self->state.gNumAnimalSpecies
+                          : &self->state.gNumPlantSpecies;
+            if (*count < (int16_t)(index + 1))
+                *count = (int16_t)(index + 1);
+        }
+        ++loaded;
+    }
+    SpeciesFile_free(&file);
+    return loaded > 0 ? loaded : -1;
+}
+bool World_genepool_alleles(World *self, bool is_animal,
+                            int16_t index, int dgene_sel,
+                            uint32_t counts[6], uint32_t *total,
+                            bool present[6]) {
+    Proto1012Vec *protos;
+    uint16_t pool[64];
+    int i;
+    if (counts) memset(counts, 0, 6 * sizeof counts[0]);
+    if (present) memset(present, 0, 6 * sizeof present[0]);
+    if (total) *total = 0;
+    if (!self || !counts || !total || !present) return false;
+    protos = is_animal ? &self->zoo_protos : &self->leaf_protos;
+    if (index < 0 || (size_t)index >= protos->size) return false;
+    if (dgene_sel < 1 || dgene_sel > (is_animal ? 9 : 6))
+        return false;
+    {
+        DailyIoOwner owner;
+        DailyIoOwner_init(&owner, self);
+        daily_discrete_gene_pool(&owner.io,
+                                 protos->data[index].bytes,
+                                 is_animal ? 0 : 1,
+                                 (int16_t)dgene_sel, pool);
+        DailyIoOwner_free(&owner);
+    }
+    for (i = 0; i < 64; ++i) *total += pool[i];
+    for (i = 0; i < 6; ++i) counts[i] = pool[i];
+    /* Present alleles: _DrawAlleleGraph local_30 -- the same
+     * discrete bucket mapping applied to the proto (animal
+     * inner at zoo_proto_inner).  Multi-allele genes (season
+     * bits, diet bits, pred/prey tags) can mark several. */
+    {
+        const uint8_t *m = protos->data[index].bytes;
+        const uint8_t *in =
+            is_animal && self->zoo_proto_inner.size >=
+                             (size_t)(index + 1) * 58
+                ? self->zoo_proto_inner.data + (size_t)index * 58
+                : NULL;
+        /* Proto member-genome bytes live at the same offsets
+         * the pool reads on members for the head genes; the
+         * proto head copy is at +0x44.. (build_proto).  The
+         * original passes the proto as param_1 and reads
+         * +0x22/+0x23/+0x24 directly, so do the same. */
+        if (!is_animal) {
+            switch (dgene_sel) {
+                case 1: present[(m[0x22] & 0xc0) >> 6] = true;
+                    if (((m[0x22] & 0xc0) >> 6) == 1 ||
+                        ((m[0x22] & 0xc0) >> 6) == 2)
+                        present[1] = present[2] = true;
+                    break;
+                case 2: present[(m[0x22] & 0x30) >> 4] = true;
+                    break;
+                case 3: {
+                    static const int8_t kMap[4] = {0, 3, 1, 2};
+                    present[kMap[(m[0x22] & 0xc) >> 2]] = true;
+                    break;
+                }
+                case 4: present[m[0x24] >> 6] = true; break;
+                case 5: present[(m[0x22] & 2) ? 1 : 0] = true;
+                    break;
+                case 6: present[(m[0x22] & 1) ? 0 : 1] = true;
+                    break;
+                default: break;
+            }
+        } else if (in) {
+            switch (dgene_sel) {
+                case 1: {
+                    const int g = get_gender_gene_val(
+                        (uint8_t *)in);
+                    if (g >= 0 && g < 6) present[g] = true;
+                    if (g == 0 || g == 1)
+                        present[0] = present[1] = true;
+                    break;
+                }
+                case 2:
+                    for (i = 0; i < 4; ++i)
+                        if (m[0x24] & (1 << i)) present[i] = true;
+                    break;
+                case 3: {
+                    static const uint8_t kBit[6] = {
+                        0x20, 0x10, 0x08, 0x40, 0x80, 0x04};
+                    for (i = 0; i < 6; ++i)
+                        if (in[0x28] & kBit[i]) present[i] = true;
+                    break;
+                }
+                case 4: {
+                    static const int8_t kMap[4] = {2, 2, 1, 0};
+                    present[kMap[(m[0x23] & 0xc) >> 2]] = true;
+                    break;
+                }
+                case 5: present[m[0x23] & 3] = true; break;
+                case 6:
+                case 7: {
+                    const uint8_t tag =
+                        dgene_sel == 6 ? 0xc0 : 0x80;
+                    for (i = 0; i < 8; ++i) {
+                        const uint8_t b = in[0x2d + i];
+                        if ((b & 0xc0) == tag && (b & 0x3f) < 6)
+                            present[b & 0x3f] = true;
+                    }
+                    break;
+                }
+                case 8: present[in[0x2b] & 3] = true; break;
+                case 9: {
+                    static const int8_t kMap[4] = {0, 0, 1, 2};
+                    present[kMap[(in[0x2b] & 0xc) >> 2]] = true;
+                    break;
+                }
+                default: break;
+            }
+        }
+    }
     return true;
 }
 
@@ -4509,4 +4998,196 @@ void WorldSummary_to_string(const WorldSummary *self, SlString *out) {
              (unsigned long long)self->ticks_run, wingalf_buf,
              (unsigned long long)self->checksum);
     sl_string_assign(out, buf);
+}
+
+/* ---- Session 28 item 4: gDefs + scenario resources ---------- */
+bool World_load_gdefs(World *self, SlConstByteSpan payload) {
+    if (!self || payload.size < 112) return false;
+    /* Identifier at +0 is "SMLSDEFS" on the supplied disc;
+     * _LoadGDefs copies from +4 regardless, so only the size
+     * is enforced (other pressings may differ). */
+    uint8_t buf[128];
+    memset(buf, 0, sizeof buf);
+    memcpy(buf, payload.data + 4, 108);
+    /* _ConvertByteOrder(_gDefs+26, format at DGROUP 0x612):
+     * five BE u32, thirty-two BE u16, two bytes. */
+    for (int i = 0; i < 5; ++i) {
+        uint8_t *p = buf + 26 + i * 4;
+        uint8_t t0 = p[0], t1 = p[1];
+        p[0] = p[3]; p[1] = p[2]; p[2] = t1; p[3] = t0;
+    }
+    for (int i = 0; i < 32; ++i) {
+        uint8_t *p = buf + 46 + i * 2;
+        uint8_t t = p[0];
+        p[0] = p[1]; p[1] = t;
+    }
+    memcpy(self->state.gDefsWords, buf,
+           sizeof self->state.gDefsWords);
+    return true;
+}
+
+static int16_t scenario_be16(SlConstByteSpan p, size_t at) {
+    return (int16_t)(((uint16_t)p.data[at] << 8) | p.data[at + 1]);
+}
+
+bool World_load_scenario(World *self, int scenario,
+                         WorldWingalfProvider provider,
+                         void *provider_ctx) {
+    if (!self || !provider || scenario < 0 || scenario > 7 ||
+        World_num_cells(self) <= 0)
+        return false;
+    const int base = (scenario + 100) * 100;
+    SlConstByteSpan params, list;
+    if (!provider(provider_ctx, 30, base, &params) ||
+        params.size < 84 ||
+        !provider(provider_ctx, 31, base, &list) ||
+        list.size < 4)
+        return false;
+    /* Type-31: BE animal count, animal ids, BE plant count,
+     * plant ids (_loadResourceToSpecies; scenario 5 is the
+     * empty list: counts 0/0 in 4 bytes). */
+    const int n_animal = scenario_be16(list, 0);
+    if (n_animal < 0 || n_animal > 32 ||
+        list.size < 4 + (size_t)n_animal * 2)
+        return false;
+    const int n_plant =
+        scenario_be16(list, 2 + (size_t)n_animal * 2);
+    if (n_plant < 0 || n_plant > 32 ||
+        list.size < 4 + (size_t)(n_animal + n_plant) * 2)
+        return false;
+    /* Validate every species record + name before mutating. */
+    for (int kind = 0; kind < 2; ++kind) {
+        const bool animal = kind == 0;
+        const int n = animal ? n_animal : n_plant;
+        for (int i = 0; i < n; ++i) {
+            const size_t at = animal
+                ? 2 + (size_t)i * 2
+                : 4 + (size_t)(n_animal + i) * 2;
+            const int id = scenario_be16(list, at);
+            SlConstByteSpan rec, name;
+            if (!provider(provider_ctx, animal ? 32 : 33, id,
+                          &rec) ||
+                rec.size < (size_t)(animal ? 36 : 12) ||
+                !provider(provider_ctx, animal ? 160 : 161, id,
+                          &name) ||
+                name.size < 1)
+                return false;
+        }
+    }
+    World_delete_all_species(self, true);
+    World_delete_all_species(self, false);
+    /* Type-30 -> globals, _gLoadScenarioResource store order
+     * (DGROUP offsets mapped in notes/dgroup_layout.tsv).
+     * Words are big-endian (_ConvertByteOrder); the six food
+     * value exps are single bytes at +0x26..+0x2b. */
+    SimState *s = &self->state;
+    s->gToxinHealthCostExp = scenario_be16(params, 0);
+    s->gPlagueHealthCostExp = scenario_be16(params, 2);
+    s->gOldAgeHealthCostExp = scenario_be16(params, 4);
+    s->gCrowdingHealthCostExp = scenario_be16(params, 6);
+    s->gBattleHealthCostExp = scenario_be16(params, 8);
+    s->gSwimCostExp = scenario_be16(params, 10);
+    s->gWalkCostExp = scenario_be16(params, 12);
+    s->gWalkUpCostExp = scenario_be16(params, 14);
+    s->gClimbCostExp = scenario_be16(params, 16);
+    s->gFlyCostExp = scenario_be16(params, 18);
+    s->gPlantEvapFactor = scenario_be16(params, 20);
+    s->gPlantFoodFactor = scenario_be16(params, 22);
+    s->gGestationCostExp = scenario_be16(params, 24);
+    s->gGrowthCostExp = scenario_be16(params, 26);
+    s->gPreGestationCostExp = scenario_be16(params, 28);
+    s->gPreGrowthCostExp = scenario_be16(params, 30);
+    s->gHealingCostExp = scenario_be16(params, 32);
+    s->gLifeSpanExp = scenario_be16(params, 34);
+    s->gMutationExp = scenario_be16(params, 36);
+    s->gAnimalFoodValueExp = params.data[38];
+    s->gPlantFoodValueExp = params.data[39];
+    s->gFilterFoodValueExp = params.data[40];
+    s->gFruitFoodValueExp = params.data[41];
+    s->gNectarFoodValueExp = params.data[42];
+    s->gSeedsFoodValueExp = params.data[43];
+    s->gTicksPerDayExp =
+        ((int32_t)scenario_be16(params, 44) << 16) |
+        (uint16_t)scenario_be16(params, 46);
+    s->gDaysPerYearExp =
+        ((int32_t)scenario_be16(params, 48) << 16) |
+        (uint16_t)scenario_be16(params, 50);
+    s->gWorldSize = scenario_be16(params, 52);
+    s->gSeasonalPct = scenario_be16(params, 54);
+    s->gRegionalPct = scenario_be16(params, 56);
+    s->gMountainsPct = scenario_be16(params, 58);
+    s->gWaterPct = scenario_be16(params, 60);
+    s->gTempPct = scenario_be16(params, 62);
+    s->gHumidPct = scenario_be16(params, 64);
+    s->gToxinsPct = scenario_be16(params, 66);
+    s->gMutagensPct = scenario_be16(params, 68);
+    s->gFoodPct = scenario_be16(params, 70);
+    s->gWallsPct = scenario_be16(params, 72);
+    /* Remaining type-30 words (+74..+83) have no DGROUP store
+     * in _gLoadScenarioResource; ignored as in the original. */
+    for (int kind = 0; kind < 2; ++kind) {
+        const bool animal = kind == 0;
+        const int n = animal ? n_animal : n_plant;
+        for (int i = 0; i < n; ++i) {
+            const size_t at = animal
+                ? 2 + (size_t)i * 2
+                : 4 + (size_t)(n_animal + i) * 2;
+            const int id = scenario_be16(list, at);
+            SlConstByteSpan rec, name;
+            provider(provider_ctx, animal ? 32 : 33, id, &rec);
+            provider(provider_ctx, animal ? 160 : 161, id, &name);
+            char nm[16];
+            size_t nn = 0;
+            while (nn < sizeof nm - 1 && nn < name.size &&
+                   name.data[nn] != 0) {
+                nm[nn] = name.data[nn] == '_'
+                             ? ' '
+                             : (char)name.data[nn];
+                ++nn;
+            }
+            nm[nn] = '\0';
+            uint8_t *proto = World_initialize_species(
+                self, animal, (int16_t)i, nm);
+            if (!proto) return false;
+            /* _loadSpeciesResource: name at proto+0xc (15 B),
+             * genome head 10 B at proto+0x44, animal inner
+             * genes 24 B at inner+0x1e, radiation byte,
+             * speciation byte, icon id = proto[0x4d]. */
+            memset(proto + 0xc, 0, 16);
+            memcpy(proto + 0xc, nm, nn < 15 ? nn : 15);
+            memcpy(proto + 0x44, rec.data, 10);
+            if (animal &&
+                self->zoo_proto_inner.size >= (size_t)(i + 1) * 58)
+                memcpy(self->zoo_proto_inner.data +
+                           (size_t)i * 58 + 0x1e,
+                       rec.data + 10, 24);
+            proto[0x31] = rec.data[animal ? 34 : 10];
+            proto[0x3ed] = rec.data[animal ? 35 : 11];
+            make_species_consistent(
+                proto,
+                animal && self->zoo_proto_inner.size >=
+                                  (size_t)(i + 1) * 58
+                    ? self->zoo_proto_inner.data + (size_t)i * 58
+                    : NULL);
+            proto[0x3f3] = proto[0x4d];
+            if (self->species_tile_bank.data)
+                genome_install_library_icon(
+                    self->species_tile_bank.data,
+                    self->species_tile_bank_tiles, animal, i,
+                    proto);
+            /* Keep the save record aligned with the proto. */
+            SpeciesRecordVec *records =
+                animal ? &self->animal_records
+                       : &self->plant_records;
+            while (records->size <= (size_t)i) {
+                SpeciesRecord blank;
+                SpeciesRecord_init(&blank);
+                world_blank_species_record(&blank, animal);
+                SL_VEC_PUSH(*records, blank);
+            }
+            world_sync_species_record(self, animal, (int16_t)i);
+        }
+    }
+    make_physics_consistent(s, NULL);
+    return true;
 }

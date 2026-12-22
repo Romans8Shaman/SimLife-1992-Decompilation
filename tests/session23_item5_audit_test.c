@@ -152,13 +152,19 @@ static void test_biolab(void) {
     CHECK(f.copy_calls == 1, "copy invalid: no hook");
     CHECK(MainLoop_modal_open(&f.loop), "copy invalid dialog");
     MainLoop_dismiss_modal(&f.loop, 1);
-    /* Unlifted buttons counted, never faked. */
+    /* Session 28 item 2: save-set/delete-all dispatch to
+     * the biolab_action hook; with no hook installed they
+     * are counted, never faked.  Delete-one with an invalid
+     * selection shows dialog 0x3ec instead. */
     const uint64_t before = f.loop.panel.biolab_ignored_clicks;
     click(&f, 0xc02, 0, 0, kEventLeftDown);
     click(&f, 0xc03, 0, 0, kEventLeftDown);
+    CHECK(f.loop.panel.biolab_ignored_clicks == before + 2,
+          "hookless BioLab buttons counted");
     click(&f, 0xc0b, 0, 0, kEventLeftDown);
-    CHECK(f.loop.panel.biolab_ignored_clicks == before + 3,
-          "unlifted BioLab buttons counted");
+    CHECK(MainLoop_modal_open(&f.loop),
+          "delete-one invalid selection dialog");
+    MainLoop_dismiss_modal(&f.loop, 1);
     fx_free(&f);
 }
 

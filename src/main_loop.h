@@ -302,6 +302,16 @@ typedef struct {
     bool (*biolab_create_species)(void *ctx, bool plant_mode);
     bool (*biolab_copy_species)(void *ctx, bool plant_mode,
                                 int species_index);
+    /* Session 28 item 2: remaining _ProcBiologyLab buttons
+     * (8:0x3d4a switch): 0xc02 save set, 0xc03 delete all,
+     * 0xc04 load set, 0xc07 load one, 0xc08 save one,
+     * 0xc0b delete one.  MainLoop owns validity gates and
+     * the gMessagesOn confirm dialog (0x3f0) for delete/
+     * delete-all/load-set; the hook owns the world and any
+     * file dialog.  action is MainBioLabAction; returns
+     * true when the action ran (or its dialog opened). */
+    bool (*biolab_action)(void *ctx, int action, bool plant_mode,
+                          int species_index);
     void (*edited)(void *ctx);
     void *ctx;
 } MainLoopSpeciesLabHooks;
@@ -310,6 +320,14 @@ static inline void MainLoopSpeciesLabHooks_init(
     memset(self, 0, sizeof *self);
 }
 
+typedef enum {
+    MainBioLab_SaveSet = 0,   /* 0xc02 _SaveSpeciesSet */
+    MainBioLab_DeleteAll,     /* 0xc03 _DeleteAllSpecies */
+    MainBioLab_LoadSet,       /* 0xc04 _LoadSpeciesSet */
+    MainBioLab_LoadOne,       /* 0xc07 _LoadOneSpecies */
+    MainBioLab_SaveOne,       /* 0xc08 _SaveOneSpecies */
+    MainBioLab_DeleteOne      /* 0xc0b _DeleteASpecies */
+} MainBioLabAction;
 typedef struct {
     MainPanel active;
     /* Shared BioLab/SpeciesLab selection state (ui_panels). */
@@ -409,6 +427,9 @@ typedef struct {
     uint8_t genome_scratch_inner[58];
     bool genome_scratch_valid;
     bool genome_scratch_plant;
+    /* Session 28 item 3 (metamorphic): species the scratch was
+     * loaded from; commit must not land on a later selection. */
+    int genome_scratch_species;
     int genome_gauges[23]; /* pending 0..255 (plant read on OK) */
     /* Populate placement 0x12 land / 0x13 water / 0x18 anywhere. */
     int populate_placement;
@@ -489,12 +510,37 @@ typedef struct {
     WinHelpDocument help_doc;
     WinHelpView help_view;
     bool help_loaded;
+    /* Session 28 item 4: _DoHelpText (5:0x8f42) type-10 text
+     * popup, distinct from WinHelp HELP_CONTEXT.  Panel help
+     * buttons load a WINGALF type-10 record and show it in a
+     * small window until the mouse is released; the port
+     * previously sent those ids to WinHelp as context ids
+     * (wrong behaviour).  Text is resolved at draw time from
+     * the archive, like modal text. */
+    struct {
+        bool open;
+        int code; /* type-10 record id */
+        uint64_t shown;
+    } help_text;
     int timer_period_ms; /* 34 active / 340 inactive restart */
     bool app_active;     /* DGROUP 0x1fcc inactive flag */
     bool update_all_wind;
     uint64_t clock_ms;
     int64_t last_dawdle_tick;
     MainLoopStats stats;
+    /* Session 28 item 2 hold-repeat: last stepper press
+     * (populate count / physics arrows / SpeciesLab
+     * cyclers) re-fires while the button stays down.
+     * Timing (350 ms delay, 60 ms repeat) is reconstructed:
+     * the original polls _StillDown in _DoEvent for hold
+     * objects (flags25 kObjHold) with no recovered rate. */
+    struct {
+        bool armed;
+        UiEvent event;
+        uint64_t press_ms;
+        uint64_t next_ms;
+        uint64_t repeats;
+    } hold_repeat;
 } MainLoop;
 
 /* hooks may be NULL (all unset); copied by value otherwise.
@@ -783,6 +829,12 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
  * census proc, changed panel/selection state, or foregrounded
  * a census window. */
 bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev);
+/* Session 28 item 2 hold-repeat: call once per frame with
+ * the button state; re-fires the armed stepper press while
+ * held (350 ms initial delay, then every 60 ms).  Returns
+ * repeats fired this call.  Arming happens inside
+ * MainLoop_on_panel_event for stepper objects only. */
+int MainLoop_hold_repeat_tick(MainLoop *self, bool mouse_down);
 /* Session 18: rename text entry (0xd34) + drag-paint.
  * on_char returns true while rename owns the keyboard
  * (printable append, Backspace, Enter commit, Esc cancel).
@@ -836,7 +888,12 @@ typedef enum {
     /* Session 23 item 5: SpeciesLab pop<->proto confirm
      * 0x3f0 (_ProcSpeciesLab cases 0x17/0x18). */
     MainModalPending_SpeciesLabPopToProto,
-    MainModalPending_SpeciesLabProtoToPop
+    MainModalPending_SpeciesLabProtoToPop,
+    /* Session 28 item 2: BioLab delete/delete-all/load-set
+     * confirm (general dialog 0x3f0 when gMessagesOn). */
+    MainModalPending_BioLabDeleteOne,
+    MainModalPending_BioLabDeleteAll,
+    MainModalPending_BioLabLoadSet
 } MainModalPending;
 
 static inline bool MainLoop_modal_open(const MainLoop *self) {
@@ -916,6 +973,15 @@ void MainLoop_scroll_help(MainLoop *self, int delta_lines);
 void MainLoop_close_help(MainLoop *self);
 bool MainLoop_help_open(const MainLoop *self);
 bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb);
+/* Session 28 item 4: _DoHelpText type-10 popup (see help_text
+ * field).  show_help_text opens it; any key/click dismisses
+ * (original: until mouse release).  Draw resolves the record
+ * text from ctx's archive. */
+void MainLoop_show_help_text(MainLoop *self, int code);
+bool MainLoop_help_text_open(const MainLoop *self);
+bool MainLoop_dismiss_help_text(MainLoop *self);
+bool MainLoop_draw_help_text(MainLoop *self, Framebuffer *fb,
+                             DrawContext *ctx);
 bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
                            DrawContext *ctx);
 

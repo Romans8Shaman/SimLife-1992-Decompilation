@@ -339,6 +339,78 @@ bool World_prototype_to_population(World *self, bool is_animal,
 bool World_create_species(World *self, bool is_animal);
 bool World_copy_species(World *self, bool is_animal,
                         int16_t index);
+/* Session 28 item 2: remaining _ProcBiologyLab buttons.
+ * World_delete_species: _DeleteASpecies 4:0x4be8 -- dump
+ * DELE record, free the species' members
+ * (World_free_one_species), remove proto/record/inner,
+ * shift later species down and renumber proto+0x3e8,
+ * member species tags and the animal/plant cell layer
+ * species field (byte & 0x1f, values above the deleted
+ * index decrement [V tail loop]).  Returns members freed,
+ * or -1 on a bad index (no state change).
+ * World_delete_all_species: _ZapAllSpecies kind arm --
+ * delete every species of the kind, highest index first.
+ * Returns species deleted.
+ * World_save_species_bytes: _gSaveSpeciesFile (one, SPAL/
+ * SPPL) / _gSaveSpeciesSet (set, SLAS/SLPS) byte image:
+ * MacBinary header (type = chunk tag, creator SMLS,
+ * colour flag = world flag) + 22-byte chunk + records
+ * synced from live protos.  index < 0 saves the whole set.
+ * The original stamps chunk field8/timestamp from
+ * _GetDateTime; the port writes 0 (deterministic; loaders
+ * ignore both, zoo specimens carry field8 = 0).
+ * World_load_species_bytes: _gLoadSpeciesFile (append one
+ * created species from the first record) /
+ * _gLoadSpeciesSet (_ZapAllSpecies then create each record,
+ * at most 32).  replace_set selects the set form.  Kind
+ * comes from the chunk (chunk+18 bit0); a kind mismatch
+ * with is_animal is rejected before any state change.
+ * Returns species loaded, or -1 on parse/kind failure. */
+int32_t World_delete_species(World *self, bool is_animal,
+                             int16_t index);
+int World_delete_all_species(World *self, bool is_animal);
+bool World_save_species_bytes(World *self, bool is_animal,
+                              int16_t index, SlBytes *out);
+int World_load_species_bytes(World *self, bool is_animal,
+                             bool replace_set,
+                             const SlBytes *data);
+/* Session 28 item 4 (evidence sweep): WINGALF records the port
+ * never consumed.  World_load_gdefs: _LoadGDefs (5:0x085c)
+ * type-9 id 10001 payload -> state.gDefsWords (copy from +4,
+ * BE u32s at +26, BE u16s at +46; notes/gdata_gdefs.md).
+ * False (no state change) on a short/foreign payload.
+ * World_load_scenario: _gLoadScenarioResource (5:0x2ea6) +
+ * _loadResourceToSpecies/_loadSpeciesResource for scenario
+ * 0..7: type-30 physics/world params, type-31 species id
+ * lists, type-32/33 species genome records, type-160/161
+ * names ('_' -> ' ').  All records are validated before any
+ * mutation; then all species are deleted and recreated.
+ * The caller builds the world afterwards (_BuildAWorld in
+ * _g_SelectScenarioNumber).  Provider returns a borrowed
+ * payload span for (type,index) or false. */
+bool World_load_gdefs(World *self, SlConstByteSpan payload);
+typedef bool (*WorldWingalfProvider)(void *ctx, int type,
+                                     int index,
+                                     SlConstByteSpan *out);
+bool World_load_scenario(World *self, int scenario,
+                         WorldWingalfProvider provider,
+                         void *provider_ctx);
+/* Session 28 item 2: Gene Pool allele data.  Counts are the
+ * lifted discrete gene pool (_GetSingleDiscreteSpeciesGenePool
+ * 3:0x6a12 via daily_discrete_gene_pool) of the selected
+ * species for discrete gene dgene_sel (gDgeneSelAnimal/
+ * Plant, 1..9 animal / 1..6 plant); counts[0..5] are the
+ * six bar buckets _DrawAlleleGraph 10:0xa06e draws
+ * (objects 0x163c..0x1641), total is the sum over all 64
+ * buckets (the pred/prey-bin total the original uses for
+ * genes 6/7), present[i] marks the proto itself carrying
+ * allele i (the _DrawAlleleGraph local_30 computation, same
+ * bucket mapping applied to the proto/inner).  False (zeroed
+ * outputs) on a bad species/gene. */
+bool World_genepool_alleles(World *self, bool is_animal,
+                            int16_t index, int dgene_sel,
+                            uint32_t counts[6],
+                            uint32_t *total, bool present[6]);
 /* FNV-1a 64 over a defined field list (world.c) + all layer,
  * species-record and member-record bytes; includes RNG state.
  * grid_checksum covers layers only. */
