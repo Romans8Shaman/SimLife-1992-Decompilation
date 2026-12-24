@@ -3947,13 +3947,1237 @@ int World_kill_species(World *self, bool is_animal, int species,
     DailyIoOwner_free(&owner);
     return killed;
 }
-/* Build World: size code + gauge fields already written to
- * SimState by the dialog; scramble extinct species into the
- * world (full terrain regeneration is unlifted). */
+/* ---- Session 29 item 4: Build World (_BuildAWorld chain) ----
+ * Lifted from the decompilation/disassembly (Ghidra work/ local,
+ * SYM names); see notes/session29_item4_build_world.md for the
+ * evidence map, formula table and documented deviations.
+ *
+ * World_build_world is the user-visible Build World OK path:
+ * _ShowWorldDesignDLOG's tail (wipe population when
+ * gThingsToCreate == 5, alloc/resize on size change) followed by
+ * _BuildAWorld (3:0xacf6).  The original _BuildAWorld alone
+ * wipes only when gDataWordBe == 2; the dialog wipes
+ * unconditionally for things == 5 before calling it, so the net
+ * user-visible behaviour is the wipe implemented here.  The old
+ * scramble-on-build reconstruction is removed (_ScrambleExtinct-
+ * Species is a _Dawdle call, not a Build call).
+ *
+ * Buffer model mirrors the original globals: pres (gPresPtr),
+ * next (gNextPtr scratch, cellHi2) and lo (cellLo) are pointers
+ * into {pres layer, scratch, lo layer} and are swapped exactly
+ * where the original swaps them (mountain/water/climate
+ * smoothing), because stale-buffer contents and final buffer
+ * identity are observable in the result.  At the end the pres
+ * and lo contents are copied back into their layers (the
+ * original renormalises cellHi1/cellHi2 identities instead).
+ */
+typedef struct BuildCtx {
+    World *w;
+    SimState *s;
+    int cols, rows, cols_exp, n;
+    uint8_t *pres, *next, *lo;
+    SlBytes scratch; /* cellHi2 */
+    int16_t branch[800][2];
+    int next_branch;
+    int remember;
+    int16_t river[800][2];
+    int next_river;
+    struct { int next; int32_t x, y; } pool[512];
+    int next_free_point;
+} BuildCtx;
+
+static int16_t build_qrandom(BuildCtx *c) {
+    return SimRng_q_random(&c->w->rng);
+}
+static int32_t build_qrand(BuildCtx *c, int16_t n) {
+    return SimRng_q_rand(&c->w->rng, n);
+}
+static void build_swap(uint8_t **a, uint8_t **b) {
+    uint8_t *t = *a; *a = *b; *b = t;
+}
+static bool build_size_dims(int code, int *cols, int *rows,
+                            int *exp) {
+    switch (code) {
+        case 0:    *cols = 64;  *rows = 32;  *exp = 6; return true;
+        case 1:    *cols = 128; *rows = 64;  *exp = 7; return true;
+        case 4:    *cols = 256; *rows = 128; *exp = 8; return true;
+        case 0x10: *cols = 512; *rows = 256; *exp = 9; return true;
+        default: return false;
+    }
+}
+
+/* _ClearMostAllStats (3:0x4ee6): krill stats, per-proto stat
+ * blocks, census buffers when gAllStatsOn. */
+static void build_clear_most_all_stats(World *w) {
+    static const struct { int off, len; } kBlocks[] = {
+        {0x188, 100}, {0x1ec, 100}, {0x250, 100}, {0x2b4, 100},
+        {0x318, 100}, {0x37c, 100}, {0xc6, 0x80}, {0x4e, 0x78}};
+    memset(w->state.gKrillPredStats, 0,
+           sizeof w->state.gKrillPredStats);
+    if (w->has_bio)
+        memset(w->bio.gKrillPredStats, 0,
+               sizeof w->bio.gKrillPredStats);
+    for (int kind = 0; kind < 2; ++kind) {
+        Proto1012Vec *protos = kind ? &w->leaf_protos
+                                    : &w->zoo_protos;
+        size_t i, b;
+        for (i = 0; i < protos->size && i < 32; ++i) {
+            uint8_t *proto = protos->data[i].bytes;
+            proto[0x3e0] = 0;
+            proto[0x3e1] = 0;
+            proto[0x146] = 0;
+            proto[0x147] = 0;
+            for (b = 0; b < sizeof kBlocks / sizeof kBlocks[0]; ++b)
+                memset(proto + kBlocks[b].off, 0,
+                       (size_t)kBlocks[b].len);
+            if (w->state.gAllStatsOn != 0) {
+                CensusStatsBuffer *buf = kind
+                    ? w->census_buffers.leaf[i]
+                    : w->census_buffers.zoo[i];
+                if (buf) memset(buf, 0, sizeof *buf);
+            }
+        }
+    }
+}
+
+/* _WipeOutPop/_FreeAllSpecies: kill every member, retain
+ * species protos/records/counts. */
+static void build_wipe_population(World *w) {
+    if (w->state.gWorldPopulation == 0 &&
+        w->state.gPlantPopulation == 0 &&
+        w->state.gAnimalPopulation == 0)
+        return;
+    const int16_t saved_extinction = w->state.gShowExtinction;
+    w->state.gShowExtinction = 0;
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, w);
+    for (int kind = 0; kind < 2; ++kind) {
+        const bool is_animal = kind == 0;
+        Proto1012Vec *protos = is_animal ? &w->zoo_protos
+                                         : &w->leaf_protos;
+        size_t i;
+        for (i = 0; i < protos->size && i < 32; ++i)
+            (void)owner_free_one_species_impl(
+                &owner, is_animal, (int16_t)i,
+                protos->data[i].bytes);
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    w->state.gShowExtinction = saved_extinction;
+    w->state.gHiliteOrgot = 0;
+}
+
+/* _gInitAllAMapCells (3:0x2300) on the live layers. */
+static void build_init_all_cells(World *w) {
+    const int32_t n = World_num_cells(w);
+    if (n <= 0) return;
+    memset(World_layer(w, kCellHi1)->data, 8, (size_t)n);
+    memset(World_layer(w, kCellLo)->data, 4, (size_t)n);
+    memset(World_layer(w, kPlantCell)->data, 0, (size_t)n);
+    memset(World_layer(w, kAnimalCell)->data, 0, (size_t)n);
+    memset(World_layer(w, kTrailCell)->data, 0, (size_t)n);
+}
+
+/* _DrawALine (3:0xa480), mode 1 = mountain altitude walk on
+ * pres, mode 2 = water bits on cellLo.  Endpoint not drawn.
+ * The original has no bounds checks; out-of-bounds writes are
+ * skipped here (mode-1 RNG still consumed) -- unreachable for
+ * fractal endpoints inside the map, documented deviation. */
+static void build_draw_a_line(BuildCtx *c, int32_t x1, int32_t y1,
+                              int32_t x2, int32_t y2, int mode) {
+    if (x2 < x1) {
+        int32_t t = x1; x1 = x2; x2 = t;
+        t = y1; y1 = y2; y2 = t;
+    }
+    const int32_t dx = x2 - x1; /* >= 0 after swap */
+    const int32_t dy_signed = y2 - y1;
+    const int32_t dy = dy_signed < 0 ? -dy_signed : dy_signed;
+    const int32_t sign_y = dy_signed < 0 ? -1 : 1;
+    if (dx < dy) {
+        const int32_t step = (int32_t)(((int64_t)dx << 16) / dy);
+        int32_t x_fixed = x1 << 16;
+        int32_t y = y1;
+        int32_t i;
+        for (i = 0; i < (dy & 0xffff); ++i) {
+            const int32_t x = x_fixed >> 16;
+            if (mode == 1) {
+                const int roll = build_qrandom(c) & 0xf;
+                if (roll < c->s->gMountLowBound) {
+                    if (c->s->gLastAlt != 8) c->s->gLastAlt -= 8;
+                } else if (roll > c->s->gMountHighBound &&
+                           c->s->gLastAlt != 0x78) {
+                    c->s->gLastAlt += 8;
+                }
+                if (x >= 0 && x < c->cols && y >= 0 && y < c->rows) {
+                    uint8_t *cell = &c->pres[y * c->cols + x];
+                    *cell = (uint8_t)((*cell & 0x87) |
+                                      (c->s->gLastAlt & 0x78));
+                }
+            } else if (mode == 2) {
+                if (x >= 0 && x < c->cols && y >= 0 && y < c->rows)
+                    c->lo[y * c->cols + x] |= 0xc0;
+            }
+            y += sign_y;
+            x_fixed += step; /* sign_x is +1 after the swap */
+        }
+    } else {
+        const int32_t denom = dx == 0 ? 1 : dx;
+        const int32_t step = (int32_t)(((int64_t)dy << 16) / denom);
+        int32_t y_fixed = y1 << 16;
+        int32_t x = x1;
+        int32_t i;
+        for (i = 0; i < (denom & 0xffff); ++i) {
+            const int32_t y = y_fixed >> 16;
+            if (mode == 1) {
+                const int roll = build_qrandom(c) & 0xf;
+                if (roll < c->s->gMountLowBound) {
+                    if (c->s->gLastAlt != 8) c->s->gLastAlt -= 8;
+                } else if (roll > c->s->gMountHighBound &&
+                           c->s->gLastAlt != 0x78) {
+                    c->s->gLastAlt += 8;
+                }
+                if (x >= 0 && x < c->cols && y >= 0 && y < c->rows) {
+                    uint8_t *cell = &c->pres[y * c->cols + x];
+                    *cell = (uint8_t)((*cell & 0x87) |
+                                      (c->s->gLastAlt & 0x78));
+                }
+            } else if (mode == 2) {
+                if (x >= 0 && x < c->cols && y >= 0 && y < c->rows)
+                    c->lo[y * c->cols + x] |= 0xc0;
+            }
+            x += 1;
+            y_fixed += sign_y * step;
+        }
+    }
+}
+
+/* _FractALine (3:0x9c70): insert a perturbed midpoint node
+ * after pool[node].  Endpoint swap/clamp logic is the
+ * original's, not a plain clamp. */
+static void build_fract_a_line(BuildCtx *c, int node,
+                               int mask_exp_x, int mask_exp_y) {
+    const int32_t sx = c->pool[node].x, sy = c->pool[node].y;
+    const int nxt = c->pool[node].next;
+    int32_t ex = c->pool[nxt].x, ey = c->pool[nxt].y;
+    int32_t dx = ex - sx, dy = ey - sy;
+    const int sign_x = dx < 0 ? -1 : 1;
+    const int sign_y = dy < 0 ? -1 : 1;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    int32_t mx, my;
+    if (dx < 2) {
+        mx = sx; my = sy;
+    } else {
+        int32_t along;
+        int guard = 0;
+        do {
+            const int r = build_qrandom(c) & 0xff;
+            along = (dx * r) / 256;
+            if (++guard > 100000) break; /* safety, unreachable */
+            if (along >= dx / 4 && along <= (dx * 3) / 4) {
+                mx = sx + sign_x * along;
+                my = sy + sign_y * ((dy * r) / 256);
+                goto have_mid;
+            }
+        } while (1);
+        mx = sx + sign_x * along;
+        my = sy;
+    have_mid:
+        /* Perturb x: the sign draw is consumed but ignored by
+         * the original (dead zero branch); offset is added
+         * unless that would reach cols-1, else subtracted. */
+        if (mx >= 2 && mx < c->cols - 1) (void)build_qrandom(c);
+        {
+            const int32_t off = build_qrandom(c) &
+                                ((1 << mask_exp_x) - 1);
+            if (mx + off < c->cols - 1) mx += off; else mx -= off;
+        }
+        if (my >= 2 && my < c->rows - 1) (void)build_qrandom(c);
+        {
+            const int32_t off = build_qrandom(c) &
+                                ((1 << mask_exp_y) - 1);
+            if (my + off < c->rows - 1) my += off; else my -= off;
+        }
+        /* Clamp into the segment, swapping overshoot into the
+         * endpoint node exactly as the original does. */
+        int32_t new_sx = sx, new_sy = sy;
+        if (sign_x == 1) {
+            if (mx > ex) { int32_t t = ex; ex = mx; mx = t; }
+            if (mx < sx) { new_sx = mx; mx = sx; }
+        } else {
+            if (mx < ex) { int32_t t = ex; ex = mx; mx = t; }
+            if (mx > sx) { new_sx = mx; mx = sx; }
+        }
+        if (sign_y == 1) {
+            if (my > ey) { int32_t t = ey; ey = my; my = t; }
+            if (my < sy) { new_sy = my; my = sy; }
+        } else {
+            if (my < ey) { int32_t t = ey; ey = my; my = t; }
+            if (my > sy) { new_sy = my; my = sy; }
+        }
+        c->pool[node].x = new_sx;
+        c->pool[node].y = new_sy;
+        c->pool[nxt].x = ex;
+        c->pool[nxt].y = ey;
+    }
+    if (c->next_free_point < 512) {
+        const int slot = c->next_free_point++;
+        c->pool[slot].x = mx;
+        c->pool[slot].y = my;
+        c->pool[slot].next = nxt;
+        c->pool[node].next = slot;
+    }
+}
+
+static void build_record_point(BuildCtx *c, bool river,
+                               int32_t x, int32_t y) {
+    int16_t (*list)[2] = river ? c->river : c->branch;
+    int *count = river ? &c->next_river : &c->next_branch;
+    if (*count < 799) {
+        list[*count][0] = (int16_t)x;
+        list[*count][1] = (int16_t)y;
+        ++*count;
+    } else {
+        /* _QRand(800) can return 800 in the original (writes
+         * past the list); clamped to the last slot here. */
+        int32_t idx = build_qrand(c, 800);
+        if (idx > 799) idx = 799;
+        list[idx][0] = (int16_t)x;
+        list[idx][1] = (int16_t)y;
+    }
+}
+
+/* _DrawRidge (3:0x970c): fractal ridge from (*x,*y), length
+ * len, mode 1 records branch (when gRemember) and river
+ * points at segment ends. */
+static void build_draw_ridge(BuildCtx *c, int32_t *x, int32_t *y,
+                             int32_t len, int mode) {
+    if (len < 20) return;
+    int32_t end_x = 0, end_y = 0;
+    for (int axis = 0; axis < 2; ++axis) {
+        const int32_t start = axis ? *y : *x;
+        const int32_t bound = axis ? c->rows : c->cols;
+        int sign = build_qrandom(c) < 0 ? -1 : 1;
+        bool accepted = false;
+        int guard = 0;
+        while (!accepted) {
+            const int r = build_qrandom(c) & 0xff;
+            const int32_t mag = len / 4 +
+                (int32_t)(((int64_t)(len * 3 / 4) * r) >> 8);
+            int32_t end = start + sign * mag;
+            if (end >= 11 && end < bound - 10) {
+                accepted = true;
+            } else {
+                sign = -sign;
+                end = start + sign * mag;
+                if (end > 10 && end < bound - 10)
+                    accepted = true;
+            }
+            if (axis) end_y = end; else end_x = end;
+            if (++guard > 100000) { /* safety, unreachable */
+                int32_t end = axis ? end_y : end_x;
+                if (end < 11) end = 11;
+                if (end > bound - 11) end = bound - 11;
+                if (axis) end_y = end; else end_x = end;
+                break;
+            }
+        }
+    }
+    c->pool[0].x = *x; c->pool[0].y = *y; c->pool[0].next = 1;
+    c->pool[1].x = end_x; c->pool[1].y = end_y;
+    c->pool[1].next = -1;
+    c->next_free_point = 2;
+    int depth, mask_exp;
+    switch (c->s->gWorldSize) {
+        case 0x10: depth = mode == 1 ? 5 : 6; mask_exp = 3; break;
+        case 0:    depth = mode == 1 ? 2 : 4; mask_exp = 2; break;
+        case 4:    depth = mode == 1 ? 4 : 6; mask_exp = 2; break;
+        case 1:
+        default:   depth = mode == 1 ? 3 : 5; mask_exp = 2; break;
+    }
+    for (int level = 1; level <= depth; ++level) {
+        for (int i = 1; i < (1 << level); i += 2) {
+            int node = 0;
+            for (int k = 1; k < i && c->pool[node].next >= 0; ++k)
+                node = c->pool[node].next;
+            build_fract_a_line(c, node, mask_exp, mask_exp);
+        }
+    }
+    for (int node = 0; c->pool[node].next >= 0;
+         node = c->pool[node].next) {
+        const int nxt = c->pool[node].next;
+        build_draw_a_line(c, c->pool[node].x, c->pool[node].y,
+                          c->pool[nxt].x, c->pool[nxt].y, mode);
+        if (c->remember == 1)
+            build_record_point(c, false, c->pool[nxt].x,
+                               c->pool[nxt].y);
+        if (mode == 1)
+            build_record_point(c, true, c->pool[nxt].x,
+                               c->pool[nxt].y);
+    }
+    c->next_free_point = 0;
+}
+
+/* _BuildRange (3:0x9614). */
+static void build_range(BuildCtx *c, int32_t x, int32_t y,
+                        int32_t len1, int32_t len2,
+                        int count1, int count2) {
+    c->branch[0][0] = (int16_t)x;
+    c->branch[0][1] = (int16_t)y;
+    c->next_branch = 1;
+    c->remember = 1;
+    for (int i = 0; i < count1; ++i) {
+        build_draw_ridge(c, &x, &y, len1, 1);
+        /* _QRand(count) can return count: reads the next
+         * (zeroed) slot, as in the original. */
+        int32_t idx = build_qrand(c, (int16_t)c->next_branch);
+        if (idx > 799) idx = 799;
+        x = c->branch[idx][0];
+        y = c->branch[idx][1];
+    }
+    c->remember = 0;
+    for (int i = 0; i < count2; ++i) {
+        build_draw_ridge(c, &x, &y, len2, 1);
+        int32_t idx = build_qrand(c, (int16_t)c->next_branch);
+        if (idx > 799) idx = 799;
+        x = c->branch[idx][0];
+        y = c->branch[idx][1];
+    }
+}
+
+/* _SmoothTheMountains(8) (3:0xa91a): 20 double-buffered
+ * passes; same logic as daily.c smooth_the_mountains but on
+ * the build pres/next pointers so buffer identity is exact. */
+static void build_smooth_mountains(BuildCtx *c) {
+    for (int pass = 0; pass < 20; ++pass) {
+        for (int cell = 0; cell < c->n; ++cell) {
+            const uint8_t pres = c->pres[cell];
+            if ((pres & 0x78) != 8) {
+                c->next[cell] = pres;
+                continue;
+            }
+            const int x = cell % c->cols, y = cell / c->cols;
+            int level = 8;
+            static const int kDx[4] = {0, 0, -1, 1};
+            static const int kDy[4] = {-1, 1, 0, 0};
+            for (int k = 0; k < 4; ++k) {
+                const int nx = x + kDx[k], ny = y + kDy[k];
+                if (nx < 0 || nx >= c->cols || ny < 0 ||
+                    ny >= c->rows)
+                    continue;
+                const int n = c->pres[ny * c->cols + nx] & 0x78;
+                if (n > level) level = n;
+            }
+            if (level <= 8) {
+                c->next[cell] = pres;
+                continue;
+            }
+            const int roll = build_qrandom(c) & 0xf;
+            int new_level;
+            if (roll == 0) {
+                if (level > 0x77) {
+                    c->next[cell] = pres;
+                    continue;
+                }
+                new_level = level + 8;
+            } else if (roll > 0xd) {
+                c->next[cell] = pres;
+                continue;
+            } else if (roll > 7 && level > 0x10) {
+                new_level = level - 0x10;
+            } else {
+                new_level = level - 8;
+            }
+            c->next[cell] =
+                (uint8_t)((pres & 0x87) | new_level);
+            c->lo[cell] = (uint8_t)((c->lo[cell] | 4) & 0x3f);
+        }
+        build_swap(&c->pres, &c->next);
+    }
+}
+
+static void build_dir_delta(int dir, int *dx, int *dy) {
+    switch (dir) {
+        case 1:    *dx = -1; *dy = -1; break;
+        case 2:    *dx = 0;  *dy = -1; break;
+        case 4:    *dx = 1;  *dy = -1; break;
+        case 8:    *dx = 1;  *dy = 0;  break;
+        case 0x10: *dx = 1;  *dy = 1;  break;
+        case 0x20: *dx = 0;  *dy = 1;  break;
+        case 0x40: *dx = -1; *dy = 1;  break;
+        case 0x80: *dx = -1; *dy = 0;  break;
+        default:   *dx = 0;  *dy = 0;  break;
+    }
+}
+static int build_random_dir(BuildCtx *c) {
+    return 1 << (build_qrandom(c) & 7);
+}
+static int build_pick_dir(BuildCtx *c, int mask) {
+    int guard = 0;
+    for (;;) {
+        const int dir = build_random_dir(c);
+        if (mask & dir) return dir;
+        if (++guard > 100000) return dir; /* safety */
+    }
+}
+
+/* _DrawRiver (3:0xbb9e).  forbidden is the direction bit the
+ * river may not take (cleared after leaving the map on flat
+ * ground).  bVar1 (left-map flag) persists across steps. */
+static void build_draw_river(BuildCtx *c, int32_t x, int32_t y,
+                             int32_t length, int forbidden) {
+    int local_dir = build_random_dir(c);
+    bool left_map = false;
+    int32_t count = 0;
+    if (length <= 0) return;
+    while (x >= 0 && x < c->cols && y >= 0 && y < c->rows) {
+        const int cell = (int)(y * c->cols + x);
+        c->lo[cell] |= 0xc0;
+        const int alt = c->pres[cell] & 0x78;
+        if (alt != 8) {
+            static const struct { int bit, dx, dy; } kNb[8] = {
+                {2, 0, -1}, {1, -1, -1}, {4, 1, -1},
+                {0x20, 0, 1}, {0x40, -1, 1}, {0x10, 1, 1},
+                {0x80, -1, 0}, {8, 1, 0}};
+            int lower_one = 0, lower_any = 0, same_hi = 0;
+            for (int k = 0; k < 8; ++k) {
+                const int nx = (int)x + kNb[k].dx;
+                const int ny = (int)y + kNb[k].dy;
+                if (nx < 0 || nx >= c->cols || ny < 0 ||
+                    ny >= c->rows)
+                    continue;
+                const int ncell = ny * c->cols + nx;
+                if (c->lo[ncell] & 0x80) continue; /* hasWater */
+                const int nalt = c->pres[ncell] & 0x78;
+                /* West bit sign-extends to 0xff80 in the
+                 * original masks; only low bits are tested. */
+                const int bit = kNb[k].bit == 0x80 ? 0xff80
+                                                   : kNb[k].bit;
+                if (nalt < alt) lower_any |= bit;
+                if (nalt == alt) same_hi |= bit;
+                if (nalt == alt - 8) lower_one |= bit;
+            }
+            const int roll = build_qrandom(c) & 0xf;
+            int dir;
+            if (roll < c->s->gRiverDownHillThresh && lower_one)
+                dir = build_pick_dir(c, lower_one);
+            else if (roll < c->s->gRiverDownHillThresh &&
+                     lower_any)
+                dir = build_pick_dir(c, lower_any);
+            else if (same_hi == 0)
+                dir = build_random_dir(c);
+            else
+                dir = build_pick_dir(c, same_hi);
+            if (dir != forbidden) {
+                int dx, dy;
+                build_dir_delta(dir, &dx, &dy);
+                x += dx; y += dy;
+            }
+            if (x < 0) x = 1;
+            else if (y < 0) y = 1;
+            else if (x > c->cols - 1) x = c->cols - 2;
+            else if (y > c->rows - 1) y = c->rows - 2;
+            if (x >= 0 && x < c->cols && y >= 0 && y < c->rows &&
+                (c->lo[y * c->cols + x] & 0x80)) {
+                dir = build_random_dir(c);
+                if (dir != forbidden) {
+                    int dx, dy;
+                    build_dir_delta(dir, &dx, &dy);
+                    x += dx; y += dy;
+                }
+            }
+        } else {
+            bool found = false;
+            int inner = 0;
+            do {
+                if (inner == 20) found = true;
+                if (local_dir != forbidden) {
+                    int dx, dy;
+                    build_dir_delta(local_dir, &dx, &dy);
+                    x += dx; y += dy;
+                }
+                if (x < 0 || y < 0 || x >= c->cols ||
+                    y >= c->rows) {
+                    forbidden = 0;
+                    left_map = true;
+                    local_dir = build_random_dir(c);
+                } else if ((c->pres[y * c->cols + x] & 0x78) ==
+                               8 &&
+                           !(c->lo[y * c->cols + x] & 0x80)) {
+                    found = true;
+                }
+                if (left_map ||
+                    (build_qrandom(c) & 0xf) < 13)
+                    local_dir = build_random_dir(c);
+                ++inner;
+            } while (!found);
+        }
+        if (++count >= length) return;
+    }
+}
+
+/* _SmoothTheWater (3:0xc66c): in-place cellLo passes, pres/
+ * next swapped each pass (altitude test alternates buffers). */
+static void build_smooth_water(BuildCtx *c) {
+    int passes;
+    if (c->s->gMakeLakes == 0) {
+        passes = 2;
+    } else if (c->s->gWaterPct == 0x40) {
+        for (int cell = 0; cell < c->n; ++cell)
+            if ((c->pres[cell] & 0x78) == 8)
+                c->lo[cell] |= 0xc0;
+        passes = 1;
+    } else {
+        passes = (((uint16_t)c->s->gWaterPct & 0x1ff8) >> 3) + 2;
+    }
+    for (int pass = 0; pass < passes; ++pass) {
+        for (int y = 0; y < c->rows; ++y) {
+            for (int x = 0; x < c->cols; ++x) {
+                const int cell = y * c->cols + x;
+                int total = 0, cardinal = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const int nx = x + dx, ny = y + dy;
+                        if (nx < 0 || nx >= c->cols || ny < 0 ||
+                            ny >= c->rows)
+                            continue;
+                        if (c->lo[ny * c->cols + nx] & 0x80) {
+                            ++total;
+                            if (dx == 0 || dy == 0) ++cardinal;
+                        }
+                    }
+                }
+                if (total < 2) {
+                    c->lo[cell] &= 0xbf;
+                } else if (total > 6 || cardinal == 4) {
+                    c->lo[cell] |= 0xc0;
+                } else if ((c->pres[cell] & 0x78) == 8 &&
+                           total >= 3 && total <= 6) {
+                    if ((build_qrandom(c) & 0xf) < 11 &&
+                        pass < passes - 1)
+                        c->lo[cell] |= 0xc0;
+                }
+            }
+        }
+        build_swap(&c->pres, &c->next);
+    }
+}
+
+/* _PlaceRandomArtifacts (3:0xcb12): four QRandom draws per
+ * unoccupied cell, later successes overwrite earlier ones. */
+static void build_place_artifacts(BuildCtx *c) {
+    const uint8_t *plant =
+        World_layer(c->w, kPlantCell)->data;
+    const uint8_t *animal =
+        World_layer(c->w, kAnimalCell)->data;
+    for (int cell = 0; cell < c->n; ++cell) {
+        if ((animal[cell] & 0x80) || (plant[cell] & 0x80))
+            continue;
+        if ((build_qrandom(c) & 0xfff) <
+            (uint16_t)c->s->gToxinsPct)
+            c->pres[cell] =
+                (uint8_t)((c->pres[cell] & 0xf8) | 4);
+        if ((build_qrandom(c) & 0xfff) <
+            (uint16_t)c->s->gMutagensPct)
+            c->pres[cell] =
+                (uint8_t)((c->pres[cell] & 0xf8) | 3);
+        if ((build_qrandom(c) & 0xfff) <
+            (uint16_t)c->s->gFoodPct)
+            c->pres[cell] =
+                (uint8_t)((c->pres[cell] & 0xf8) | 2);
+        if ((build_qrandom(c) & 0x3ff) <
+                (uint16_t)c->s->gWallsPct &&
+            !(c->lo[cell] & 0x80))
+            c->pres[cell] =
+                (uint8_t)((c->pres[cell] & 0xf8) | 1);
+    }
+}
+
+/* Climate smoothing shared by _SmoothTheMoisture (even/even)
+ * and the inlined temperature (odd/even) / soil (even/odd)
+ * variants: same-parity neighbours at +-2, bias 16/8, window
+ * shrinks by 2 per pass, lo/next swapped each pass. */
+static void build_smooth_climate(BuildCtx *c, int x_parity,
+                                 int y_parity) {
+    const int passes = c->s->gClimateSmoothSteps;
+    for (int pass = 0; pass < passes; ++pass) {
+        const int offset = pass * 2;
+        const int bias = (pass & 1) == 0 ? 16 : 8;
+        for (int y = offset + 2 + y_parity;
+             y < c->rows - 1 - offset; y += 2) {
+            for (int x = offset + 2 + x_parity;
+                 x < c->cols - 1 - offset; x += 2) {
+                const int cell = y * c->cols + x;
+                int sum = (c->lo[cell - 2 * c->cols] & 0x38) +
+                          (c->lo[cell - 2] & 0x38);
+                if (cell + 2 < c->n)
+                    sum += c->lo[cell + 2] & 0x38;
+                if (cell + 2 * c->cols < c->n)
+                    sum += c->lo[cell + 2 * c->cols] & 0x38;
+                int value = (sum + bias) >> 2;
+                if (value > 0x38) value = 0x38;
+                c->next[cell] = (uint8_t)(
+                    (c->lo[cell] & 0xc7) | (value & 0x38));
+            }
+        }
+        build_swap(&c->lo, &c->next);
+    }
+}
+
+static int32_t build_clamp_value(int32_t v, int32_t maxv) {
+    if (v > maxv) return maxv;
+    if (v < 0) return 0;
+    return v;
+}
+
+/* _CreateMoistureZones (3:0xccc0): row random walk, altitude
+ * delta and water terms, moisture bits on even/even cells.
+ * The row-start value is NOT updated from the row's end. */
+static void build_create_moisture(BuildCtx *c) {
+    const int32_t maxv = 15 * c->cols;
+    const int32_t step = c->cols / 4;
+    const int humid = c->s->gHumidPct;
+    const int32_t base = (8 - (humid * 16) / 64) * c->cols;
+    const int factor = 15 - (build_qrandom(c) & 2);
+    int32_t value = factor * c->cols - base;
+    const int32_t decay = (humid * -48) / 64 + 0x30;
+    int prev_alt = 8, prev_delta = 0;
+    for (int y = 0; y < c->rows; y += 2) {
+        const int roll = build_qrandom(c) & 3;
+        if (roll == 0) value -= step;
+        else if (roll == 3) value += step;
+        value = build_clamp_value(value, maxv);
+        int32_t cur = value;
+        for (int x = 0; x < c->cols; x += 2) {
+            const int cell = y * c->cols + x;
+            const int alt = c->pres[cell] & 0x78;
+            const int delta = alt - prev_alt;
+            if (prev_delta <= 0 && delta > 0)
+                cur += c->cols;
+            else if (prev_delta >= 0 && delta < 0)
+                cur += (c->cols * 12) / -10;
+            if (c->lo[cell] & 0x40) cur += c->cols;
+            cur -= decay;
+            cur = build_clamp_value(cur, maxv);
+            c->lo[cell] = (uint8_t)(
+                (c->lo[cell] & 0xc7) |
+                (((cur >> c->cols_exp) & 0xe) << 2));
+            prev_alt = alt;
+            prev_delta = delta;
+        }
+    }
+    build_smooth_climate(c, 0, 0);
+}
+
+/* _CreateTemperatureZones: temperature bits on odd/even. */
+static void build_create_temperature(BuildCtx *c) {
+    const int32_t maxv = 15 * c->cols;
+    const int32_t step = c->cols / 4;
+    const int temp = c->s->gTempPct;
+    const int base_level = 8 - (temp * 16) / 64;
+    int factor;
+    if ((build_qrandom(c) & 1) == 0)
+        factor = (build_qrandom(c) & 2) + 8;
+    else
+        factor = 8 - (build_qrandom(c) & 2);
+    int32_t value = (factor - base_level) * c->cols;
+    const int32_t add = (temp * 32) / 64 + 0x10;
+    int prev_alt = 8;
+    for (int y = 0; y < c->rows; y += 2) {
+        const int roll = build_qrandom(c) & 3;
+        if (roll == 0) value -= step;
+        else if (roll == 3) value += step;
+        value = build_clamp_value(value, maxv);
+        int32_t cur = value;
+        for (int x = 1; x < c->cols; x += 2) {
+            const int cell = y * c->cols + x;
+            const int alt = c->pres[cell] & 0x78;
+            const int delta = alt - prev_alt;
+            if (delta < 0) {
+                cur += c->cols;
+            } else if (delta == 0) {
+                if ((c->lo[cell] & 0x40) &&
+                    cur >= 7 * c->cols)
+                    cur -= c->cols / 2;
+                else
+                    cur += add;
+            } else {
+                cur -= c->cols;
+            }
+            cur = build_clamp_value(cur, maxv);
+            c->lo[cell] = (uint8_t)(
+                (c->lo[cell] & 0xc7) |
+                (((cur >> c->cols_exp) & 0xe) << 2));
+            prev_alt = alt;
+        }
+    }
+    build_smooth_climate(c, 1, 0);
+}
+
+static int build_temp_penalty(int bits) {
+    switch ((bits & 0x38) >> 2) {
+        case 0: case 0xe: return 3;
+        case 2: case 0xc: return 2;
+        case 4: case 10: return 1;
+        default: return 0;
+    }
+}
+
+/* _CreateSoilDepth: soil bits on even/odd, ORed (not
+ * cleared first), then smoothed. */
+static void build_create_soil(BuildCtx *c) {
+    for (int x = 0; x < c->cols; x += 2) {
+        for (int y = 1; y < c->rows; y += 2) {
+            const int cell = y * c->cols + x;
+            const bool dry =
+                !(c->lo[cell] & 0x40) &&
+                (x + 1 >= c->cols ||
+                 !(c->lo[cell + 1] & 0x40)) &&
+                !(c->lo[cell - c->cols] & 0x40) &&
+                (x + 1 >= c->cols ||
+                 !(c->lo[cell - c->cols + 1] & 0x40));
+            if (dry) {
+                int v = ((c->lo[cell - c->cols] & 0x38) >> 3) -
+                        build_temp_penalty(
+                            x + 1 < c->cols
+                                ? c->lo[cell - c->cols + 1]
+                                : 0);
+                if (v < 1) v = 0;
+                const int alt_pen = (c->pres[cell] & 0x60) >> 5;
+                v = v - alt_pen < 1 ? 0 : v - alt_pen;
+                c->lo[cell] |= (uint8_t)(v << 3);
+            } else {
+                c->lo[cell] |= 0x38;
+            }
+        }
+    }
+    build_smooth_climate(c, 0, 1);
+}
+
+/* _CreateFilterFood: filter-food bits on odd/odd, ORed. */
+static void build_create_filter_food(BuildCtx *c) {
+    for (int x = 1; x < c->cols; x += 2) {
+        for (int y = 1; y < c->rows; y += 2) {
+            const int cell = y * c->cols + x;
+            int v = ((c->lo[cell - c->cols - 1] & 0x38) >> 3) -
+                    ((c->lo[cell] & 0x40) ? 1 : 2);
+            v -= build_temp_penalty(c->lo[cell - c->cols]);
+            if (v < 1) v = 0;
+            if (v > 7) v = 7;
+            c->lo[cell] |= (uint8_t)(v << 3);
+        }
+    }
+}
+
+void World_pre_populate(World *self, int animal_groups,
+                        int plant_groups) {
+    if (!self || World_num_cells(self) <= 0) return;
+    SimState *s = &self->state;
+    s->gWorldBuildPhase = 8;
+    s->gPopulateGrouping = 9;
+    record_history(&self->bio, s, self->has_bio, 0xff, 0xff,
+                   0x2d, NULL);
+    int size_index;
+    switch (s->gWorldSize) {
+        case 0: size_index = 0; break;
+        case 4: size_index = 2; break;
+        case 0x10: size_index = 3; break;
+        case 1:
+        default: size_index = 1; break;
+    }
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    bool aborted = false;
+    if (plant_groups != 0) {
+        const int count = s->gDefsWords[30 + size_index];
+        s->gPopulatePlaceNumber = (int16_t)count;
+        size_t i;
+        for (i = 0; i < self->leaf_protos.size && i < 32 &&
+                    !aborted; ++i) {
+            const uint8_t *proto = self->leaf_protos.data[i].bytes;
+            s->gPopulatePlacement =
+                (proto[0x4a] & 0x30) == 0 ? 0x13 : 0x12;
+            s->gSelectedOrgot = (int16_t)i;
+            for (int g = 0; g < plant_groups; ++g) {
+                s->gTotalNumPopulated = 0;
+                s->gTotalNumRequested = count;
+                const int32_t placed =
+                    populate(&owner.io, count, false,
+                             (int16_t)i);
+                if (placed < count) { aborted = true; break; }
+            }
+        }
+    }
+    if (!aborted && animal_groups != 0) {
+        const int count = s->gDefsWords[34 + size_index];
+        s->gPopulatePlaceNumber = (int16_t)count;
+        s->gTotalNumRequested =
+            (int32_t)self->zoo_protos.size * count *
+            animal_groups;
+        size_t i;
+        for (i = 0; i < self->zoo_protos.size && i < 32 &&
+                    !aborted; ++i) {
+            const uint8_t *proto = self->zoo_protos.data[i].bytes;
+            s->gPopulatePlacement =
+                (proto[0x4c] & 0xf) == 4 ? 0x13 : 0x12;
+            s->gSelectedOrgot = (int16_t)i;
+            for (int g = 0; g < animal_groups; ++g) {
+                s->gTotalNumPopulated = 0;
+                s->gTotalNumRequested = count;
+                const int32_t placed =
+                    populate(&owner.io, count, true,
+                             (int16_t)i);
+                if (placed < count) { aborted = true; break; }
+            }
+        }
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    s->gSelectedOrgot = -1;
+    s->gDrawAllEditTiles = 1;
+    s->gDrawAllMapCells = 1;
+    s->gWorldBuildPhase = 0;
+}
+
 void World_build_world(World *self, int size_code) {
-    if (!self) return;
-    self->state.gWorldSize = (int16_t)size_code;
-    World_scramble_extinct_species(self);
+    if (!self || World_num_cells(self) <= 0) return;
+    SimState *s = &self->state;
+    /* Session 29 item 7 hunt: the dialog gauges only ever
+     * hold 0..0x40, but a corrupt/edited save can load any
+     * int16 into these fields; the derived range/river
+     * counts and river lengths then explode (a negative
+     * gWaterPct read as uint16 gave ~4092 rivers of ~65k
+     * steps: an effective hang).  Clamp to the gauge range
+     * at build entry; in-range behaviour is unchanged. */
+    {
+        int16_t *gauges[9] = {&s->gTempPct, &s->gRegionalPct,
+                              &s->gHumidPct, &s->gWaterPct,
+                              &s->gMountainsPct, &s->gToxinsPct,
+                              &s->gMutagensPct, &s->gFoodPct,
+                              &s->gWallsPct};
+        for (int i = 0; i < 9; ++i) {
+            if (*gauges[i] < 0) *gauges[i] = 0;
+            if (*gauges[i] > 0x40) *gauges[i] = 0x40;
+        }
+    }
+    s->gWorldSize = (int16_t)size_code;
+    int cols, rows, cols_exp;
+    const bool valid_size =
+        build_size_dims(size_code, &cols, &rows, &cols_exp);
+    if (!valid_size) {
+        /* Original leaves cols/rows globals unchanged and the
+         * parameter locals uninitialised; keep the live dims
+         * and use the size-1 parameter formulas below. */
+        cols = self->cols;
+        rows = self->rows;
+        cols_exp = 0;
+        while ((1 << (cols_exp + 1)) <= cols) ++cols_exp;
+    }
+    const bool resize = valid_size &&
+                        (cols != self->cols || rows != self->rows);
+    if (resize && s->gThingsToCreate != 5) {
+        /* Dialog: size change with things 1..4 converts to 5
+         * after a confirm (confirm UI not in the port; the
+         * conversion is applied).  Other values are
+         * unreachable via the options dialog; forcing 5 keeps
+         * member/cell state consistent after a resize. */
+        s->gThingsToCreate = 5;
+    }
+    const int things = s->gThingsToCreate;
+
+    /* Dialog tail: wipe before erase/clear (see header). */
+    if (things == 5) build_wipe_population(self);
+    erase_history(s);
+    if (self->has_bio) {
+        memset(self->bio.gHistEvent, 0,
+               sizeof self->bio.gHistEvent);
+        memset(self->bio.gHistSpecies, 0,
+               sizeof self->bio.gHistSpecies);
+        memset(self->bio.gHistYear, 0,
+               sizeof self->bio.gHistYear);
+        memset(self->bio.gHistDay, 0, sizeof self->bio.gHistDay);
+        self->bio.gHistEventNextToWrite = 0;
+    }
+    build_clear_most_all_stats(self);
+    const int16_t saved_show_steps =
+        (int16_t)(s->gShowWorldSteps & 0xff);
+    if (s->gControlKey != 0) s->gShowWorldSteps = 0;
+    turn_off_disasters(s);
+
+    if (resize) {
+        self->cols = cols;
+        self->rows = rows;
+        const int32_t n = (int32_t)cols * rows;
+        for (int i = 0; i < kLayerCount; ++i)
+            sl_bytes_resize(&self->layers[i], (size_t)n);
+        s->gNumCells = n;
+        s->gLastWorldSizeAllocated = (int16_t)size_code;
+        build_init_all_cells(self);
+        SL_VEC_CLEAR(self->animal_cell_index);
+        SL_VEC_RESIZE(self->animal_cell_index, (size_t)n);
+        for (size_t i = 0; i < self->animal_cell_index.size; ++i)
+            self->animal_cell_index.data[i] = -1;
+    } else if (things == 5) {
+        build_init_all_cells(self);
+        if (valid_size)
+            s->gLastWorldSizeAllocated = (int16_t)size_code;
+    } else if (valid_size &&
+               s->gLastWorldSizeAllocated != size_code) {
+        /* Dims already match (e.g. first partial build after a
+         * load): the original _AllocAMap would have run at
+         * load time, so record allocation without clearing. */
+        s->gLastWorldSizeAllocated = (int16_t)size_code;
+    }
+    self->loop_state.cols = self->cols;
+    self->loop_state.cols_m1 = self->cols - 1;
+    self->loop_state.cols_p1 = self->cols + 1;
+    self->loop_state.rows_m1 = self->rows - 1;
+    self->loop_state.num_cells = World_num_cells(self);
+    self->loop_state.cols_exp = cols_exp;
+    s->gNumCells = World_num_cells(self);
+    s->gRovingFoodSources = 0;
+    s->gYearRainFactor = 0;
+    s->gYearTempFactor = 0;
+
+    BuildCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.w = self;
+    ctx.s = s;
+    ctx.cols = self->cols;
+    ctx.rows = self->rows;
+    ctx.cols_exp = cols_exp;
+    ctx.n = World_num_cells(self);
+    sl_bytes_init(&ctx.scratch);
+    sl_bytes_resize(&ctx.scratch, (size_t)ctx.n);
+    ctx.pres = World_layer(self, kCellHi1)->data;
+    ctx.lo = World_layer(self, kCellLo)->data;
+    ctx.next = ctx.scratch.data;
+    BuildCtx *c = &ctx;
+
+    /* Derived parameters (16-bit gauge arithmetic preserved). */
+    const uint16_t mountains = (uint16_t)s->gMountainsPct;
+    const uint16_t water = (uint16_t)s->gWaterPct;
+    int count1, count2, ranges, river_count;
+    int32_t len2;
+    switch (size_code) {
+        case 0x10:
+            count1 = (uint16_t)(mountains * 6) >> 6;
+            count2 = (uint16_t)(mountains * 20) >> 6;
+            s->gMountHighBound =
+                (int16_t)(-(((mountains & 0x7fe0) >> 5) - 11));
+            s->gMountLowBound = (int16_t)(
+                (((uint16_t)(-(mountains - 64)) & 0x7fe0) >> 5) +
+                5);
+            ranges = 12;
+            len2 = rows / 6;
+            river_count = ((uint16_t)(water * 18) >> 6) + 10;
+            break;
+        case 0:
+            count2 = (mountains & 0x3ff0) >> 4;
+            count1 = (mountains & 0x7fe0) >> 5;
+            s->gMountHighBound = (int16_t)(11 - count1);
+            s->gMountLowBound = (int16_t)(
+                (((uint16_t)(-(mountains - 64)) & 0x7fe0) >> 5) +
+                6);
+            ranges = count1 + 2;
+            len2 = rows / 8;
+            river_count = ((water & 0x3ff0) >> 4) + 4;
+            break;
+        case 4:
+            count1 = (mountains & 0x3ff0) >> 4;
+            count2 = (uint16_t)(mountains * 12) >> 6;
+            s->gMountHighBound =
+                (int16_t)(-(((mountains & 0x7fe0) >> 5) - 11));
+            s->gMountLowBound = (int16_t)(
+                (((uint16_t)(-(mountains - 64)) & 0x7fe0) >> 5) +
+                5);
+            ranges = 10;
+            len2 = rows / 8;
+            river_count = ((uint16_t)(water * 12) >> 6) + 6;
+            break;
+        case 1:
+        default:
+            count1 = (mountains & 0x7fe0) >> 5;
+            s->gMountHighBound = (int16_t)(11 - count1);
+            s->gMountLowBound = (int16_t)(
+                (((uint16_t)(-(mountains - 64)) & 0x7fe0) >> 5) +
+                6);
+            ranges = ((mountains & 0x3ff0) >> 4) + 4;
+            len2 = rows / 8;
+            count2 = (uint16_t)(mountains * 6) >> 6;
+            river_count = ((uint16_t)(water * 6) >> 6) + 6;
+            break;
+    }
+    if (count1 < 1) count1 = 1;
+    if (count2 < 2) count2 = 2;
+    int32_t len1 = (int32_t)mountains * rows / 128 + rows / 8;
+    if (len1 < 20) len1 = 20;
+    if (len2 < 20) len2 = 20;
+    if (mountains == 0) ranges = 0;
+    if (water == 0) river_count = 0;
+    s->gRiverDownHillThresh = 11;
+    c->next_river = 0;
+    s->gMapHillOn = -1;
+    s->gMapH20On = 0;
+    s->gMapMoistOn = 0;
+    s->gMapTempOn = 0;
+    s->gMapSoilOn = 0;
+    s->gMapKrillOn = 0;
+
+    if (things == 5) {
+        s->gWorldBuildPhase = 1;
+        for (int i = 0; i < ranges; ++i) {
+            const int32_t x =
+                (uint16_t)build_qrandom(c) & (c->cols - 1);
+            const int32_t y =
+                (uint16_t)build_qrandom(c) & (c->rows - 1);
+            s->gLastAlt = (int16_t)(
+                (((uint16_t)(mountains * 0x38) >> 6) + 0x38) &
+                0x78);
+            build_range(c, x, y, len1, len2, count1, count2);
+        }
+        if (ranges == 0) {
+            for (int cell = 0; cell < c->n; ++cell)
+                c->pres[cell] =
+                    (uint8_t)((c->pres[cell] & 0x87) | 8);
+        } else {
+            build_smooth_mountains(c);
+        }
+    }
+
+    if (things == 3) {
+        s->gWorldBuildPhase = 2;
+        c->next_river = 0;
+        for (int y = 0; y < c->rows; ++y) {
+            for (int x = 0; x < c->cols; ++x) {
+                const int cell = y * c->cols + x;
+                c->lo[cell] &= 0x3f;
+                if (y & 1) c->lo[cell] &= 0xc7;
+                c->next[cell] = c->pres[cell];
+            }
+        }
+        int best = 8;
+        for (int i = 0; i < 8; ++i) {
+            const int32_t x =
+                (uint16_t)build_qrandom(c) & (c->cols - 1);
+            const int32_t y =
+                (uint16_t)build_qrandom(c) & (c->rows - 1);
+            const int alt =
+                c->pres[y * c->cols + x] & 0x78;
+            if (alt >= best) {
+                build_record_point(c, true, x, y);
+                best = alt;
+            }
+        }
+    }
+
+    if (things == 5 || things == 3) {
+        s->gWorldBuildPhase = 2;
+        s->gMapH20On = -1;
+        for (int i = 0; i < river_count; ++i) {
+            int32_t x, y;
+            if (ranges == 0) {
+                x = (uint16_t)build_qrandom(c) & (c->cols - 1);
+                y = (uint16_t)build_qrandom(c) & (c->rows - 1);
+            } else {
+                int32_t idx =
+                    build_qrand(c, (int16_t)c->next_river);
+                if (idx > 799) idx = 799;
+                x = c->river[idx][0];
+                y = c->river[idx][1];
+            }
+            const int32_t length =
+                ((int32_t)water * c->cols / 64) *
+                ((build_qrandom(c) & 0xf0) + 15) / 16;
+            const int forbidden = build_random_dir(c);
+            build_draw_river(c, x, y, length, forbidden);
+        }
+        build_smooth_water(c);
+    }
+
+    if (things == 4) {
+        for (int cell = 0; cell < c->n; ++cell)
+            c->pres[cell] &= 0xf8;
+    }
+    if (s->gOptionKey != 0) s->gFoodPct = 0x40;
+    if ((things == 5 || things == 4) &&
+        (s->gToxinsPct != 0 || s->gMutagensPct != 0 ||
+         s->gFoodPct != 0 || s->gWallsPct != 0))
+        build_place_artifacts(c);
+
+    s->gClimateSmoothSteps = (int16_t)(
+        -((((uint16_t)s->gRegionalPct & 0x1ff8) >> 3) - 10) &
+        0xfffe);
+    if (things == 5 || things == 2) {
+        s->gWorldBuildPhase = 3;
+        s->gMapH20On = -1;
+        s->gMapMoistOn = -1;
+        s->gMapHillOn = 0;
+        s->gMapTempOn = 0;
+        s->gMapSoilOn = 0;
+        s->gMapKrillOn = 0;
+        build_create_moisture(c);
+    }
+    if (things == 5 || things == 1) {
+        s->gWorldBuildPhase = 4;
+        s->gMapH20On = -1;
+        s->gMapTempOn = -1;
+        s->gMapHillOn = 0;
+        s->gMapMoistOn = 0;
+        s->gMapSoilOn = 0;
+        s->gMapKrillOn = 0;
+        build_create_temperature(c);
+    }
+    if (things == 5 || things == 3) {
+        s->gWorldBuildPhase = 5;
+        s->gMapSoilOn = -1;
+        s->gMapH20On = 0;
+        s->gMapHillOn = 0;
+        s->gMapMoistOn = 0;
+        s->gMapTempOn = 0;
+        s->gMapKrillOn = 0;
+        build_create_soil(c);
+    }
+    if (things == 5 || things == 3) {
+        s->gWorldBuildPhase = 6;
+        s->gMapKrillOn = -1;
+        s->gMapH20On = 0;
+        s->gMapHillOn = 0;
+        s->gMapMoistOn = 0;
+        s->gMapTempOn = 0;
+        s->gMapSoilOn = 0;
+        build_create_filter_food(c);
+    }
+    init_map_layer_sels(s);
+
+    /* Renormalise buffers into their layers. */
+    uint8_t *pres_layer = World_layer(self, kCellHi1)->data;
+    uint8_t *lo_layer = World_layer(self, kCellLo)->data;
+    if (c->lo != lo_layer)
+        memcpy(lo_layer, c->lo, (size_t)c->n);
+    if (c->pres != pres_layer)
+        memcpy(pres_layer, c->pres, (size_t)c->n);
+    sl_bytes_free(&ctx.scratch);
+
+    if (s->gOptionKey != 0) {
+        /* gDefs words 38..41 (DGROUP 0xd704..0xd70a); the
+         * call is PrePopulate(animal, plant). */
+        if (s->gCommandKey == 0)
+            World_pre_populate(self, s->gDefsWords[39],
+                               s->gDefsWords[38]);
+        else
+            World_pre_populate(self, s->gDefsWords[41],
+                               s->gDefsWords[40]);
+    }
+    s->gYearRainFactor = get_rain_temp_factor_state(
+        s, s->gYearRainfallVar, s->gYearRainfallPeak);
+    s->gYearTempFactor = get_rain_temp_factor_state(
+        s, s->gYearTempVar, s->gYearTempPeak);
+    s->gShowWorldSteps = saved_show_steps;
+    s->gDrawAllEditTiles = 1;
+    s->gDrawAllMapCells = 1;
+    s->gWorldBuildPhase = 0;
 }
 size_t World_species_alive(const World *self, bool is_animal,
                            int species) {

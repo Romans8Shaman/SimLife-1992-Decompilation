@@ -192,6 +192,8 @@ void MainPanelState_init(MainPanelState *self) {
     MainLoopSpeciesLabHooks_init(&self->lab_hooks);
     self->census_animal_mode = true;
     CensusProcState_init(&self->census_state, NULL);
+    CensusPopupState_init(&self->value_popup);
+    self->value_popup_field = -1;
     CensusProcHooks_init(&self->census_hooks);
     CensusProcResult_init(&self->last_census_result);
     CensusOverlayData_init(&self->census_data);
@@ -775,6 +777,12 @@ static bool main_loop_panel_object_rect(const MainLoop *self,
 static bool main_loop_lab_commit(MainLoop *self);
 bool MainLoop_on_mouse_move(MainLoop *self, int x, int y) {
     y -= self->panel.draw_offset_y; /* surface -> authored */
+    if (self->panel.value_popup.open &&
+        !self->panel.value_popup.finished) {
+        self->panel.value_popup.sel = census_popup_menu_hit(
+            &self->panel.value_popup, x, y);
+        return true;
+    }
     CensusPopupState *popup = &self->panel.census_state.popup;
     if (!popup->open || popup->finished) return false;
     if (popup->kind == CensusPopup_Species) {
@@ -1513,6 +1521,8 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
         self->panel.genome_scratch_valid = false;
         self->panel.physics_snapshot_valid = false;
         main_loop_clear_census_popup(self);
+        self->panel.value_popup.open = false;
+        self->panel.value_popup_field = -1;
         main_loop_clear_lab_transients(self);
         if (self->panel.active == MainPanel_SpeciesLab)
             main_loop_lab_save_gauges(self); /* _CloseSpeciesLab */
@@ -1538,9 +1548,14 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
          * live world size.  It used to keep whatever a previous
          * (possibly cancelled) dialog left, so Never Mind ->
          * reopen -> Make It So applied the cancelled size.
-         * A non-code gWorldSize (scenario/corrupt save) is
-         * preserved untouched unless a size button is clicked. */
+         * Session 29 item 4: _ShowWorldDesignDLOG normalises a
+         * non-code gWorldSize to pending 1 (128x64). */
         self->panel.world_size_code = self->sim->gWorldSize;
+        if (self->panel.world_size_code != 0 &&
+            self->panel.world_size_code != 1 &&
+            self->panel.world_size_code != 4 &&
+            self->panel.world_size_code != 0x10)
+            self->panel.world_size_code = 1;
     }
     if (panel == MainPanel_AnimalGenome ||
         panel == MainPanel_PlantGenome) {
@@ -1592,6 +1607,8 @@ void MainLoop_close_panel(MainLoop *self) {
     self->panel.genome_scratch_valid = false;
     self->panel.physics_snapshot_valid = false;
     main_loop_clear_census_popup(self);
+    self->panel.value_popup.open = false;
+    self->panel.value_popup_field = -1;
     main_loop_clear_lab_transients(self);
     if (self->panel.active == MainPanel_SpeciesLab)
         main_loop_lab_save_gauges(self); /* _CloseSpeciesLab */
@@ -1905,10 +1922,23 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                                         &self->panel.bio, hook,
                                         &draw_stats, &stats, hits);
             break;
-        case MainPanel_ClimateLab:
+        case MainPanel_ClimateLab: {
+            ClimateLabPattern pattern;
+            pattern.var[0] = self->sim ? self->sim->gYearDayLenVar : 0;
+            pattern.var[1] =
+                self->sim ? self->sim->gYearRainfallVar : 0;
+            pattern.var[2] = self->sim ? self->sim->gYearTempVar : 0;
+            pattern.peak[0] =
+                self->sim ? self->sim->gYearDayLenPeak : 0;
+            pattern.peak[1] =
+                self->sim ? self->sim->gYearRainfallPeak : 0;
+            pattern.peak[2] =
+                self->sim ? self->sim->gYearTempPeak : 0;
             draw_climate_lab_window(fb, ctx, window, ox, oy, hook,
-                                    &draw_stats, &stats, hits);
+                                    &pattern, &draw_stats, &stats,
+                                    hits);
             break;
+        }
         case MainPanel_CensusGraph: {
             GraphSeries series[4];
             for (int s = 0; s < 4; ++s) {
@@ -2002,6 +2032,12 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
             draw_census_menu_popup(fb, ctx, popup, 0, &stats);
         }
     }
+    /* Session 29 item 5: value popup over Physics/Genome/
+     * Climate panels, hover = current sel. */
+    if (self->panel.value_popup.open &&
+        !self->panel.value_popup.finished)
+        draw_census_menu_popup(fb, ctx, &self->panel.value_popup,
+                               self->panel.value_popup.sel, &stats);
     DrawStats_free(&draw_stats);
     self->panel.last_draw_stats = stats;
     ++self->panel.draws;
@@ -2578,8 +2614,102 @@ bool MainLoop_on_modal_key_ex(MainLoop *self, int vk, bool shift) {
             return true; /* modal owns the keyboard */
     }
 }
+static void help_nav_push_history(MainLoop *self) {
+    if (!self->help_view.topic) return;
+    size_t index = 0;
+    for (size_t i = 0; i < self->help_doc.topics.size; ++i)
+        if (&self->help_doc.topics.data[i] ==
+            self->help_view.topic)
+            index = i;
+    if (self->help_nav.history_count >= 32) {
+        memmove(&self->help_nav.history[0],
+                &self->help_nav.history[1],
+                31 * sizeof self->help_nav.history[0]);
+        self->help_nav.history_count = 31;
+    }
+    const int at = self->help_nav.history_count++;
+    self->help_nav.history[at].topic_index = index;
+    self->help_nav.history[at].scroll_line =
+        self->help_view.scroll_line;
+}
+static bool help_nav_go_back(MainLoop *self) {
+    if (self->help_nav.history_count <= 0) return false;
+    const int at = --self->help_nav.history_count;
+    const size_t index = self->help_nav.history[at].topic_index;
+    if (index >= self->help_doc.topics.size) return false;
+    if (!winhelp_view_open_topic(
+            &self->help_view, &self->help_doc,
+            &self->help_doc.topics.data[index], 64))
+        return false;
+    self->help_view.scroll_line =
+        self->help_nav.history[at].scroll_line;
+    return true;
+}
+static bool help_nav_search_next(MainLoop *self) {
+    if (!self->help_nav.query[0]) return false;
+    if (!self->help_nav.cache_valid ||
+        strcmp(self->help_nav.cached_query,
+               self->help_nav.query) != 0) {
+        self->help_nav.hit_total = winhelp_document_search(
+            &self->help_doc, self->help_nav.query,
+            self->help_nav.hits, 256);
+        snprintf(self->help_nav.cached_query,
+                 sizeof self->help_nav.cached_query, "%s",
+                 self->help_nav.query);
+        self->help_nav.cache_valid = true;
+    }
+    WinHelpSearchHit *hits = self->help_nav.hits;
+    const size_t total = self->help_nav.hit_total;
+    if (total == 0) return false;
+    const size_t shown = total < 256 ? total : 256;
+    size_t pick = 0;
+    if (self->help_nav.has_hit) {
+        pick = shown; /* wrap to first unless a later hit */
+        for (size_t i = 0; i < shown; ++i) {
+            if (hits[i].topic_index > self->help_nav.hit_topic ||
+                (hits[i].topic_index == self->help_nav.hit_topic &&
+                 hits[i].plain_offset > self->help_nav.hit_offset)) {
+                pick = i;
+                break;
+            }
+        }
+        if (pick == shown) pick = 0;
+    }
+    help_nav_push_history(self);
+    const WinHelpTopic *topic =
+        &self->help_doc.topics.data[hits[pick].topic_index];
+    if (!winhelp_view_open_topic_at(&self->help_view,
+                                    &self->help_doc, topic,
+                                    hits[pick].plain_offset, 64))
+        return false;
+    self->help_nav.hit_topic = hits[pick].topic_index;
+    self->help_nav.hit_offset = hits[pick].plain_offset;
+    self->help_nav.has_hit = true;
+    return true;
+}
 bool MainLoop_on_help_key(MainLoop *self, int vk) {
     if (!MainLoop_help_open(self)) return false;
+    if (self->help_nav.searching) {
+        if (vk == kVkEscape) {
+            self->help_nav.searching = false;
+        } else if (vk == kVkReturn) {
+            self->help_nav.searching = false;
+            help_nav_search_next(self);
+        } else if (vk == 0x08) { /* Backspace */
+            const size_t n = strlen(self->help_nav.query);
+            if (n > 0) self->help_nav.query[n - 1] = 0;
+            self->help_nav.has_hit = false;
+        } else if ((vk >= 'A' && vk <= 'Z') ||
+                   (vk >= '0' && vk <= '9') || vk == kVkSpace) {
+            const size_t n = strlen(self->help_nav.query);
+            if (n + 1 < sizeof self->help_nav.query) {
+                self->help_nav.query[n] = (char)vk;
+                self->help_nav.query[n + 1] = 0;
+            }
+            self->help_nav.has_hit = false;
+        }
+        return true;
+    }
     switch (vk) {
         case kVkEscape: MainLoop_close_help(self); break;
         case kVkUp: MainLoop_scroll_help(self, -1); break;
@@ -2592,6 +2722,44 @@ bool MainLoop_on_help_key(MainLoop *self, int vk) {
             break;
         case 0x23: /* End */
             MainLoop_scroll_help(self, 1000000);
+            break;
+        case kVkLeft: { /* browse previous topic/chapter */
+            const WinHelpTopic *t = winhelp_document_browse_prev(
+                &self->help_doc, self->help_view.topic);
+            if (t) {
+                help_nav_push_history(self);
+                winhelp_view_open_topic(&self->help_view,
+                                        &self->help_doc, t, 64);
+            }
+            break;
+        }
+        case kVkRight: { /* browse next topic/chapter */
+            const WinHelpTopic *t = winhelp_document_browse_next(
+                &self->help_doc, self->help_view.topic);
+            if (t) {
+                help_nav_push_history(self);
+                winhelp_view_open_topic(&self->help_view,
+                                        &self->help_doc, t, 64);
+            }
+            break;
+        }
+        case 0x08: /* Backspace: back */
+            help_nav_go_back(self);
+            break;
+        case 'C': /* contents */
+            help_nav_push_history(self);
+            MainLoop_open_help_contents(self);
+            break;
+        case 0xbf: /* '/' search prompt */
+        case 0x72: /* F3 */
+            if (vk == 0x72 && self->help_nav.query[0] &&
+                self->help_nav.has_hit)
+                help_nav_search_next(self);
+            else
+                self->help_nav.searching = true;
+            break;
+        case 'N': /* next search hit */
+            help_nav_search_next(self);
             break;
         default:
             /* Sweep 3: the help viewer owns the keyboard
@@ -2652,9 +2820,11 @@ bool MainLoop_on_help_click(MainLoop *self, int x, int y,
             continue;
         const WinHelpTopic *target =
             winhelp_document_follow_hotspot(&self->help_doc, topic, i);
-        if (target)
+        if (target) {
+            help_nav_push_history(self);
             winhelp_view_open_topic(&self->help_view,
                                     &self->help_doc, target, 64);
+        }
         return true;
     }
     return true;
@@ -2902,6 +3072,7 @@ bool MainLoop_load_help(MainLoop *self, SlConstByteSpan hlp_bytes) {
     WinHelpDocument_free(&self->help_doc);
     self->help_doc = doc;
     self->help_loaded = true;
+    memset(&self->help_nav, 0, sizeof self->help_nav);
     return true;
 }
 bool MainLoop_open_help_contents(MainLoop *self) {
@@ -2921,6 +3092,7 @@ void MainLoop_scroll_help(MainLoop *self, int delta_lines) {
 }
 void MainLoop_close_help(MainLoop *self) {
     winhelp_view_close(&self->help_view);
+    self->help_nav.searching = false;
 }
 bool MainLoop_help_open(const MainLoop *self) {
     return self->help_view.topic != NULL;
@@ -3001,29 +3173,77 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
             }
         }
     }
-    draw_text_clipped(
-        fb, RectI_make(44, 430, 596, 449), 50, 432,
-        sl_string_view("Esc: close   Up/Down: scroll   PgUp/PgDn: page"),
-        &font, 0, sl_optional_u8_some(15));
-    /* Session 18: topic picture pixels (MRB decode).  First
-     * picture of the topic, nearest-neighbour into the page
-     * foot; palette indices are the standard VGA 16, matching
-     * the framebuffer palette.  Inline placement in the text
-     * flow is not modelled (reconstructed chrome). */
+    {
+        char footer[128];
+        if (self->help_nav.searching)
+            snprintf(footer, sizeof footer,
+                     "Search: %s_  Enter: find  Esc: cancel",
+                     self->help_nav.query);
+        else
+            snprintf(footer, sizeof footer,
+                     "Esc close  Arrows scroll/browse  Back  "
+                     "C contents  / search");
+        draw_text_clipped(fb, RectI_make(44, 430, 596, 449), 50,
+                          432, sl_string_view(footer), &font, 0,
+                          sl_optional_u8_some(15));
+    }
+    /* Session 18/29: topic picture pixels.  First decodable
+     * picture of the topic (HLP |bm MRB, MVB |bm 8bpp MRB or
+     * embedded-object .bmp DIB), nearest-neighbour into the
+     * page foot.  16-colour palettes are the standard VGA 16,
+     * matching the framebuffer; larger palettes map each
+     * entry to the nearest framebuffer palette colour.
+     * Inline placement in the text flow is not modelled
+     * (reconstructed chrome). */
     const WinHelpTopic *topic = self->help_view.topic;
     if (topic && topic->pictures.size > 0 && self->help_loaded) {
-        const WinHelpPicture *pic = &topic->pictures.data[0];
-        const WinHelpEntry *entry =
-            pic->internal_name.data
-                ? winhelp_find(&self->help_doc.file,
-                               pic->internal_name.data)
-                : NULL;
-        if (entry) {
-            WinHelpBitmap bmp;
-            WinHelpBitmap_init(&bmp);
-            if (winhelp_bitmap_decode(
+        WinHelpBitmap bmp;
+        WinHelpBitmap_init(&bmp);
+        bool decoded = false;
+        for (size_t pi = 0; pi < topic->pictures.size && !decoded;
+             ++pi) {
+            const WinHelpPicture *pic = &topic->pictures.data[pi];
+            if (!pic->internal_name.data ||
+                !pic->internal_name.data[0])
+                continue;
+            const WinHelpEntry *entry = winhelp_find(
+                &self->help_doc.file, pic->internal_name.data);
+            if (entry)
+                decoded = winhelp_bitmap_decode(
                     winhelp_entry_data(&self->help_doc.file, entry),
-                    &bmp)) {
+                    &bmp);
+        }
+        if (decoded) {
+            {
+                uint8_t color_map[256];
+                for (int i = 0; i < 256; ++i)
+                    color_map[i] = (uint8_t)i;
+                if (bmp.palette_count > 16) {
+                    Palette palette;
+                    default_palette(&palette);
+                    for (size_t i = 0; i < bmp.palette_count; ++i) {
+                        int best = 0;
+                        long best_dist = -1;
+                        for (int j = 0; j < 256; ++j) {
+                            const long dr =
+                                (long)bmp.palette[i][0] -
+                                palette.entries[j].r;
+                            const long dg =
+                                (long)bmp.palette[i][1] -
+                                palette.entries[j].g;
+                            const long db =
+                                (long)bmp.palette[i][2] -
+                                palette.entries[j].b;
+                            const long dist =
+                                dr * dr + dg * dg + db * db;
+                            if (best_dist < 0 || dist < best_dist) {
+                                best_dist = dist;
+                                best = j;
+                            }
+                        }
+                        color_map[i] = (uint8_t)best;
+                    }
+                }
                 const int box_w = 260, box_h = 150;
                 const int scale_w = bmp.width > box_w
                                         ? (bmp.width + box_w - 1) /
@@ -3039,12 +3259,13 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
                     for (int x = 0; x < bmp.width / scale; ++x)
                         Framebuffer_fill_rect(
                             fb, 50 + x, 290 + y, 1, 1,
-                            bmp.pixels.data[(size_t)(y * scale) *
-                                                bmp.width +
-                                            x * scale]);
+                            color_map[bmp.pixels.data
+                                          [(size_t)(y * scale) *
+                                               bmp.width +
+                                           x * scale]]);
             }
-            WinHelpBitmap_free(&bmp);
         }
+        WinHelpBitmap_free(&bmp);
     }
     return true;
 }
@@ -3257,6 +3478,345 @@ static void main_loop_dialog_action(MainLoop *self, int action,
         self->hooks.dialog_action.fn(self->hooks.dialog_action.ctx,
                                      action, a, b);
 }
+/* --- Session 29 item 5: original value popups ------------------
+ * _ProcPhysicsDlg / _ProcAnimalGenome / _ProcPlantGenome /
+ * _ProcClimateLab open _ms_PopUpMenuResource (type-6 label
+ * sets) on the discrete-field arrows; the port stepped/cycled
+ * instead (hardcoded substitute).  With a type-6 payload from
+ * the census menu_items hook the click now opens the original
+ * popup (sel = current value, checked item, cancel = no
+ * change); without data the step/cycle fallback remains so
+ * the surface stays readable.  Sel mappings transcribed from
+ * the decompiled bodies (see notes/session29_item5). */
+enum {
+    VF_PhysCost = 0, /* + row 0..19, popup 31 */
+    VF_AnimalLimit = 20, /* popup 21 */
+    VF_PlantLimit,       /* popup 24 */
+    VF_Mutation,         /* popup 41 */
+    VF_Lifespan,         /* popup 30 */
+    VF_YearLen,          /* popup 34 */
+    VF_DayLen,           /* popup 32 */
+    VF_Gender,           /* popup 20 */
+    VF_TurnType,         /* popup 27 */
+    VF_TurnAngle,        /* popup 47 */
+    VF_DieOff,           /* popup 22 */
+    VF_Children,         /* popup 23 */
+    VF_PlantGender,      /* popup 35 */
+    VF_PlantStructure,   /* popup 36 */
+    VF_PlantSeeds,       /* popup 37 */
+    VF_PlantSeason,      /* popup 38 */
+    VF_ClimatePeak,      /* + 0..2, popup 38 */
+    VF_Count = VF_ClimatePeak + 3
+};
+/* Physics cost rows: arrow object, SimState field offset,
+ * value range.  Same rows the step fallback uses. */
+static const struct { int arrow; size_t off; int lo, hi; }
+kPhysCostRows[20] = {
+    {0x1005, offsetof(SimState, gSwimCostExp), 0, 4},
+    {0x1008, offsetof(SimState, gWalkCostExp), 0, 4},
+    {0x100b, offsetof(SimState, gClimbCostExp), 0, 4},
+    {0x100f, offsetof(SimState, gFlyCostExp), 0, 4},
+    {0x1012, offsetof(SimState, gAnimalFoodValueExp), 0, 4},
+    {0x1015, offsetof(SimState, gPlantFoodValueExp), 0, 4},
+    {0x1018, offsetof(SimState, gFilterFoodValueExp), 0, 4},
+    {0x101b, offsetof(SimState, gFruitFoodValueExp), 0, 4},
+    {0x101e, offsetof(SimState, gNectarFoodValueExp), 0, 4},
+    {0x1022, offsetof(SimState, gSeedsFoodValueExp), 0, 4},
+    {0x1030, offsetof(SimState, gPreGestationCostExp), 3, 7},
+    {0x1033, offsetof(SimState, gPreGrowthCostExp), 9, 13},
+    {0x1037, offsetof(SimState, gHealingCostExp), 0, 4},
+    {0x103c, offsetof(SimState, gToxinHealthCostExp), 7, 11},
+    {0x103f, offsetof(SimState, gPlagueHealthCostExp), 7, 11},
+    {0x1042, offsetof(SimState, gOldAgeHealthCostExp), 7, 11},
+    {0x1045, offsetof(SimState, gCrowdingHealthCostExp), 7, 11},
+    {0x1049, offsetof(SimState, gBattleHealthCostExp), 7, 11},
+    {0x104c, offsetof(SimState, gPlantFoodFactor), 8, 12},
+    {0x104f, offsetof(SimState, gPlantEvapFactor), 4, 8},
+};
+static int16_t *phys_cost_field(MainLoop *self, int row) {
+    return (int16_t *)((char *)self->sim + kPhysCostRows[row].off);
+}
+/* Descriptor for (panel, object): field + popup resource, or
+ * field -1 when the object is not a value-popup arrow. */
+static int value_popup_descriptor(MainPanel panel, int object_id,
+                                  int *resource) {
+    *resource = 0;
+    if (panel == MainPanel_Physics) {
+        for (int i = 0; i < 20; ++i)
+            if (kPhysCostRows[i].arrow == object_id) {
+                *resource = 31;
+                return VF_PhysCost + i;
+            }
+        switch (object_id) {
+            case 0x1060: *resource = 21; return VF_AnimalLimit;
+            case 0x1066: *resource = 24; return VF_PlantLimit;
+            case 0x1063: *resource = 41; return VF_Mutation;
+            case 0x106f: case 0x1070:
+                *resource = 30; return VF_Lifespan;
+            case 0x1069: *resource = 34; return VF_YearLen;
+            case 0x106c: *resource = 32; return VF_DayLen;
+            default: return -1;
+        }
+    }
+    if (panel == MainPanel_AnimalGenome) {
+        switch (object_id) {
+            case 0xe0e: *resource = 20; return VF_Gender;
+            case 0xe06: *resource = 27; return VF_TurnType;
+            case 0xe47: *resource = 47; return VF_TurnAngle;
+            case 0xe2e: *resource = 22; return VF_DieOff;
+            case 0xe55: *resource = 23; return VF_Children;
+            default: return -1;
+        }
+    }
+    if (panel == MainPanel_PlantGenome) {
+        switch (object_id) {
+            case 0xf17: *resource = 35; return VF_PlantGender;
+            case 0xf18: *resource = 36; return VF_PlantStructure;
+            case 0xf19: *resource = 37; return VF_PlantSeeds;
+            case 0xf1a: *resource = 38; return VF_PlantSeason;
+            default: return -1;
+        }
+    }
+    if (panel == MainPanel_ClimateLab) {
+        switch (object_id) {
+            case 0x1309: *resource = 38; return VF_ClimatePeak;
+            case 0x130c: *resource = 38; return VF_ClimatePeak + 1;
+            case 0x1310: *resource = 38; return VF_ClimatePeak + 2;
+            default: return -1;
+        }
+    }
+    return -1;
+}
+static int value_popup_current_sel(MainLoop *self, int field) {
+    SimState *s = self->sim;
+    uint8_t *sp = self->panel.genome_scratch_proto;
+    uint8_t *si = self->panel.genome_scratch_inner;
+    if (field >= VF_PhysCost && field < VF_PhysCost + 20) {
+        const int row = field - VF_PhysCost;
+        int v = *phys_cost_field(self, row) - kPhysCostRows[row].lo;
+        if (v < 0) v = 0;
+        if (v > 4) v = 4;
+        return v + 1;
+    }
+    switch (field) {
+        case VF_AnimalLimit: {
+            int v = s->gAnimalNumFactor;
+            if (v < 0) v = 0;
+            if (v > 6) v = 6;
+            return v + 1;
+        }
+        case VF_PlantLimit: {
+            static const int kVals[8] = {255, 127, 63, 31,
+                                         15, 7, 3, 1};
+            for (int i = 0; i < 8; ++i)
+                if (s->gPlantNumFactor == kVals[i]) return i + 1;
+            return 1;
+        }
+        case VF_Mutation: {
+            static const int kVals[6] = {-1, 0, 2, 4, 6, 8};
+            for (int i = 0; i < 6; ++i)
+                if (s->gMutationExp == kVals[i]) return i + 1;
+            return 4;
+        }
+        case VF_Lifespan: {
+            int v = s->gLifeSpanExp;
+            if (v < 0) v = 0;
+            if (v > 4) v = 4;
+            return v + 1;
+        }
+        case VF_YearLen: {
+            int v = (int)s->gDaysPerYearExp - 3;
+            if (v < 1) v = 1;
+            if (v > 5) v = 5;
+            return v;
+        }
+        case VF_DayLen: {
+            int v = (int)s->gTicksPerDayExp - 2;
+            if (v < 1) v = 1;
+            if (v > 6) v = 6;
+            return v;
+        }
+        case VF_Gender: {
+            static const int kSel[4] = {2, 1, 3, 4};
+            return kSel[si[0x28] & 3];
+        }
+        case VF_TurnType: {
+            const int bits = si[0x2b] & 0x0c;
+            return bits == 0x0c ? 3 : bits == 8 ? 2 : 1;
+        }
+        case VF_TurnAngle: return (si[0x2b] & 3) + 1;
+        case VF_DieOff: {
+            const int bits = sp[0x4b] & 0x0c;
+            return bits == 0x0c ? 1 : bits == 8 ? 2 : 3;
+        }
+        case VF_Children: return (sp[0x4b] & 3) + 1;
+        case VF_PlantGender: return ((sp[0x4a] >> 6) & 3) + 1;
+        case VF_PlantStructure: return ((sp[0x4a] >> 4) & 3) + 1;
+        case VF_PlantSeeds: return ((sp[0x4a] >> 2) & 3) + 1;
+        case VF_PlantSeason: return ((sp[0x4c] >> 6) & 3) + 1;
+        default: { /* climate peaks */
+            int16_t *peaks[3] = {&s->gYearDayLenPeak,
+                                 &s->gYearRainfallPeak,
+                                 &s->gYearTempPeak};
+            return ((*peaks[field - VF_ClimatePeak] >> 6) & 3) + 1;
+        }
+    }
+}
+static void value_popup_apply(MainLoop *self, int field, int choice) {
+    SimState *s = self->sim;
+    uint8_t *sp = self->panel.genome_scratch_proto;
+    uint8_t *si = self->panel.genome_scratch_inner;
+    if (choice < 1) return; /* cancel: original leaves value */
+    if (field >= VF_PhysCost && field < VF_PhysCost + 20) {
+        const int row = field - VF_PhysCost;
+        int v = kPhysCostRows[row].lo + choice - 1;
+        if (v > kPhysCostRows[row].hi) v = kPhysCostRows[row].hi;
+        *phys_cost_field(self, row) = (int16_t)v;
+        make_physics_consistent(s, NULL);
+        return;
+    }
+    switch (field) {
+        case VF_AnimalLimit:
+            /* Session 29 item 7: bound like every other field
+             * (factor range 0..6); an oversized payload row
+             * must not write an out-of-range factor. */
+            if (choice <= 7)
+                s->gAnimalNumFactor = (int16_t)(choice - 1);
+            break;
+        case VF_PlantLimit: {
+            static const int kVals[8] = {255, 127, 63, 31,
+                                         15, 7, 3, 1};
+            if (choice <= 8)
+                s->gPlantNumFactor = (int16_t)kVals[choice - 1];
+            break;
+        }
+        case VF_Mutation: {
+            static const int kVals[6] = {-1, 0, 2, 4, 6, 8};
+            if (choice <= 6)
+                s->gMutationExp = (int16_t)kVals[choice - 1];
+            break;
+        }
+        case VF_Lifespan:
+            if (choice <= 5) s->gLifeSpanExp = (int16_t)(choice - 1);
+            break;
+        case VF_YearLen:
+            if (choice <= 5) s->gDaysPerYearExp = choice + 3;
+            break;
+        case VF_DayLen:
+            if (choice <= 6) s->gTicksPerDayExp = choice + 2;
+            break;
+        case VF_Gender: {
+            static const int kBits[4] = {1, 0, 2, 3};
+            if (choice <= 4)
+                si[0x28] = (uint8_t)((si[0x28] & 0xfc) |
+                                     kBits[choice - 1]);
+            break;
+        }
+        case VF_TurnType:
+            /* Sel 1 (Looping) randomises bit 2 in the
+             * original (_Random); both 0 and 4 read Looping,
+             * so the existing bit is kept -- no RNG-stream
+             * consumption is invented here. */
+            if (choice == 1) si[0x2b] &= 0xf7;
+            else if (choice == 2)
+                si[0x2b] = (uint8_t)((si[0x2b] & 0xf3) | 8);
+            else if (choice == 3)
+                si[0x2b] = (uint8_t)((si[0x2b] & 0xf3) | 0x0c);
+            break;
+        case VF_TurnAngle:
+            if (choice <= 4)
+                si[0x2b] = (uint8_t)((si[0x2b] & 0xfc) |
+                                     (choice - 1));
+            break;
+        case VF_DieOff:
+            if (choice == 1)
+                sp[0x4b] = (uint8_t)((sp[0x4b] & 0xf3) | 0x0c);
+            else if (choice == 2)
+                sp[0x4b] = (uint8_t)((sp[0x4b] & 0xf3) | 8);
+            else if (choice == 3)
+                sp[0x4b] = (uint8_t)((sp[0x4b] & 0xf3) | 4);
+            break;
+        case VF_Children:
+            if (choice <= 4)
+                sp[0x4b] = (uint8_t)((sp[0x4b] & 0xfc) |
+                                     (choice - 1));
+            break;
+        case VF_PlantGender:
+            if (choice <= 4)
+                sp[0x4a] = (uint8_t)((sp[0x4a] & 0x3f) |
+                                     ((choice - 1) << 6));
+            break;
+        case VF_PlantStructure:
+            if (choice <= 4)
+                sp[0x4a] = (uint8_t)((sp[0x4a] & 0xcf) |
+                                     ((choice - 1) << 4));
+            break;
+        case VF_PlantSeeds:
+            if (choice <= 4)
+                sp[0x4a] = (uint8_t)((sp[0x4a] & 0xf3) |
+                                     ((choice - 1) << 2));
+            break;
+        case VF_PlantSeason:
+            if (choice <= 4)
+                sp[0x4c] = (uint8_t)((sp[0x4c] & 0x3f) |
+                                     ((choice - 1) << 6));
+            break;
+        default: { /* climate peaks */
+            int16_t *peaks[3] = {&s->gYearDayLenPeak,
+                                 &s->gYearRainfallPeak,
+                                 &s->gYearTempPeak};
+            if (choice <= 4)
+                *peaks[field - VF_ClimatePeak] =
+                    (int16_t)((choice - 1) << 6);
+            break;
+        }
+    }
+    if (field >= VF_AnimalLimit && field <= VF_DayLen)
+        make_physics_consistent(s, NULL);
+}
+/* Open the original popup for this arrow when its type-6
+ * payload is available; false = caller keeps step/cycle. */
+static bool main_loop_value_popup_open(MainLoop *self,
+                                       MainPanel panel,
+                                       const UiEvent *ev) {
+    int resource = 0;
+    const int field =
+        value_popup_descriptor(panel, ev->object_id, &resource);
+    if (field < 0) return false;
+    const uint8_t *payload = NULL;
+    size_t size = 0;
+    if (!self->panel.census_hooks.menu_items.fn ||
+        !self->panel.census_hooks.menu_items.fn(
+            self->panel.census_hooks.menu_items.ctx, resource,
+            &payload, &size) ||
+        !payload || size == 0)
+        return false;
+    CensusPopupState *popup = &self->panel.value_popup;
+    census_popup_menu_begin_payload(
+        popup, resource, payload, size,
+        value_popup_current_sel(self, field));
+    if (!popup->open || popup->finished) return false;
+    popup->anchor_x = ev->x + self->panel.origin_x;
+    popup->anchor_y = ev->y + self->panel.origin_y;
+    RectI rect;
+    RectI_init(&rect);
+    if (main_loop_panel_object_rect(self, panel, ev->object_id,
+                                    &rect)) {
+        popup->anchor_rect = rect;
+        popup->has_anchor_rect = true;
+        popup->anchor_x = rect.left;
+        popup->anchor_y = rect.bottom + 1;
+    }
+    /* Provisional rect so hit-testing works before the next
+     * draw refines the width (item height 14, census_graph). */
+    popup->rect = RectI_make(popup->anchor_x, popup->anchor_y,
+                             popup->anchor_x + 179,
+                             popup->anchor_y +
+                                 (popup->item_count - 1) * 14 + 3);
+    self->panel.value_popup_field = field;
+    ++self->panel.value_popup_opens;
+    return true;
+}
 static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                                    const UiEvent *ev) {
     const int id = ev->object_id;
@@ -3396,6 +3956,15 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                     for (int i = 0; i < 9; ++i)
                         if (p->build_gauges[i] >= 0)
                             *fields[i] = (int16_t)p->build_gauges[i];
+                    /* _ShowWorldDesignDLOG: a size change with
+                     * gThingsToCreate 1..4 converts to 5 (all)
+                     * after a confirm dialog; the confirm UI is
+                     * not in the port, so the conversion is
+                     * applied directly (session 29 item 4). */
+                    if (p->world_size_code !=
+                            self->sim->gWorldSize &&
+                        self->sim->gThingsToCreate != 5)
+                        self->sim->gThingsToCreate = 5;
                     self->sim->gWorldSize = (int16_t)p->world_size_code;
                     MainLoop_tutor_response(self, 0x4fb, 0x96);
                     main_loop_dialog_action(self, 3,
@@ -3468,6 +4037,10 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                             ev->y + p->origin_y);
                 return true;
             }
+            /* Session 29 item 5: arrows open the original
+             * type-6 value popup when its payload is present. */
+            if (main_loop_value_popup_open(self, panel, ev))
+                return true;
             /* Popup arrows only (format id + 3): step the field
              * the row actually shows, clamped to its range.
              * Shift steps down.  Label clicks are help. */
@@ -3563,6 +4136,11 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
             }
             if (!p->genome_scratch_valid)
                 main_loop_genome_load(self, plant);
+            /* Session 29 item 5: discrete fields open the
+             * original popup (gender/turn/die-off/children,
+             * plant gender/structure/seeds/season). */
+            if (main_loop_value_popup_open(self, panel, ev))
+                return true;
             uint8_t *sp = p->genome_scratch_proto;
             uint8_t *si = p->genome_scratch_inner;
             if (!plant && id >= 0xe66 && id <= 0xe7c) {
@@ -3930,6 +4508,16 @@ int MainLoop_hold_repeat_tick(MainLoop *self, bool mouse_down) {
         self->hold_repeat.armed = false;
         return 0;
     }
+    /* Session 29 item 7: a press that opened a value popup
+     * also armed the stepper repeat (physics arrows are
+     * steppers); the repeat press would land on the open
+     * popup and cancel/apply it before the user picks.
+     * The popup owns the press until it completes. */
+    if (self->panel.value_popup.open &&
+        !self->panel.value_popup.finished) {
+        self->hold_repeat.armed = false;
+        return 0;
+    }
     while (self->hold_repeat.armed &&
            self->clock_ms >= self->hold_repeat.next_ms) {
         UiEvent ev = self->hold_repeat.event;
@@ -3979,6 +4567,27 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
         return false;
     }
     ++self->panel.clicks;
+    if (self->panel.value_popup.open &&
+        !self->panel.value_popup.finished) {
+        /* Session 29 item 5: press completes the value popup
+         * (TrackPopupMenu semantics: pick applies, click
+         * elsewhere cancels, either way consumed). */
+        CensusPopupState *popup = &self->panel.value_popup;
+        const int choice = census_popup_menu_hit(
+            popup, ev->x + self->panel.origin_x,
+            ev->y + self->panel.origin_y);
+        census_popup_choose(popup, choice);
+        if (choice >= 1 && self->panel.value_popup_field >= 0) {
+            value_popup_apply(self, self->panel.value_popup_field,
+                              choice);
+            ++self->panel.value_popup_choices;
+        }
+        popup->open = false;
+        self->panel.value_popup_field = -1;
+        ++self->panel.click_actions;
+        main_loop_panel_redraw_flag(self, panel, 1);
+        return true;
+    }
     if (main_loop_is_stepper(panel, ev->object_id)) {
         self->hold_repeat.armed = true;
         self->hold_repeat.event = *ev;
@@ -4527,7 +5136,9 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 *var = (int16_t)frac;
                 changed = true;
             } else if (peak) {
-                *peak = (int16_t)((*peak + 0x40) & 0xc0);
+                /* Session 29 item 5: _ProcClimateLab popup 38. */
+                if (!main_loop_value_popup_open(self, panel, ev))
+                    *peak = (int16_t)((*peak + 0x40) & 0xc0);
                 changed = true;
             }
             break;

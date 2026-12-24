@@ -481,8 +481,13 @@ static void test_disc(const char *dir) {
                         &draw_stats, &stats, &hits);
                     break;
                 case 19:
-                    draw_climate_lab_window(&fb, &ctx, w, 0, 0, NULL,
-                                            &draw_stats, &stats, &hits);
+                    {
+                        const ClimateLabPattern pattern = {
+                            {200, 128, 64}, {0x00, 0x40, 0x80}};
+                        draw_climate_lab_window(
+                            &fb, &ctx, w, 0, 0, NULL, &pattern,
+                            &draw_stats, &stats, &hits);
+                    }
                     break;
                 default:
                     draw_edit_window(&fb, &ctx, w, 0, 0, 0, 0, &layers,

@@ -354,6 +354,21 @@ typedef struct {
         struct { int key; bool value; } *data;
         size_t size, cap;
     } selected_overrides;
+    /* Session 29 item 5: bitmap picture overrides by object
+     * id (_win_SetObjBitmap); value -1 hides the bitmap
+     * (_win_MakeObjInvisible). */
+    struct {
+        struct { int key; int value; } *data;
+        size_t size, cap;
+    } bitmap_overrides;
+    /* Session 29 item 6: text foreground colour overrides by
+     * object id (the original sets _PmForeColor around some
+     * _win_SetObjText draws, e.g. ClimateLab peak labels in
+     * colour 0xd). */
+    struct {
+        struct { int key; int value; } *data;
+        size_t size, cap;
+    } text_color_overrides;
     /* Custom-area (type 1) hook: map/edit/dashboard surfaces. */
     UiDrawCustomDrawHook custom_draw;
     bool fill_window_background; /* reconstructed erase */
@@ -369,6 +384,13 @@ void DrawOptions_set_gauge_value(DrawOptions *self, int object_id,
                                  int value);
 void DrawOptions_set_selected_override(DrawOptions *self, int object_id,
                                        bool selected);
+void DrawOptions_set_bitmap_override(DrawOptions *self, int object_id,
+                                     int picture_id);
+void DrawOptions_set_text_color_override(DrawOptions *self,
+                                         int object_id, int color);
+/* Picture id override for object_id, -1 = hide, -2 = none. */
+int DrawOptions_bitmap_override(const DrawOptions *self,
+                                int object_id);
 /* Session 26: clear per-frame live overrides (text/gauge/selected)
  * before repopulating from sim state; hooks/flags are kept. */
 void DrawOptions_clear_overrides(DrawOptions *self);
@@ -476,6 +498,8 @@ typedef struct {
     bool have_clock;
     int tick, day, year;
     int clock_permille; /* time of day 0..1000 for clock hands */
+    int season_quarter; /* _gTheSeason >> 6, 0..3 (session 29
+                           item 5: season picture 7340+q) */
     SlString species_name; /* dropdown selected name */
     SlString species_kind; /* Plant/Animal line above name */
     SlString species_info; /* info box under TICK/DAY/YEAR */

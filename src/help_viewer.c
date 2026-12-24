@@ -720,9 +720,11 @@ void WinHelpPicture_init(WinHelpPicture *self) {
     memset(self, 0, sizeof *self);
     self->picture_number = -1;
     sl_string_init(&self->internal_name);
+    sl_string_init(&self->object_text);
 }
 void WinHelpPicture_free(WinHelpPicture *self) {
     sl_string_free(&self->internal_name);
+    sl_string_free(&self->object_text);
     WinHelpPicture_init(self);
 }
 void WinHelpTopic_init(WinHelpTopic *self) {
@@ -732,6 +734,8 @@ void WinHelpTopic_init(WinHelpTopic *self) {
     SL_VEC_INIT(self->macros);
     SL_VEC_INIT(self->hotspots);
     SL_VEC_INIT(self->pictures);
+    SL_VEC_INIT(self->record_refs);
+    SL_VEC_INIT(self->record_plain_offsets);
     self->browse_prev = -1;
     self->browse_next = -1;
 }
@@ -747,11 +751,14 @@ void WinHelpTopic_free(WinHelpTopic *self) {
     for (size_t i = 0; i < self->pictures.size; ++i)
         WinHelpPicture_free(&self->pictures.data[i]);
     SL_VEC_FREE(self->pictures);
+    SL_VEC_FREE(self->record_refs);
+    SL_VEC_FREE(self->record_plain_offsets);
     WinHelpTopic_init(self);
 }
 void WinHelpKeyword_init(WinHelpKeyword *self) {
     sl_string_init(&self->keyword);
     SL_VEC_INIT(self->topic_refs);
+    self->set = -1;
 }
 void WinHelpKeyword_free(WinHelpKeyword *self) {
     sl_string_free(&self->keyword);
@@ -831,7 +838,12 @@ static bool parse_paragraph_info(SlConstByteSpan d, size_t *pos) {
     if (*pos + 6 > d.size) return false;
     const uint16_t bits = rd16(d, *pos + 4);
     *pos += 6;
-    if (bits & 0xf000u) return false; /* undocumented bits */
+    /* Bits 0x2000/0x4000 are MediaView paragraph flags with no
+     * optional field (session 29 item 6: every MVB paragraph
+     * carries one or both, and the standard optional fields
+     * for the low bits then consume exactly).  0x1000/0x8000
+     * remain undocumented and rejected. */
+    if (bits & 0x9000u) return false;
     int64_t lv = 0;
     int32_t sv = 0;
     uint32_t uv = 0;
@@ -983,6 +995,56 @@ static bool parse_command_stream(RecordParse *rp) {
                 }
             } else if (pic.type == 5) {
                 pic.embedded = true;
+                /* MediaView embedded object: 6 zero bytes then
+                 * an ASCII object command, NUL-terminated
+                 * (disc-exact on all 448 MVB objects).  Bitmap
+                 * objects name a .bmp internal file; record the
+                 * first such name so the viewer can draw it. */
+                const uint8_t *obj = rp->data1.data + rp->pos1;
+                const size_t text_at =
+                    size >= 6 && obj[0] == 0 && obj[1] == 0 &&
+                            obj[2] == 0 && obj[3] == 0 &&
+                            obj[4] == 0 && obj[5] == 0
+                        ? 6
+                        : 0;
+                size_t obj_len = text_at;
+                while (obj_len < (size_t)size &&
+                       obj[obj_len] != 0)
+                    ++obj_len;
+                if (obj_len > text_at)
+                    sl_string_assign_n(
+                        &pic.object_text,
+                        (const char *)obj + text_at,
+                        obj_len - text_at);
+                const char *cmd = sl_string_cstr(&pic.object_text);
+                for (size_t i = 0; cmd[i]; ++i) {
+                    if ((cmd[i] == '.' ) &&
+                        (cmd[i + 1] == 'b' || cmd[i + 1] == 'B') &&
+                        (cmd[i + 2] == 'm' || cmd[i + 2] == 'M') &&
+                        (cmd[i + 3] == 'p' || cmd[i + 3] == 'P')) {
+                        size_t begin = i;
+                        while (begin > 0 &&
+                               ((cmd[begin - 1] >= 'a' &&
+                                 cmd[begin - 1] <= 'z') ||
+                                (cmd[begin - 1] >= 'A' &&
+                                 cmd[begin - 1] <= 'Z') ||
+                                (cmd[begin - 1] >= '0' &&
+                                 cmd[begin - 1] <= '9') ||
+                                cmd[begin - 1] == '_'))
+                            --begin;
+                        if (begin < i) {
+                            sl_string_assign_n(
+                                &pic.internal_name, cmd + begin,
+                                i + 4 - begin);
+                            pic.internal_exists =
+                                winhelp_find(&rp->doc->file,
+                                             sl_string_cstr(
+                                                 &pic.internal_name)) !=
+                                NULL;
+                        }
+                        break;
+                    }
+                }
             } else {
                 goto pic_fail;
             }
@@ -1137,11 +1199,40 @@ static bool parse_text_record(WinHelpDocument *doc,
         rp.pos1 += (size_t)columns * 4;
         int32_t prev_column = -2;
         for (;;) {
-            if (rp.pos1 + 5 > data1.size) return false;
+            /* Cell header: i16 column + 3 bytes.  MediaView
+             * cells carry u8 1 + a clong cell length there
+             * (disc-exact on all 6867 MVB cells) and the
+             * terminator is a bare i16 -1 at the record end;
+             * the documented HC31 form pads the terminator to
+             * the full 5-byte header.  Accept both, and when
+             * the length form is present require the cell
+             * content to consume it exactly. */
+            if (rp.pos1 + 2 > data1.size) return false;
             const int16_t column =
                 (int16_t)rd16(data1, rp.pos1);
+            if (column < 0) {
+                if (rp.pos1 + 2 == data1.size) {
+                    rp.pos1 += 2;
+                    break;
+                }
+                if (rp.pos1 + 5 > data1.size) return false;
+                rp.pos1 += 5;
+                break;
+            }
+            if (rp.pos1 + 5 > data1.size) return false;
+            const bool length_form = data1.data[rp.pos1 + 2] == 1;
+            int64_t cell_length = -1;
+            size_t cell_end = 0;
+            if (length_form) {
+                size_t lp = rp.pos1 + 3;
+                if (!rd_clong(data1, &lp, &cell_length) ||
+                    lp != rp.pos1 + 5 || cell_length < 0 ||
+                    (uint64_t)cell_length >
+                        data1.size - (rp.pos1 + 5))
+                    return false;
+                cell_end = rp.pos1 + 5 + (size_t)cell_length;
+            }
             rp.pos1 += 5;
-            if (column < 0) break;
             if (prev_column != -2)
                 sl_string_push(&topic->plain_text,
                                column <= prev_column ? '\n'
@@ -1150,7 +1241,9 @@ static bool parse_text_record(WinHelpDocument *doc,
             if (!parse_paragraph_info(data1, &rp.pos1))
                 return false;
             if (!parse_command_stream(&rp)) return false;
+            if (length_form && rp.pos1 != cell_end) return false;
         }
+        if (rp.pos1 != data1.size) return false;
     } else {
         if (!parse_paragraph_info(data1, &rp.pos1)) return false;
         if (!parse_command_stream(&rp)) return false;
@@ -1165,17 +1258,30 @@ static bool parse_text_record(WinHelpDocument *doc,
     return true;
 }
 
-static bool parse_keywords(WinHelpDocument *doc, SlString *error) {
-    const WinHelpEntry *btree = winhelp_find(&doc->file, "|KWBTREE");
+/* One keyword index set: |KWBTREE/|KWDATA (HLP, set -1) or
+ * |nKWBTREE/|nKWDATA (MVB sets 0..4).  Same i24 grammar;
+ * refs are TOPICOFFSETs (HC31/MVB) or TOPICPOS (HC30). */
+static bool parse_keyword_set(WinHelpDocument *doc, int set,
+                              SlString *error) {
+    char btree_name[16], data_name[16];
+    if (set < 0) {
+        snprintf(btree_name, sizeof btree_name, "|KWBTREE");
+        snprintf(data_name, sizeof data_name, "|KWDATA");
+    } else {
+        snprintf(btree_name, sizeof btree_name, "|%dKWBTREE", set);
+        snprintf(data_name, sizeof data_name, "|%dKWDATA", set);
+    }
+    const WinHelpEntry *btree = winhelp_find(&doc->file, btree_name);
     if (!btree) return true;
-    const WinHelpEntry *kwdata = winhelp_find(&doc->file, "|KWDATA");
-    if (!kwdata) return fail(error, "|KWBTREE without |KWDATA");
+    const WinHelpEntry *kwdata = winhelp_find(&doc->file, data_name);
+    if (!kwdata) return fail(error, "keyword btree without data");
     const SlConstByteSpan data = winhelp_entry_data(&doc->file, btree);
     const SlConstByteSpan refs = winhelp_entry_data(&doc->file, kwdata);
     BTreeHeader hdr;
     if (!btree_header(data, &hdr) ||
         strcmp(hdr.structure, "i24") != 0)
-        return fail(error, "bad |KWBTREE header");
+        return fail(error, "bad keyword btree header");
+    size_t parsed = 0;
     for (uint16_t pg = 0; pg < hdr.total_pages; ++pg) {
         const size_t p = 38 + (size_t)pg * hdr.page_size;
         const uint16_t unused = rd16(data, p);
@@ -1203,6 +1309,7 @@ static bool parse_keywords(WinHelpDocument *doc, SlString *error) {
             while (data.data[end] != 0) ++end;
             WinHelpKeyword kw;
             WinHelpKeyword_init(&kw);
+            kw.set = set;
             sl_string_assign_n(&kw.keyword,
                                (const char *)data.data + q, end - q);
             const uint16_t nrefs = rd16(data, end + 1);
@@ -1215,11 +1322,20 @@ static bool parse_keywords(WinHelpDocument *doc, SlString *error) {
                 SL_VEC_PUSH(kw.topic_refs,
                             rd32(refs, off + (size_t)r * 4));
             SL_VEC_PUSH(doc->keywords, kw);
+            ++parsed;
             q = end + 7;
         }
     }
-    if (doc->keywords.size != hdr.total_entries)
+    if (parsed != hdr.total_entries)
         return fail(error, "keyword count mismatch");
+    ++doc->keyword_set_count;
+    return true;
+}
+
+static bool parse_keywords(WinHelpDocument *doc, SlString *error) {
+    if (!parse_keyword_set(doc, -1, error)) return false;
+    for (int set = 0; set < 5; ++set)
+        if (!parse_keyword_set(doc, set, error)) return false;
     return true;
 }
 
@@ -1240,6 +1356,8 @@ bool winhelp_document_open(SlConstByteSpan bytes,
     }
     doc.minor = sys.minor;
     doc.flags = sys.flags;
+    doc.is_mvb = sys.minor == 27 ||
+                 winhelp_find(&doc.file, "|MVINDEX") != NULL;
     if (!topic_geometry(&doc.file, &doc.hc30, &doc.block_size,
                         &doc.lz77)) {
         fail(error, "unsupported |SYSTEM compression flags");
@@ -1485,6 +1603,16 @@ bool winhelp_document_open(SlConstByteSpan bytes,
                             char_cum;
                     }
                     uint32_t topic_length = 0;
+                    /* Record start reference for keyword /
+                     * context navigation into the topic. */
+                    SL_VEC_PUSH(topic->record_refs,
+                                doc.hc30
+                                    ? pos
+                                    : block *
+                                              WINHELP_TOPICOFFSET_STRIDE +
+                                          char_cum);
+                    SL_VEC_PUSH(topic->record_plain_offsets,
+                                topic->plain_text.size);
                     ok = parse_text_record(&doc, topic, type, data1,
                                            data2_span,
                                            &topic_length);
@@ -1545,25 +1673,83 @@ const WinHelpTopic *winhelp_document_topic_by_ref(
         if (self->topics.data[i].topic_offset == topic_ref)
             return &self->topics.data[i];
     }
-    if (!self->hc30) {
-        /* A reference into the middle of a topic (keyword in
-         * mid-topic) opens the containing topic: same block,
-         * greatest topic offset not past the reference. */
-        const WinHelpTopicOffset want =
-            winhelp_topic_offset_decode(topic_ref);
+    if (!self->hc30 &&
+        (uint64_t)topic_ref <
+            (uint64_t)self->block_count *
+                WINHELP_TOPICOFFSET_STRIDE) {
+        /* A reference into the middle of a topic (keyword or
+         * context data) opens the containing topic:
+         * topic_offsets are monotonic in document order, so
+         * the greatest offset not past the reference is the
+         * container.  MVB chapters span many blocks, so the
+         * container may start in an earlier block; references
+         * past the whole |TOPIC stream resolve to nothing. */
         const WinHelpTopic *best = NULL;
         for (size_t i = 0; i < self->topics.size; ++i) {
             const WinHelpTopic *t = &self->topics.data[i];
-            const WinHelpTopicOffset have =
-                winhelp_topic_offset_decode(t->topic_offset);
-            if (have.block == want.block &&
-                t->topic_offset <= topic_ref &&
+            if (t->topic_offset <= topic_ref &&
                 (!best || t->topic_offset > best->topic_offset))
                 best = t;
         }
         return best;
     }
     return NULL;
+}
+
+static char ascii_lower(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+}
+static bool contains_ci(const char *haystack, size_t hay_size,
+                        const char *needle, size_t needle_size,
+                        size_t *offset_out) {
+    if (needle_size == 0 || needle_size > hay_size) return false;
+    for (size_t i = 0; i + needle_size <= hay_size; ++i) {
+        size_t j = 0;
+        while (j < needle_size &&
+               ascii_lower(haystack[i + j]) ==
+                   ascii_lower(needle[j]))
+            ++j;
+        if (j == needle_size) {
+            if (offset_out) *offset_out = i;
+            return true;
+        }
+    }
+    return false;
+}
+size_t winhelp_document_search(const WinHelpDocument *self,
+                               const char *query,
+                               WinHelpSearchHit *out, size_t cap) {
+    if (!self || !query || !query[0]) return 0;
+    const size_t qlen = strlen(query);
+    size_t total = 0;
+    for (size_t t = 0; t < self->topics.size; ++t) {
+        const WinHelpTopic *topic = &self->topics.data[t];
+        if (contains_ci(sl_string_cstr(&topic->title),
+                        topic->title.size, query, qlen, NULL)) {
+            if (out && total < cap) {
+                out[total].topic_index = t;
+                out[total].plain_offset = 0;
+            }
+            ++total;
+        }
+        size_t from = 0;
+        for (;;) {
+            size_t at = 0;
+            if (from > topic->plain_text.size ||
+                !contains_ci(
+                    sl_string_cstr(&topic->plain_text) + from,
+                    topic->plain_text.size - from, query, qlen,
+                    &at))
+                break;
+            if (out && total < cap) {
+                out[total].topic_index = t;
+                out[total].plain_offset = from + at;
+            }
+            ++total;
+            from += at + 1;
+        }
+    }
+    return total;
 }
 
 const WinHelpTopic *winhelp_document_contents(
@@ -1826,6 +2012,42 @@ bool winhelp_view_open_context_id(WinHelpView *self,
         winhelp_document_topic_by_context_id(doc, context_id),
         wrap_width);
 }
+bool winhelp_view_open_topic_at(WinHelpView *self,
+                                const WinHelpDocument *doc,
+                                const WinHelpTopic *topic,
+                                size_t plain_offset,
+                                size_t wrap_width) {
+    if (!winhelp_view_open_topic(self, doc, topic, wrap_width))
+        return false;
+    /* The last line starting at or before the offset
+     * contains it. */
+    size_t line = 0;
+    for (size_t i = 0; i < self->line_offsets.size; ++i) {
+        if (self->line_offsets.data[i] <= plain_offset) line = i;
+        else break;
+    }
+    self->scroll_line = line;
+    return true;
+}
+bool winhelp_view_open_ref(WinHelpView *self,
+                           const WinHelpDocument *doc,
+                           uint32_t topic_ref, size_t wrap_width) {
+    if (!doc) return false;
+    const WinHelpTopic *topic =
+        winhelp_document_topic_by_ref(doc, topic_ref);
+    if (!topic) return false;
+    /* Scroll to the last record starting at or before the
+     * reference (chapter-interior keyword/context target). */
+    size_t plain_offset = 0;
+    for (size_t i = 0; i < topic->record_refs.size; ++i) {
+        if (topic->record_refs.data[i] <= topic_ref)
+            plain_offset = topic->record_plain_offsets.data[i];
+        else
+            break;
+    }
+    return winhelp_view_open_topic_at(self, doc, topic,
+                                      plain_offset, wrap_width);
+}
 
 void winhelp_view_scroll(WinHelpView *self, int delta_lines,
                          size_t page_lines) {
@@ -1871,8 +2093,134 @@ static uint32_t mrb_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+/* MVB .bmp internal files: Windows DIB (BITMAPFILEHEADER +
+ * BITMAPINFOHEADER), 4bpp BI_RGB or 8bpp BI_RGB/BI_RLE8,
+ * bottom-up (negative height = top-down, accepted). */
+static bool dib_bitmap_decode(SlConstByteSpan dib,
+                              WinHelpBitmap *out) {
+    if (dib.size < 54 || dib.data[0] != 'B' || dib.data[1] != 'M')
+        return false;
+    const uint32_t data_off = mrb_u32(dib.data + 10);
+    const uint32_t header_size = mrb_u32(dib.data + 14);
+    if (header_size != 40) return false;
+    const int32_t width = (int32_t)mrb_u32(dib.data + 18);
+    const int32_t raw_height = (int32_t)mrb_u32(dib.data + 22);
+    const int planes = mrb_u16(dib.data + 26);
+    const int bit_count = mrb_u16(dib.data + 28);
+    const uint32_t compression = mrb_u32(dib.data + 30);
+    const uint32_t colors_used = mrb_u32(dib.data + 46);
+    if (width <= 0 || width > 8192 || raw_height == 0 ||
+        raw_height > 8192 || raw_height < -8192 || planes != 1)
+        return false;
+    const int height = raw_height < 0 ? -raw_height : raw_height;
+    const bool top_down = raw_height < 0;
+    if (bit_count != 4 && bit_count != 8) return false;
+    if (compression != 0 && !(bit_count == 8 && compression == 1))
+        return false;
+    const size_t palette_count =
+        colors_used ? colors_used : (size_t)1 << bit_count;
+    if (palette_count > 256) return false;
+    const size_t palette_off = 14 + header_size;
+    if (palette_off + palette_count * 4 > dib.size ||
+        data_off < palette_off + palette_count * 4 ||
+        data_off > dib.size)
+        return false;
+    WinHelpBitmap result;
+    WinHelpBitmap_init(&result);
+    result.width = width;
+    result.height = height;
+    result.stored_width = width;
+    result.stored_height = height;
+    result.data_size_field = mrb_u32(dib.data + 34);
+    result.bit_count = bit_count;
+    result.palette_count = palette_count;
+    for (size_t i = 0; i < palette_count; ++i) {
+        const uint8_t *e = dib.data + palette_off + i * 4;
+        result.palette[i][0] = e[2];
+        result.palette[i][1] = e[1];
+        result.palette[i][2] = e[0];
+    }
+    sl_bytes_resize(&result.pixels, (size_t)width * height);
+    bool ok = true;
+    if (compression == 0) {
+        const size_t stride =
+            (((size_t)width * bit_count + 31) / 32) * 4;
+        if (data_off + stride * (size_t)height > dib.size)
+            ok = false;
+        else {
+            for (int y = 0; y < height; ++y) {
+                const int src_y = top_down ? y : height - 1 - y;
+                const uint8_t *row =
+                    dib.data + data_off + (size_t)src_y * stride;
+                for (int x = 0; x < width; ++x) {
+                    uint8_t v;
+                    if (bit_count == 8) {
+                        v = row[x];
+                    } else {
+                        const uint8_t byte = row[x / 2];
+                        v = (x & 1) ? (byte & 0x0f) : (byte >> 4);
+                    }
+                    result.pixels.data[(size_t)y * width + x] = v;
+                }
+            }
+        }
+    } else {
+        /* BI_RLE8: rows are addressed bottom-up; the cursor
+         * starts at the bottom row.  Disc streams end with
+         * 0,0 (end of line) 0,1 (end of bitmap) and a zero
+         * pad pair, all accepted. */
+        size_t i = data_off;
+        int x = 0, y = height - 1;
+        bool done = false;
+        while (ok && !done) {
+            if (i + 2 > dib.size) { ok = false; break; }
+            const uint8_t count = dib.data[i];
+            const uint8_t value = dib.data[i + 1];
+            i += 2;
+            if (count > 0) {
+                if (y < 0 || x + count > width) { ok = false; break; }
+                for (int k = 0; k < count; ++k)
+                    result.pixels.data[(size_t)y * width + x++] =
+                        value;
+            } else if (value == 0) {
+                x = 0;
+                --y;
+            } else if (value == 1) {
+                done = true;
+            } else if (value == 2) {
+                if (i + 2 > dib.size) { ok = false; break; }
+                x += dib.data[i];
+                y -= dib.data[i + 1];
+                i += 2;
+                if (x > width || y < -1) ok = false;
+            } else {
+                if (y < 0 || x + value > width ||
+                    i + value > dib.size) {
+                    ok = false;
+                    break;
+                }
+                for (int k = 0; k < value; ++k)
+                    result.pixels.data[(size_t)y * width + x++] =
+                        dib.data[i + k];
+                i += value + (value & 1);
+            }
+        }
+        if (ok && top_down) ok = false; /* RLE is bottom-up */
+    }
+    if (!ok) {
+        WinHelpBitmap_free(&result);
+        return false;
+    }
+    WinHelpBitmap_free(out);
+    *out = result;
+    return true;
+}
+
 bool winhelp_bitmap_decode(SlConstByteSpan mrb, WinHelpBitmap *out) {
-    if (!out || mrb.size < 100) return false;
+    if (!out) return false;
+    if (mrb.size >= 2 && mrb.data[0] == 'B' && mrb.data[1] == 'M')
+        return dib_bitmap_decode(mrb, out);
+    if (mrb.size < 100) return false;
     const uint16_t magic = mrb_u16(mrb.data);
     if (magic != 0x506c && magic != 0x706c) return false;
     if (mrb.data[2] != 1) return false;
@@ -1887,12 +2235,25 @@ bool winhelp_bitmap_decode(SlConstByteSpan mrb, WinHelpBitmap *out) {
         return false;
     const int width = stored_w * 96 / xdpi;
     const int height = stored_h * 96 / ydpi;
-    if (width <= 0 || height <= 0) return false;
+    if (width <= 0 || height <= 0 || width > 8192 ||
+        height > 8192)
+        return false;
+    /* HLP form: bitCount byte 8, 16-entry palette, 4bpp.
+     * MVB |bm form: bitCount byte 0x10, 256-entry palette,
+     * 8bpp.  Pixel data starts at image_off + the u32 at
+     * image+20 in both forms (0x5c / 0x41c on disc), which
+     * also bounds the palette. */
+    const bool eight_bpp = im[7] == 0x10;
+    if (im[7] != 8 && !eight_bpp) return false;
+    const size_t palette_count = eight_bpp ? 256 : 16;
     const size_t palette_off = image_off + 28;
-    const size_t data_off = palette_off + 16 * 4;
-    if (data_off > mrb.size) return false;
+    const size_t data_off = image_off + mrb_u32(im + 20);
+    if (data_off < palette_off + palette_count * 4 ||
+        data_off > mrb.size)
+        return false;
     /* DIB rows are 4-byte aligned. */
-    const size_t stride = (((size_t)width * 4 + 31) / 32) * 4;
+    const size_t stride =
+        (((size_t)width * (eight_bpp ? 8 : 4) + 31) / 32) * 4;
     SlBytes packed;
     sl_bytes_init(&packed);
     const size_t packed_size = stride * (size_t)height;
@@ -1946,7 +2307,9 @@ bool winhelp_bitmap_decode(SlConstByteSpan mrb, WinHelpBitmap *out) {
     result.stored_width = stored_w;
     result.stored_height = stored_h;
     result.data_size_field = mrb_u32(im + 16);
-    for (int i = 0; i < 16; ++i) {
+    result.bit_count = eight_bpp ? 8 : 4;
+    result.palette_count = palette_count;
+    for (size_t i = 0; i < palette_count; ++i) {
         const uint8_t *e = mrb.data + palette_off + i * 4;
         result.palette[i][0] = e[2];
         result.palette[i][1] = e[1];
@@ -1958,9 +2321,14 @@ bool winhelp_bitmap_decode(SlConstByteSpan mrb, WinHelpBitmap *out) {
         const uint8_t *row =
             packed.data + (size_t)(height - 1 - y) * stride;
         for (int x = 0; x < width; ++x) {
-            const uint8_t byte = row[x / 2];
-            result.pixels.data[(size_t)y * width + x] =
-                (x & 1) ? (byte & 0x0f) : (byte >> 4);
+            uint8_t v;
+            if (eight_bpp) {
+                v = row[x];
+            } else {
+                const uint8_t byte = row[x / 2];
+                v = (x & 1) ? (byte & 0x0f) : (byte >> 4);
+            }
+            result.pixels.data[(size_t)y * width + x] = v;
         }
     }
     sl_bytes_free(&packed);

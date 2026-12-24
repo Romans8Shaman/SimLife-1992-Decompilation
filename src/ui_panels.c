@@ -3,6 +3,8 @@
  * and disassembly cited there. */
 #include "ui_panels.h"
 
+#include "engine.h" /* lookup_sine */
+
 #include <stdlib.h>
 
 /* ---- Primitives ---------------------------------------------------- */
@@ -824,9 +826,27 @@ void draw_census_diversity_window(Framebuffer *fb, DrawContext *ctx,
     }
 }
 
+int climate_pattern_offset(int var, int peak, int x, int width) {
+    if (width <= 0 || x < 0) return 0;
+    if (var < 0) var = 0;
+    if (var > 255) var = 255;
+    int32_t angle;
+    switch (peak & 0xff) {
+        case 0x00: angle = 0x6487f; break;
+        case 0x40: angle = 0; break;
+        case 0x80: angle = -0x6487f; break;
+        case 0xc0: angle = 0xc90fe; break;
+        default: angle = 0; break; /* original: uninitialised */
+    }
+    angle += (int32_t)(0x1921fb / width) * x;
+    const int32_t denominator = var ? 0xb1642 / var : 0xb1642;
+    return lookup_sine(angle) / denominator;
+}
+
 void draw_climate_lab_window(Framebuffer *fb, DrawContext *ctx,
                              const WindowDef *window, int origin_x,
                              int origin_y, const PanelTileHook *hook,
+                             const ClimateLabPattern *pattern,
                              DrawStats *draw_stats, PanelStats *stats,
                              HitRectVec *hits) {
     if (!fb || !ctx || !window) return;
@@ -834,6 +854,35 @@ void draw_climate_lab_window(Framebuffer *fb, DrawContext *ctx,
     RectI r;
     if (panel_object_rect(window, 0x1311, origin_x, origin_y, &r)) {
         panel_draw_tile(fb, hook, 0xb, r.left, r.top, stats);
+        if (stats) stats->objects_overlaid++;
+    }
+    if (!pattern) return;
+    static const int kObject[3] = {0x1312, 0x1313, 0x1314};
+    static const uint8_t kColor[3] = {0xb, 2, 1};
+    for (int i = 0; i < 3; ++i) {
+        if (!panel_object_rect(window, kObject[i], origin_x,
+                               origin_y, &r))
+            continue;
+        /* Helper geometry: width = right-left (200 on disc),
+         * points left..left+width-1, axes to right/bottom. */
+        const int width = r.right - r.left;
+        const int mid_y = r.top + (r.bottom - r.top) / 2;
+        if (width <= 0) continue;
+        panel_draw_line(fb, r.left, mid_y, r.right, mid_y, 0);
+        int prev_x = r.left;
+        int prev_y = mid_y + climate_pattern_offset(
+                                 pattern->var[i], pattern->peak[i],
+                                 0, width);
+        for (int x = 1; x < width; ++x) {
+            const int y = mid_y + climate_pattern_offset(
+                                      pattern->var[i],
+                                      pattern->peak[i], x, width);
+            panel_draw_line(fb, prev_x, prev_y, r.left + x, y,
+                            kColor[i]);
+            prev_x = r.left + x;
+            prev_y = y;
+        }
+        panel_draw_line(fb, r.left, r.top, r.left, r.bottom, 0);
         if (stats) stats->objects_overlaid++;
     }
 }

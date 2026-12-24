@@ -309,7 +309,17 @@ int World_populate_species(World *self, bool is_animal, int species,
                            int count, int placement, int grouping);
 int World_kill_species(World *self, bool is_animal, int species,
                        int count);
+/* Session 29 item 4: Build World OK tail (_ShowWorldDesignDLOG
+ * wipe/alloc semantics) + _BuildAWorld terrain chain.  Gauge,
+ * option (gThingsToCreate/gMakeLakes/gShowWorldSteps, modifier
+ * keys) and size fields are read from SimState; size_code is the
+ * dialog's pending size (0/1/4/0x10).  See
+ * notes/session29_item4_build_world.md. */
 void World_build_world(World *self, int size_code);
+/* _PrePopulateTheWorld(animal_groups, plant_groups): grouping 9,
+ * per-species placement, gDefs place counts by world size. */
+void World_pre_populate(World *self, int animal_groups,
+                        int plant_groups);
 size_t World_species_alive(const World *self, bool is_animal,
                            int species);
 /* Session 23 item 5: SpeciesLab/BiologyLab world operations.

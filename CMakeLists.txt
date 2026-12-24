@@ -88,6 +88,7 @@ add_library(simlife_core
     src/genome.c
     src/engine_loops.c
     src/dump.c
+    src/orig_strings.c
     src/iso9660.c)
 target_include_directories(simlife_core PUBLIC src)
 simlife_warnings(simlife_core)
@@ -959,4 +960,76 @@ if(BUILD_TESTING)
              COMMAND session28_item6_test)
   endif()
   set_tests_properties(session28_item6_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 29 item 4: Build World terrain generation
+# (_BuildAWorld chain determinism/params/phases/dialog/save).
+if(BUILD_TESTING)
+  add_executable(session29_item4_test
+      tests/session29_item4_test.c)
+  target_link_libraries(session29_item4_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session29_item4_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session29_item4_test
+             COMMAND session29_item4_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session29_item4_test
+             COMMAND session29_item4_test)
+  endif()
+  set_tests_properties(session29_item4_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 29 item 5: evidence remainder wiring (orig strings
+# registry, value popups, bitmap overrides, disc counts).
+if(BUILD_TESTING)
+  add_executable(session29_item5_test
+      tests/session29_item5_test.c)
+  target_link_libraries(session29_item5_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session29_item5_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session29_item5_test
+             COMMAND session29_item5_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session29_item5_test
+             COMMAND session29_item5_test)
+  endif()
+  set_tests_properties(session29_item5_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 29 item 6: MVB grammar/viewer + Climate layout.
+if(BUILD_TESTING)
+  add_executable(session29_item6_test
+      tests/session29_item6_test.c)
+  target_link_libraries(session29_item6_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session29_item6_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session29_item6_test
+             COMMAND session29_item6_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session29_item6_test
+             COMMAND session29_item6_test)
+  endif()
+  set_tests_properties(session29_item6_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 29 item 7: intelligent hunt at session 28-29 seams
+# (popup x hold-repeat/snapshot, build fuzz, species file ops,
+# GenePool, orig strings, climate pattern, MVB viewer, cursors).
+if(BUILD_TESTING)
+  add_executable(session29_item7_test
+      tests/session29_item7_test.c)
+  target_link_libraries(session29_item7_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session29_item7_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session29_item7_test
+             COMMAND session29_item7_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session29_item7_test
+             COMMAND session29_item7_test)
+  endif()
+  set_tests_properties(session29_item7_test PROPERTIES TIMEOUT 300)
 endif()

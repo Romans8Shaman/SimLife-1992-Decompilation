@@ -119,6 +119,8 @@ void DrawOptions_init(DrawOptions *self) {
     SL_VEC_INIT(self->text_overrides);
     SL_VEC_INIT(self->gauge_values);
     SL_VEC_INIT(self->selected_overrides);
+    SL_VEC_INIT(self->bitmap_overrides);
+    SL_VEC_INIT(self->text_color_overrides);
     self->custom_draw.fn = NULL;
     self->custom_draw.ctx = NULL;
     self->fill_window_background = true;
@@ -131,6 +133,8 @@ void DrawOptions_free(DrawOptions *self) {
     SL_VEC_FREE(self->text_overrides);
     SL_VEC_FREE(self->gauge_values);
     SL_VEC_FREE(self->selected_overrides);
+    SL_VEC_FREE(self->bitmap_overrides);
+    SL_VEC_FREE(self->text_color_overrides);
     DrawOptions_init(self);
 }
 void DrawOptions_clear_overrides(DrawOptions *self) {
@@ -139,6 +143,8 @@ void DrawOptions_clear_overrides(DrawOptions *self) {
     self->text_overrides.size = 0;
     self->gauge_values.size = 0;
     self->selected_overrides.size = 0;
+    self->bitmap_overrides.size = 0;
+    self->text_color_overrides.size = 0;
 }
 void DrawOptions_set_text_override(DrawOptions *self, int object_id,
                                    const char *text) {
@@ -207,6 +213,78 @@ void DrawOptions_set_selected_override(DrawOptions *self, int object_id,
     self->selected_overrides.size++;
     self->selected_overrides.data[lo].key = object_id;
     self->selected_overrides.data[lo].value = selected;
+}
+
+void DrawOptions_set_bitmap_override(DrawOptions *self, int object_id,
+                                     int picture_id) {
+    size_t lo = 0;
+    while (lo < self->bitmap_overrides.size &&
+           self->bitmap_overrides.data[lo].key < object_id)
+        ++lo;
+    if (lo < self->bitmap_overrides.size &&
+        self->bitmap_overrides.data[lo].key == object_id) {
+        self->bitmap_overrides.data[lo].value = picture_id;
+        return;
+    }
+    SL_VEC_RESERVE(self->bitmap_overrides,
+                   self->bitmap_overrides.size + 1);
+    if (lo < self->bitmap_overrides.size)
+        memmove(self->bitmap_overrides.data + lo + 1,
+                self->bitmap_overrides.data + lo,
+                (self->bitmap_overrides.size - lo) *
+                    sizeof *self->bitmap_overrides.data);
+    self->bitmap_overrides.size++;
+    self->bitmap_overrides.data[lo].key = object_id;
+    self->bitmap_overrides.data[lo].value = picture_id;
+}
+void DrawOptions_set_text_color_override(DrawOptions *self,
+                                         int object_id, int color) {
+    size_t lo = 0;
+    while (lo < self->text_color_overrides.size &&
+           self->text_color_overrides.data[lo].key < object_id)
+        ++lo;
+    if (lo < self->text_color_overrides.size &&
+        self->text_color_overrides.data[lo].key == object_id) {
+        self->text_color_overrides.data[lo].value = color;
+        return;
+    }
+    SL_VEC_RESERVE(self->text_color_overrides,
+                   self->text_color_overrides.size + 1);
+    if (lo < self->text_color_overrides.size)
+        memmove(self->text_color_overrides.data + lo + 1,
+                self->text_color_overrides.data + lo,
+                (self->text_color_overrides.size - lo) *
+                    sizeof *self->text_color_overrides.data);
+    self->text_color_overrides.size++;
+    self->text_color_overrides.data[lo].key = object_id;
+    self->text_color_overrides.data[lo].value = color;
+}
+static bool text_color_override_for(const DrawContext *ctx,
+                                    int object_id, int *color) {
+    const DrawOptions *o = &ctx->options;
+    for (size_t i = 0; i < o->text_color_overrides.size; ++i)
+        if (o->text_color_overrides.data[i].key == object_id) {
+            *color = o->text_color_overrides.data[i].value;
+            return true;
+        }
+    return false;
+}
+int DrawOptions_bitmap_override(const DrawOptions *self,
+                                int object_id) {
+    for (size_t i = 0; i < self->bitmap_overrides.size; ++i)
+        if (self->bitmap_overrides.data[i].key == object_id)
+            return self->bitmap_overrides.data[i].value;
+    return -2;
+}
+static bool bitmap_override_for(const DrawContext *ctx, int object_id,
+                                int *picture_id) {
+    const DrawOptions *o = &ctx->options;
+    for (size_t i = 0; i < o->bitmap_overrides.size; ++i)
+        if (o->bitmap_overrides.data[i].key == object_id) {
+            *picture_id = o->bitmap_overrides.data[i].value;
+            return true;
+        }
+    return false;
 }
 static const SlString *draw_options_text_override(const DrawOptions *self,
                                                   int object_id) {
@@ -1065,7 +1143,12 @@ bool draw_object(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
         }
         case 6:    /* bitmap (_win_DrawBitMapAtObj) */
         case 0x0d: { /* bitmap button (selected id swap) */
-            const int pic_id = object_bitmap_id(obj, selected);
+            int pic_id = object_bitmap_id(obj, selected);
+            /* Session 29 item 5: _win_SetObjBitmap override;
+             * -1 = invisible (draw nothing). */
+            const bool overridden =
+                bitmap_override_for(ctx, id, &pic_id);
+            if (overridden && pic_id < 0) break;
             const Picture *pic = DrawContext_picture(ctx, pic_id);
             if (pic) {
                 SlOptionalU8 transparent = sl_optional_u8_none();
@@ -1108,10 +1191,12 @@ bool draw_object(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
             if (!skip_text && text.size > 0) {
                 const ResolvedFont f =
                     resolve_font(&ctx->fonts, object_font_id(obj));
+                int text_color = color.fg;
+                text_color_override_for(ctx, id, &text_color);
                 const int n = draw_text_justified(
                     fb, rect,
                     sl_string_view_n(sl_string_cstr(&text), text.size), &f,
-                    color.fg,
+                    (uint8_t)text_color,
                     (obj->type == 9 || obj->type == 0x10)
                         ? sl_optional_u8_some(color.bg)
                         : sl_optional_u8_none());
@@ -1418,11 +1503,22 @@ void draw_dashboard_species_strip_ex(Framebuffer *fb, DrawContext *ctx,
             /* Manual: colour rectangle + ON/OFF toggle under icon. */
             Framebuffer_fill_rect(fb, x + 1, strip.top + 18, 15, 3,
                                   species[idx].color);
-            /* ON/OFF caption: 17px slot is narrower than the
-             * smallest loaded font's "OFF"; draw a 2px state bar
-             * (green on, red off) instead of overlapping text. */
-            Framebuffer_fill_rect(fb, x + 1, strip.top + 22, 15, 2,
-                                  species[idx].display_on ? 10 : 12);
+            /* Session 29 item 5: original ON (7356) / OFF
+             * (7357) caption pictures (_ProcRibbonEvent draws
+             * 0x1cbc + (value == 0) at the slot); the 2px
+             * state bar remains the no-data fallback. */
+            const Picture *onoff = DrawContext_picture(
+                ctx, species[idx].display_on ? 7356 : 7357);
+            if (onoff && RectI_height(strip) >= 34) {
+                blit_picture(fb, onoff, x, strip.top + 22,
+                             sl_optional_recti_none(),
+                             sl_optional_u8_none());
+                if (stats) ++stats->bitmaps_drawn;
+            } else {
+                Framebuffer_fill_rect(
+                    fb, x + 1, strip.top + 22, 15, 2,
+                    species[idx].display_on ? 10 : 12);
+            }
         }
         if (idx == selected_index)
             ui_draw_outline_inclusive(fb, cell, 0x0d, 2);
@@ -1625,9 +1721,16 @@ void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
                          sl_optional_recti_none(), sl_optional_u8_none());
             if (stats) ++stats->bitmaps_drawn;
             if (opts->have_clock) {
-                /* Session 26: sun/moon hand in the pentagon gauge.
-                 * Angle from time of day; noon at top.  Integer
-                 * trig table (16 directions) avoids libm in draw. */
+                /* Session 29 item 5: _win_DrawRibbon clock --
+                 * face 7346 (0x1cb2), sun 7344 and moon 7345
+                 * mask pictures at opposite ends of the
+                 * time-of-day angle; at tick 0 the season
+                 * picture 7340+(_gTheSeason>>6) replaces the
+                 * hands at the moon position.  Positions use
+                 * the session-26 16-direction table (geometry
+                 * reconstructed, pictures original).  The
+                 * invented hand remains only as no-data
+                 * fallback. */
                 static const int kDir[16][2] = {
                     {0,-10},{4,-9},{7,-7},{9,-4},{10,0},{9,4},{7,7},
                     {4,9},{0,10},{-4,9},{-7,7},{-9,4},{-10,0},
@@ -1638,12 +1741,53 @@ void draw_main_screen_at(Framebuffer *fb, DrawContext *ctx,
                 if (dir < 0) dir += 16;
                 const int ex = cx + kDir[dir][0] * 2;
                 const int ey = cy + kDir[dir][1] * 2;
-                for (int i = 0; i <= 20; ++i) {
-                    const int px = cx + (ex - cx) * i / 20;
-                    const int py = cy + (ey - cy) * i / 20;
-                    Framebuffer_fill_rect(fb, px - 1, py - 1, 3, 3, 12);
+                const int mx = cx - kDir[dir][0] * 2;
+                const int my = cy - kDir[dir][1] * 2;
+                bool drew_pics = false;
+                if (opts->tick == 0) {
+                    const Picture *season = DrawContext_picture(
+                        ctx, 7340 + (opts->season_quarter & 3));
+                    if (season) {
+                        blit_picture(fb, season,
+                                     mx - season->width / 2,
+                                     my - season->height / 2,
+                                     sl_optional_recti_some(
+                                         clock_rect),
+                                     sl_optional_u8_some(13));
+                        if (stats) ++stats->bitmaps_drawn;
+                        drew_pics = true;
+                    }
+                } else {
+                    const Picture *sun =
+                        DrawContext_picture(ctx, 7344);
+                    const Picture *moon =
+                        DrawContext_picture(ctx, 7345);
+                    if (sun && moon) {
+                        blit_picture(fb, sun, ex - sun->width / 2,
+                                     ey - sun->height / 2,
+                                     sl_optional_recti_some(
+                                         clock_rect),
+                                     sl_optional_u8_some(13));
+                        blit_picture(fb, moon,
+                                     mx - moon->width / 2,
+                                     my - moon->height / 2,
+                                     sl_optional_recti_some(
+                                         clock_rect),
+                                     sl_optional_u8_some(13));
+                        if (stats) stats->bitmaps_drawn += 2;
+                        drew_pics = true;
+                    }
                 }
-                Framebuffer_fill_rect(fb, cx - 2, cy - 2, 5, 5, 0);
+                if (!drew_pics) {
+                    for (int i = 0; i <= 20; ++i) {
+                        const int px = cx + (ex - cx) * i / 20;
+                        const int py = cy + (ey - cy) * i / 20;
+                        Framebuffer_fill_rect(fb, px - 1, py - 1, 3,
+                                              3, 12);
+                    }
+                    Framebuffer_fill_rect(fb, cx - 2, cy - 2, 5, 5,
+                                          0);
+                }
             }
         }
     }

@@ -162,18 +162,40 @@
  *    (labelled unverified); hash -> topic resolution through
  *    |CONTEXT is disc-verified.
  *
- * Limits (labelled, not faked): table records (0x23), paragraph
- * optional fields, macro/external hotspots, embedded pictures
- * and the 0x20/0x21/0x81/0x8B/0x8C codes do not occur on disc;
- * they are implemented from the documented grammar and covered
- * by synthetic fixtures only.  Hall phrase compression
- * (|PhrIndex/|PhrImage, WinHelp 4) and MediaView extensions are
- * not supported and are rejected.  Font descriptors (|FONT)
- * are parsed by winhelp_fonts (sweep 2); rendering with them
- * remains the caller's.  Picture
- * pixels are not decoded; picture references are reported.
- * Rendering (fonts, colours, hotspot underline) is the caller's;
- * the view API below supplies wrapped text lines and scrolling.
+ * Multimedia Viewer title (SIMLIFE.MVB, session 29 item 6):
+ * |SYSTEM Minor 27, flags 4 (LZ77 4 KiB topic blocks, HC31
+ * geometry).  The same TOPICLINK grammar carries the manual:
+ * 11 chapter topics (browse prev/next are exact TOPICOFFSETs,
+ * contents offset 0), 18 text + 2395 table records.  Disc-proven
+ * MediaView differences, all consumed exactly: paragraph flag
+ * bits 0x2000/0x4000 occur with no optional field (the standard
+ * optional fields for the low bits follow as documented);
+ * table cells are {i16 column, u8 1, clong cell length,
+ * paragraph, commands} and the table terminator is a bare
+ * i16 -1 at the record end; keyword indexes are five sets
+ * |0KWBTREE..|4KWBTREE with matching |nKWDATA (same i24
+ * grammar, refs are TOPICOFFSETs into a chapter, resolved to
+ * the containing topic); |CONTEXT hash entries resolve the
+ * same way; embedded-object pictures (type 5) carry a
+ * 6-byte zero prefix + an ASCII object command naming a
+ * .bmp internal file for the bitmap objects; type-0x22
+ * pictures name |bm0..|bm2, which are the 8bpp MRB variant
+ * below.  |MVINDEX (full-text index), |CATALOG, |TTLBTREE,
+ * |nKWMAP, init/words.txt and the .pal entries are classified
+ * container entries only: their internal grammar is not
+ * decoded (search below runs over the parsed topic text and
+ * the keyword sets, not |MVINDEX).
+ *
+ * Limits (labelled, not faked): macro/external hotspots and
+ * the 0x20/0x21/0x81/0x8B/0x8C codes do not occur in the HLP
+ * files (0x81 occurs in the MVB); they are implemented from
+ * the documented grammar and covered by synthetic fixtures.
+ * Hall phrase compression (|PhrIndex/|PhrImage, WinHelp 4)
+ * is not supported and is rejected.  Font descriptors
+ * (|FONT) are parsed by winhelp_fonts (sweep 2); rendering
+ * with them remains the caller's.  Rendering (fonts, colours,
+ * hotspot underline) is the caller's; the view API below
+ * supplies wrapped text lines and scrolling.
  *
  * Ownership: WinHelpFile / WinHelpDocument / WinHelpView own
  * their contents; out-parameters must be initialised and are
@@ -421,8 +443,12 @@ typedef struct {
     int32_t picture_number;/* -1 when embedded / not a picture */
     uint16_t hotspot_count;/* type 0x22 only, else 0 */
     size_t text_offset;    /* position in the topic plain_text */
-    SlString internal_name;/* "bmN" (HC30) / "|bmN" (HC31), or "" */
+    SlString internal_name;/* "bmN" (HC30) / "|bmN" (HC31), the
+                              .bmp file an embedded bitmap object
+                              names (MVB type 5), or "" */
     bool internal_exists;  /* internal_name is in the directory */
+    SlString object_text;  /* type 5 embedded-object command
+                              (user data), or "" */
 } WinHelpPicture;
 void WinHelpPicture_init(WinHelpPicture *self);
 void WinHelpPicture_free(WinHelpPicture *self);
@@ -447,6 +473,14 @@ typedef struct {
                               index + 16 is NOT stored here */
     bool has_topic_number; /* true only for HC31 */
     size_t record_count;   /* text/table records in this topic */
+    /* Per-record start positions, parallel arrays: the record's
+     * TOPICOFFSET-form reference (block*32768 + char count at
+     * its start; HC30: TOPICPOS) and the plain_text byte offset
+     * where its text begins.  Keyword/context references into
+     * the middle of a chapter resolve through these. */
+    struct { uint32_t *data; size_t size, cap; } record_refs;
+    struct { size_t *data; size_t size, cap; }
+        record_plain_offsets;
 } WinHelpTopic;
 void WinHelpTopic_init(WinHelpTopic *self);
 void WinHelpTopic_free(WinHelpTopic *self);
@@ -454,6 +488,7 @@ void WinHelpTopic_free(WinHelpTopic *self);
 typedef struct {
     SlString keyword; /* user data, as stored */
     struct { uint32_t *data; size_t size, cap; } topic_refs;
+    int set; /* -1 = |KWBTREE (HLP); 0..4 = MVB |nKWBTREE set */
 } WinHelpKeyword;
 void WinHelpKeyword_init(WinHelpKeyword *self);
 void WinHelpKeyword_free(WinHelpKeyword *self);
@@ -461,6 +496,9 @@ void WinHelpKeyword_free(WinHelpKeyword *self);
 typedef struct {
     WinHelpFile file;
     bool hc30;
+    bool is_mvb; /* Multimedia Viewer title (|MVINDEX present
+                    or Minor 27); grammar notes above */
+    size_t keyword_set_count; /* keyword index sets parsed */
     uint16_t minor;
     uint16_t flags;
     uint32_t block_size; /* on-disk |TOPIC block size */
@@ -524,6 +562,20 @@ const WinHelpTopic *winhelp_document_browse_prev(
 const WinHelpTopic *winhelp_document_browse_next(
     const WinHelpDocument *self, const WinHelpTopic *topic);
 
+/* Full-text search over topic titles and plain text (ASCII
+ * case-insensitive substring; the MVB |MVINDEX grammar is not
+ * decoded, see above).  Hits are in document order; a title
+ * hit reports plain_offset 0.  Fills up to cap hits (out may
+ * be NULL) and returns the total hit count.  Empty query
+ * matches nothing. */
+typedef struct {
+    size_t topic_index;
+    size_t plain_offset; /* byte offset into topic plain_text */
+} WinHelpSearchHit;
+size_t winhelp_document_search(const WinHelpDocument *self,
+                               const char *query,
+                               WinHelpSearchHit *out, size_t cap);
+
 /* --- View: one open topic, wrapped lines, scrolling --------- */
 
 typedef struct {
@@ -555,6 +607,20 @@ bool winhelp_view_open_context_id(WinHelpView *self,
                                   const WinHelpDocument *doc,
                                   uint32_t context_id,
                                   size_t wrap_width);
+/* Open the topic containing a TOPICOFFSET/TOPICPOS reference
+ * and scroll to the record the reference falls in (keyword /
+ * context navigation into a chapter).  False when the
+ * reference resolves to no topic. */
+bool winhelp_view_open_ref(WinHelpView *self,
+                           const WinHelpDocument *doc,
+                           uint32_t topic_ref, size_t wrap_width);
+/* Open a topic and scroll so the line containing plain_offset
+ * (a search hit) is first visible. */
+bool winhelp_view_open_topic_at(WinHelpView *self,
+                                const WinHelpDocument *doc,
+                                const WinHelpTopic *topic,
+                                size_t plain_offset,
+                                size_t wrap_width);
 void winhelp_view_close(WinHelpView *self);
 /* Scroll by delta lines (negative = up), clamped so the last
  * page of page_lines lines stays full when possible. */
@@ -569,38 +635,49 @@ const char *winhelp_view_line(const WinHelpView *self, size_t index);
 size_t winhelp_view_line_plain_offset(const WinHelpView *self,
                                       size_t index);
 
-/* --- Picture pixels: MRB (bmN internal files) -----------------
- * Session 18 recovery, verified on both disc files: header
+/* --- Picture pixels: MRB (bmN) and MVB .bmp DIBs -------------
+ * Session 18 recovery, verified on both HLP files: header
  * {u16 magic 0x506c (SL31) / 0x706c (SL30), u8 type 1, u8 0,
- * u32 image offset 8}; image {u8 type 6, u8 2, u16 xDpi,
- * u16 yDpi, u8 planes 2, u8 bitCount 8, u16 width, u16 height,
- * u32 colors, u32 dataSize, u32 hotspotOffset, u32
- * hotspotSize, u32 0, u32 0} then a 16-entry BGRA palette
- * (standard VGA colours) then compressed pixels: image byte 1
- * is the compression type (1 = HC30 RLE: byte <0x80 repeats
- * the next byte, >=0x80 copies byte&0x7f literals; 2 = LZ77,
- * same grammar as phrases; hotspot records may trail)
- * of 4bpp packed pixels, high nibble first, bottom-up rows.
- * Pixel dimensions are width*96/xDpi by height*96/yDpi
- * (disc: xDpi=yDpi=192, so half the stored dimensions; row
- * stride is ceil(pixel_width/2) bytes, decompressed size is
- * stride*pixel_height exactly).  dataSize is not the
- * decompressed size (disc bm0: 21978 vs 47000) and is reported
- * raw.  Hotspots (hotspotOffset != 0x5c on disc?) are not
- * decoded. */
+ * u32 image offset 8}; image {u8 type 6, u8 compression,
+ * u16 xDpi, u16 yDpi, u8 planes 2, u8 bitCount, u16 width,
+ * u16 height, u32 colors, u32 dataSize, u32 dataOffset,
+ * u32 hotspotSize, u32 0, u32 0} then a BGRA palette then
+ * compressed pixels.  HLP form: bitCount 8, 16-entry palette
+ * (standard VGA colours), 4bpp packed pixels high nibble
+ * first; compression 1 = HC30 RLE (byte <0x80 repeats the
+ * next byte, >=0x80 copies byte&0x7f literals), 2 = LZ77
+ * (same grammar as phrases; hotspot records may trail).
+ * MVB |bm form (session 29 item 6, exact on all three):
+ * bitCount 0x10, 256-entry palette, 8bpp pixels, LZ77
+ * consuming the entry exactly to its end.  In both forms
+ * pixel data starts at image_offset + dataOffset (the field
+ * session 18 called hotspotOffset: 0x5c HLP, 0x41c MVB) and
+ * rows are bottom-up, 4-byte aligned.  Pixel dimensions are
+ * width*96/xDpi by height*96/yDpi (disc xDpi=yDpi=192, so
+ * half the stored dimensions).  dataSize is not the
+ * decompressed size and is reported raw.  Picture hotspots
+ * are not decoded.
+ * MVB .bmp internal files are plain Windows DIBs: BITMAPFILE
+ * + BITMAPINFOHEADER, 8bpp (296 BI_RLE8, 5 BI_RGB) or 4bpp
+ * BI_RGB (1), 256/16-entry BGRA palette; all 302 disc files
+ * decode exactly (RLE8 streams end 0,0 0,1 plus a zero pad
+ * pair).  winhelp_bitmap_decode accepts either container. */
 typedef struct {
     int width;        /* pixels */
     int height;       /* pixels */
     int stored_width; /* header fields (dpi-scaled) */
     int stored_height;
     uint32_t data_size_field;
-    uint8_t palette[16][3]; /* RGB */
+    int bit_count;          /* 4 (HLP MRB / DIB) or 8 */
+    size_t palette_count;   /* 16 or 256 */
+    uint8_t palette[256][3]; /* RGB */
     SlBytes pixels;   /* width*height palette indices, top-down */
 } WinHelpBitmap;
 void WinHelpBitmap_init(WinHelpBitmap *self);
 void WinHelpBitmap_free(WinHelpBitmap *self);
-/* Decode one bmN entry payload.  False on any structural
- * mismatch (magic, type, palette bounds, LZ77 size). */
+/* Decode one bmN MRB or .bmp DIB entry payload.  False on
+ * any structural mismatch (magic, type, palette bounds,
+ * compressed size). */
 bool winhelp_bitmap_decode(SlConstByteSpan mrb, WinHelpBitmap *out);
 
 #endif /* SIMLIFE_HELP_VIEWER_H */

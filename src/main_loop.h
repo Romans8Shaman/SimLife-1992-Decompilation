@@ -436,6 +436,15 @@ typedef struct {
     /* Build World pending gauge values 0..0x40 by object order
      * 0x21c..0x224; -1 = untouched (use live field). */
     int build_gauges[9];
+    /* Session 29 item 5: original value popup
+     * (_ms_PopUpMenuResource) for Physics/Genome/Climate
+     * discrete fields; value_popup_field is the descriptor
+     * index in main_loop.c, -1 = none.  Without a type-6
+     * payload (no data) clicks keep the step/cycle fallback. */
+    CensusPopupState value_popup;
+    int value_popup_field;
+    uint64_t value_popup_opens;
+    uint64_t value_popup_choices;
     /* Species strip scroll offsets (animal/plant). */
     int strip_scroll[2];
     /* Lab name ownership (rename display sync). */
@@ -510,6 +519,28 @@ typedef struct {
     WinHelpDocument help_doc;
     WinHelpView help_view;
     bool help_loaded;
+    /* Session 29 item 6 viewer navigation: fixed back-history
+     * (topic index + scroll line), browse prev/next, and
+     * full-text search prompt state.  Chrome is reconstructed;
+     * the underlying browse fields / keyword refs / topic text
+     * are the document's own. */
+    struct {
+        struct { size_t topic_index; size_t scroll_line; }
+            history[32];
+        int history_count;
+        bool searching;
+        char query[64];
+        size_t hit_topic;   /* last search hit position */
+        size_t hit_offset;
+        bool has_hit;
+        /* Session 29 item 7: cached hit list for the current
+         * query; next-hit used to rescan the whole document
+         * per press (~7 ms under ASan on SIMLIFE.MVB). */
+        WinHelpSearchHit hits[256];
+        size_t hit_total;
+        char cached_query[64];
+        bool cache_valid;
+    } help_nav;
     /* Session 28 item 4: _DoHelpText (5:0x8f42) type-10 text
      * popup, distinct from WinHelp HELP_CONTEXT.  Panel help
      * buttons load a WINGALF type-10 record and show it in a

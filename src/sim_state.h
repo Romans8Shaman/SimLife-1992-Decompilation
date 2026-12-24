@@ -276,6 +276,12 @@ typedef struct SimState {
     int16_t gControlKey;                         // 14:0xde56
     int16_t gOptionKey;                          // 14:0xae08
     int16_t gCommandKey;                         // 14:0xaf90
+    /* Session 29 item 4: _BuildAWorld chain globals. */
+    int16_t gClimateSmoothSteps;                 // 14:0xb532
+    int16_t gMountLowBound;                      // 14:0xacbe
+    int16_t gMountHighBound;                     // 14:0xd7f2
+    int16_t gRiverDownHillThresh;                // 14:0xa8d4
+    int16_t gLastAlt;                            // 14:0xb60e (byte)
 
     // --- _MakePhysicsConsistent derived fields (segment 14 offsets in notes)
     int16_t gDaysPerYear;

@@ -67,7 +67,13 @@ typedef enum {
      * the coordinator can clear held-key state whose key-up will
      * never arrive.  Carry no modifiers/coords. */
     PlatformEventType_FocusLost,
-    PlatformEventType_FocusGained
+    PlatformEventType_FocusGained,
+    /* Session 29 item 5: iconic (minimized) state, distinct
+     * from focus, for the HELIX0-2 icon animation.  SDL
+     * WINDOW_MINIMIZED/RESTORED; Win32 WM_SIZE
+     * SIZE_MINIMIZED/SIZE_RESTORED. */
+    PlatformEventType_Minimized,
+    PlatformEventType_Restored
 } PlatformEventType;
 
 /* Modifier bits carried on key/mouse events (session 5).  The game

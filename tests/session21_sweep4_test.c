@@ -1617,9 +1617,9 @@ static void test_mvb(const char *simlife) {
     WinHelpFile_init(&hf);
     /* MVB is a Multimedia Viewer title (installer/manual
      * packaging; the game never opens it).  The container and
-     * its entries parse and classify; the viewer topic grammar
-     * (|MVINDEX, multiple keyword btrees) is not implemented
-     * and document_open must fail cleanly, not crash. */
+     * its entries parse and classify; since session 29 item 6
+     * the viewer topic grammar also opens as a document
+     * (asserted below; |MVINDEX itself remains undecoded). */
     CHECK(winhelp_parse(sl_const_byte_span(bytes.data, bytes.size),
                         &hf, &err),
           "MVB container parse: %s", sl_string_cstr(&err));
@@ -1664,10 +1664,10 @@ static void test_mvb(const char *simlife) {
     CHECK(bmp > 250 && bmp_ok == bmp, "MVB bmp %d/%d", bmp_ok, bmp);
     CHECK(pal == 2 && pal_ok == 2, "MVB pal %d/%d", pal_ok, pal);
     CHECK(text == 2, "MVB text entries %d", text);
-    /* MVB |bm0-2 are a viewer MRB variant (bitCount/colors
-     * differ from the HLP 4bpp form); decode must fail cleanly
-     * or succeed, never crash.  Count reported in the note. */
-    CHECK(mrb == 3, "MVB mrb entries %d (decoded %d)", mrb, mrb_ok);
+    /* MVB |bm0-2 are the 8bpp viewer MRB variant; since
+     * session 29 item 6 all three decode. */
+    CHECK(mrb == 3 && mrb_ok == 3,
+          "MVB mrb entries %d (decoded %d)", mrb, mrb_ok);
     CHECK(system_entries > 10, "MVB system entries %d",
           system_entries);
     WinHelpFonts fonts;
@@ -1676,10 +1676,11 @@ static void test_mvb(const char *simlife) {
     WinHelpFile_free(&hf);
     WinHelpDocument doc;
     WinHelpDocument_init(&doc);
-    ++malformed_cases;
-    CHECK(!winhelp_document_open(
+    CHECK(winhelp_document_open(
               sl_const_byte_span(bytes.data, bytes.size), &doc, &err),
-          "MVB viewer grammar cleanly unsupported");
+          "MVB viewer grammar opens: %s", sl_string_cstr(&err));
+    CHECK(doc.is_mvb && doc.topics.size == 11,
+          "MVB chapters %zu", doc.topics.size);
     WinHelpDocument_free(&doc);
     /* Truncations. */
     size_t step = long_mode ? 65537 : 262147;

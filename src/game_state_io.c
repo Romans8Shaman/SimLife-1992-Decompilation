@@ -498,6 +498,9 @@ void apply_bio_game_state(const BioGameState *in, SimState *s) {
     s->gDayOfSeason = in->gDayOfSeason;
     s->gTheSelectedScenario = in->gTheSelectedScenario;
     s->gWorldSize = in->gWorldSize;
+    /* _gLoadGameFile calls _AllocAMap, which records the
+     * allocated size (session 29 item 4). */
+    s->gLastWorldSizeAllocated = in->gWorldSize;
     s->gSeasonalPct = in->gSeasonalPct;
     s->gRegionalPct = in->gRegionalPct;
     s->gMountainsPct = in->gMountainsPct;

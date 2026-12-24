@@ -37,6 +37,7 @@
 #include "ui_draw.h"
 #include "census_graph.h"
 #include "dump.h"
+#include "orig_strings.h"
 #include "sound_main.h"
 #include "tile_set.h"
 #include "ui_panels.h"
@@ -165,8 +166,9 @@ static void print_help(const char *argv0) {
         "                      WINGALF window definitions)\n"
         "  --dialog NAME       open a dialog: datalog | saveas |\n"
         "                      species (session 28)\n"
-        "  --help-file PATH    load WinHelp file (SL31.HLP/SL30.HLP\n"
-        "                      from your disc; session 15 viewer)\n"
+        "  --help-file PATH    load WinHelp/MediaView file\n"
+        "                      (SL31.HLP/SL30.HLP/SIMLIFE.MVB from\n"
+        "                      your disc; session 15/29 viewer)\n"
         "  --help-contents     open help contents topic\n"
         "  --help-topic ID     open help context id (decimal)\n"
         "  --audio-wav PATH    write played PCM to a WAV file\n"
@@ -273,12 +275,18 @@ static bool parse_options(int argc, char **argv, CliOptions *options) {
                 options->panel = MainPanel_CensusFoodWeb;
             } else if (strcmp(value, "history") == 0) {
                 options->panel = MainPanel_CensusHistory;
+            } else if (strcmp(value, "world") == 0) {
+                options->panel = MainPanel_WorldDesign;
+            } else if (strcmp(value, "populate") == 0) {
+                options->panel = MainPanel_Populate;
+            } else if (strcmp(value, "physics") == 0) {
+                options->panel = MainPanel_Physics;
             } else if (strcmp(value, "none") == 0) {
                 options->panel = MainPanel_None;
             } else {
                 fprintf(stderr,
                         "simlife_port: unknown panel '%s' "
-                        "(biolab|species|climate|census|diversity|"
+                        "(biolab|species|climate|census|world|populate|"
                         "evaluation|genepool|attractor|mortality|"
                         "population|foodweb|history|none)\n",
                         value);
@@ -1332,11 +1340,16 @@ static void hook_dialog_action(void *ctx, int action, int a, int b) {
      * them with the TileSet's stale slots. */
     main_supply_tile_bank(run_ctx);
     if (action == 3) {
-        /* Build: gauges/size already written to SimState by the
-         * dialog; scramble extinct species in. */
+        /* Build: gauges/options/size already written to
+         * SimState by the dialog; real _BuildAWorld terrain
+         * regeneration (session 29 item 4). */
         World_build_world(world, a);
         main_readback_tile_bank(run_ctx);
-        printf("simlife_port: build world (size code %d)\n", a);
+        if (run_ctx->loop) sync_panel_data(run_ctx->loop, world);
+        printf("simlife_port: build world (size code %d, "
+               "things %d, grid %dx%d, population %d)\n",
+               a, world->state.gThingsToCreate, world->cols,
+               world->rows, world->state.gWorldPopulation);
         return;
     }
     if (action == 1) {
@@ -1403,6 +1416,17 @@ static char g_species_name[128];
  * decode (bring-your-own-data; freed at exit via atexit-less
  * static, process-lifetime like the picker state). */
 static SlBytes g_exe_bytes;
+/* Session 29 item 5: HELIX0-2 iconic icon animation.  The
+ * original cycles the three HELIX icons while iconic; the
+ * port cycles them on the unfocused 340 ms timer while
+ * minimized and restores SIMLIFE on restore. */
+static uint8_t g_icon_rgba[32 * 32 * 4];
+static uint8_t g_helix_rgba[3][32 * 32 * 4];
+static bool g_icon_loaded;
+static int g_helix_loaded; /* frames decoded, 0..3 */
+static bool g_iconic;
+static int g_helix_frame;
+static uint64_t g_helix_next_ms;
 static int g_cursor_applied = -2; /* -2 none, -1 help, else num */
 static void main_apply_cursor(Platform *platform, int cursor_num,
                               bool help_mode) {
@@ -1870,9 +1894,24 @@ static bool picker_click(MainRunContext *run_ctx, int x, int y) {
                 run_ctx->world, g_picker_scenario[idx],
                 main_wingalf_provider,
                 (void *)run_ctx->wingalf_records)) {
+            /* _g_SelectScenarioNumber: things = 5, build,
+             * then _PrePopulateTheWorld(animal, plant) per
+             * scenario (0:(0,3) 1:(4,16) 2:(5,8) 3:(2,3)
+             * 4:(2,6); 5/6/7 have their own setup, not wired
+             * here).  Session 29 item 4. */
+            run_ctx->world->state.gThingsToCreate = 5;
             World_build_world(
                 run_ctx->world,
                 run_ctx->world->state.gWorldSize);
+            {
+                static const int kPrePop[5][2] = {
+                    {0, 3}, {4, 16}, {5, 8}, {2, 3}, {2, 6}};
+                const int sc = g_picker_scenario[idx];
+                if (sc >= 0 && sc < 5)
+                    World_pre_populate(run_ctx->world,
+                                       kPrePop[sc][0],
+                                       kPrePop[sc][1]);
+            }
             picker_resync(run_ctx, "");
             printf("simlife_port: scenario %d (%s) loaded\n",
                    g_picker_scenario[idx], g_picker_names[idx]);
@@ -2720,38 +2759,38 @@ static void main_draw_text(Framebuffer *fb, DrawContext *ctx,
  * live caller, so every %s/%d object rendered blank and every
  * gauge rendered its static tail value (0).  Object ids are the
  * disc window definitions (notes/session26_interface_audit.md). */
-/* WINGALF type-4 string tables, cached.  Original ptrs[i] =
- * parsed[i-1] (proven shift), so ptr index i reads parsed i-1. */
+/* Session 29 item 5: WINGALF type-4 string tables via the
+ * OrigStrings registry (_InitStrings + proven loaders; see
+ * orig_strings.h).  Loaded once per archive; ptr index i
+ * reads parsed[i-1] (proven _db_LoadStrings shift).  This
+ * replaces the session-26 six-table cache, which silently
+ * dropped every table past the sixth. */
+static OrigStrings g_orig_strings;
+static const WingalfArchive *g_orig_archive;
+static bool main_orig_provider(void *ctx, int type, int index,
+                               SlConstByteSpan *out) {
+    return WingalfArchive_find_payload(
+        (const WingalfArchive *)ctx, index, type, NULL, out);
+}
+static const OrigStrings *main_orig_strings(DrawContext *ctx) {
+    if (!ctx || !ctx->archive) return NULL;
+    if (g_orig_archive != ctx->archive) {
+        OrigStrings_load(&g_orig_strings, main_orig_provider,
+                         (void *)ctx->archive);
+        g_orig_archive = ctx->archive;
+    }
+    return &g_orig_strings;
+}
 static const char *main_table_string(DrawContext *ctx, int table_id,
                                      int ptr_index) {
-    static struct { int id; DumpStringTable table; bool tried; }
-        cache[6];
-    static const WingalfArchive *cache_archive;
-    if (!ctx || !ctx->archive || ptr_index < 1) return NULL;
-    if (cache_archive != ctx->archive) {
-        for (int i = 0; i < 6; ++i) {
-            DumpStringTable_free(&cache[i].table);
-            cache[i].id = 0; cache[i].tried = false;
-        }
-        cache_archive = ctx->archive;
-    }
-    for (int i = 0; i < 6; ++i) {
-        if (cache[i].id == table_id && cache[i].tried)
-            return dump_string_table_get(&cache[i].table,
-                                         (size_t)(ptr_index - 1));
-        if (cache[i].id == 0) {
-            cache[i].id = table_id;
-            cache[i].tried = true;
-            DumpStringTable_init(&cache[i].table);
-            SlConstByteSpan payload;
-            if (WingalfArchive_find_payload(ctx->archive, table_id,
-                                            4, NULL, &payload))
-                dump_string_table_parse(payload, &cache[i].table);
-            return dump_string_table_get(&cache[i].table,
-                                         (size_t)(ptr_index - 1));
-        }
-    }
-    return NULL;
+    return OrigStrings_get(main_orig_strings(ctx), table_id,
+                           ptr_index);
+}
+static const char *main_table_or(DrawContext *ctx, int table_id,
+                                 int ptr_index,
+                                 const char *fallback) {
+    return OrigStrings_or(main_orig_strings(ctx), table_id,
+                          ptr_index, fallback);
 }
 static const char *main_phys_label(DrawContext *ctx, int ptr_index,
                                    const char *fallback) {
@@ -2815,14 +2854,34 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                  ++i)
                 DrawOptions_set_selected_override(
                     o, kCaps[i].id, kCaps[i].flag != 0);
+            /* Gradient legend picture (_ProcRibbonEvent
+             * _win_SetObjBitmap(0x31b, ...)): soil 7350,
+             * krill 7351, temp 7352, moist 7353, hill 7354;
+             * no gradient layer = invisible.  Session 29
+             * item 5 (7351-7354 were unwired). */
+            {
+                const int legend =
+                    st->gMapSoilOn ? 7350
+                    : st->gMapKrillOn ? 7351
+                    : st->gMapTempOn ? 7352
+                    : st->gMapMoistOn ? 7353
+                    : st->gMapHillOn ? 7354
+                                     : -1;
+                DrawOptions_set_bitmap_override(o, 0x31b, legend);
+            }
         }
         /* Biology Lab (win 12) + Species Lab (win 13). */
-        snprintf(buf, sizeof buf, "The Biology Lab - %s",
-                 plant_mode ? "Plants" : "Animals");
+        snprintf(buf, sizeof buf, "%s - %s",
+                 main_table_or(ctx, 1007, 1, "The Biology Lab"),
+                 plant_mode
+                     ? main_table_or(ctx, 1011, 3, "Plants")
+                     : main_table_or(ctx, 1011, 4, "Animals"));
         DrawOptions_set_text_override(o, 0xc01, buf);
         DrawOptions_set_text_override(o, 0xc0d, sel_name);
         snprintf(buf, sizeof buf, "Goto Biology Lab:\n%s",
-                 plant_mode ? "Animals" : "Plants");
+                 plant_mode
+                     ? main_table_or(ctx, 1011, 4, "Animals")
+                     : main_table_or(ctx, 1011, 3, "Plants"));
         DrawOptions_set_text_override(o, 0xc05, buf);
         snprintf(buf, sizeof buf, "%s Lab", sel_name);
         DrawOptions_set_text_override(o, 0xd01, buf);
@@ -2843,23 +2902,46 @@ static void main_feed_panel_overrides(DrawContext *ctx,
         /* Climate Lab (win 19): peak-season names + gauges. */
         static const char *kSeasons[4] = {"Summer", "Fall",
                                           "Winter", "Spring"};
+        /* Season names: _gPlGeneStringPtrs (1015) ptrs 11-14,
+         * same table _ProcPlantGenome/_ProcClimateLab popup 38
+         * labels come from. */
         DrawOptions_set_text_override(
-            o, 0x1307, kSeasons[(st->gYearDayLenPeak >> 6) & 3]);
+            o, 0x1307,
+            main_table_or(ctx, 1015,
+                          11 + ((st->gYearDayLenPeak >> 6) & 3),
+                          kSeasons[(st->gYearDayLenPeak >> 6) & 3]));
         DrawOptions_set_text_override(
-            o, 0x130a, kSeasons[(st->gYearRainfallPeak >> 6) & 3]);
+            o, 0x130a,
+            main_table_or(ctx, 1015,
+                          11 + ((st->gYearRainfallPeak >> 6) & 3),
+                          kSeasons[(st->gYearRainfallPeak >> 6) & 3]));
         DrawOptions_set_text_override(
-            o, 0x130e, kSeasons[(st->gYearTempPeak >> 6) & 3]);
+            o, 0x130e,
+            main_table_or(ctx, 1015,
+                          11 + ((st->gYearTempPeak >> 6) & 3),
+                          kSeasons[(st->gYearTempPeak >> 6) & 3]));
+        /* Peak labels are drawn under _PmForeColor(0xd) in
+         * _OpenClimateLab/_UpdateClimateLab (session 29
+         * item 6). */
+        DrawOptions_set_text_color_override(o, 0x1307, 0xd);
+        DrawOptions_set_text_color_override(o, 0x130a, 0xd);
+        DrawOptions_set_text_color_override(o, 0x130e, 0xd);
         DrawOptions_set_gauge_value(o, 0x131a,
                                     st->gYearDayLenVar * 1024 / 255);
         DrawOptions_set_gauge_value(o, 0x131b,
                                     st->gYearRainfallVar * 1024 / 255);
         DrawOptions_set_gauge_value(o, 0x131c,
                                     st->gYearTempVar * 1024 / 255);
+        /* 0x1316 is the graph x-axis end: _OpenClimateLab sets
+         * it from _gDaysPerYear directly (session 29 item 6);
+         * the exponent form is only a guard for a zero field. */
         snprintf(buf, sizeof buf, "%d",
-                 1 << (st->gDaysPerYearExp > 0 &&
-                               st->gDaysPerYearExp < 16
-                           ? st->gDaysPerYearExp
-                           : 6));
+                 st->gDaysPerYear > 0
+                     ? (int)st->gDaysPerYear
+                     : 1 << (st->gDaysPerYearExp > 0 &&
+                                     st->gDaysPerYearExp < 16
+                                 ? st->gDaysPerYearExp
+                                 : 6));
         DrawOptions_set_text_override(o, 0x1316, buf);
         /* Populate (win 6) + Build World (win 2). */
         {
@@ -3075,10 +3157,14 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                 const bool nectar = (sp[0x4a] & 2) != 0;
                 const bool evergreen = (sp[0x4a] & 1) == 0;
                 DrawOptions_set_text_override(
-                    o, 0xf26, nectar ? "Yes" : "No");
+                    o, 0xf26,
+                    nectar ? main_table_or(ctx, 1008, 36, "Yes")
+                           : main_table_or(ctx, 1008, 37, "No"));
                 DrawOptions_set_selected_override(o, 0xf26, nectar);
                 DrawOptions_set_text_override(
-                    o, 0xf27, evergreen ? "Yes" : "No");
+                    o, 0xf27,
+                    evergreen ? main_table_or(ctx, 1008, 36, "Yes")
+                              : main_table_or(ctx, 1008, 37, "No"));
                 DrawOptions_set_selected_override(o, 0xf27,
                                                   evergreen);
                 snprintf(buf, sizeof buf, "%s Lab", sel_name);
@@ -3087,12 +3173,17 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                     static const char *kSeas[4] = {"Summer",
                         "Fall", "Winter", "Spring"};
                     const int q = (sp[0x4c] >> 6) & 3;
-                    DrawOptions_set_text_override(o, 0xf0d,
-                                                  kSeas[q]);
                     DrawOptions_set_text_override(
-                        o, 0xf0c, kSeas[(q + 1) & 3]);
+                        o, 0xf0d,
+                        main_table_or(ctx, 1015, 11 + q, kSeas[q]));
                     DrawOptions_set_text_override(
-                        o, 0xf0b, kSeas[(q + 2) & 3]);
+                        o, 0xf0c,
+                        main_table_or(ctx, 1015, 11 + ((q + 1) & 3),
+                                      kSeas[(q + 1) & 3]));
+                    DrawOptions_set_text_override(
+                        o, 0xf0b,
+                        main_table_or(ctx, 1015, 11 + ((q + 2) & 3),
+                                      kSeas[(q + 2) & 3]));
                 }
             }
         }
@@ -3186,6 +3277,7 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
             const SimState *st = &world->state;
             opts.have_clock = true;
             opts.tick = (int)st->gTimeOfDay;
+            opts.season_quarter = (st->gTheSeason >> 6) & 3;
             opts.day = (int)st->gDay;
             opts.year = (int)st->gYear;
             {
@@ -3276,18 +3368,33 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
     Framebuffer_fill_rect(fb, 0, kStatusY, kSurfaceW,
                           kSurfaceH - kStatusY, 8);
     Framebuffer_fill_rect(fb, 0, kStatusY, kSurfaceW, 1, 0);
-    char status[200];
+    char status[256];
     if (have_world) {
+        /* Tool name: _editToolStrIndex is a ptr index into
+         * type-4 table 1021 (tool names, _InitStrings 0x0c5c
+         * global); 22 = No Tool.  Shown in edit mode. */
+        const char *tool_name = "";
+        char tool_buf[64];
+        tool_buf[0] = '\0';
+        if (edit_mode && loop && loop->input) {
+            int idx = loop->input->state.edit_tool_str_index;
+            if (idx < 1 || idx > 22) idx = 22;
+            const char *tn = main_table_string(ctx, 1021, idx);
+            if (tn && tn[0]) {
+                snprintf(tool_buf, sizeof tool_buf, "   %s", tn);
+                tool_name = tool_buf;
+            }
+        }
         snprintf(status, sizeof status,
                  "%s   Year %d   Day %d   Tick %d   Animals %zu   "
-                 "Plants %zu   Species %zu/%zu",
+                 "Plants %zu   Species %zu/%zu%s",
                  edit_mode ? "Edit" : "Map",
                  (int)world->state.gYear, (int)world->state.gDay,
                  (int)world->state.gTimeOfDay,
                  World_animal_alive(world),
                  World_plant_alive(world),
                  world->animal_records.size,
-                 world->plant_records.size);
+                 world->plant_records.size, tool_name);
     } else {
         snprintf(status, sizeof status,
                  "SimLife - no world loaded (use --data)");
@@ -3961,20 +4068,32 @@ static int run(CliOptions *options) {
                     g_exe_bytes = exe;
                     {
                         /* _InitApplication: SIMLIFE window
-                         * icon (session 28 item 4).  HELIX0-2
-                         * iconic animation needs an iconic
-                         * state the platform does not expose;
-                         * documented remainder. */
-                        uint8_t icon_rgba[32 * 32 * 4];
-                        if (platform &&
-                            shim_icon_from_ne(
+                         * icon (session 28 item 4) + HELIX0-2
+                         * iconic frames (session 29 item 5). */
+                        if (shim_icon_from_ne(
                                 shim_byte_span(g_exe_bytes.data,
                                                g_exe_bytes.size),
-                                "SIMLIFE", icon_rgba) &&
-                            Platform_set_window_icon(platform,
-                                                     icon_rgba))
-                            printf("simlife_port: window icon "
-                                   "set (SIMLIFE)\n");
+                                "SIMLIFE", g_icon_rgba)) {
+                            g_icon_loaded = true;
+                            if (platform &&
+                                Platform_set_window_icon(
+                                    platform, g_icon_rgba))
+                                printf("simlife_port: window "
+                                       "icon set (SIMLIFE)\n");
+                        }
+                        {
+                            static const char *kHelix[3] = {
+                                "HELIX0", "HELIX1", "HELIX2"};
+                            g_helix_loaded = 0;
+                            for (int i = 0; i < 3; ++i)
+                                if (shim_icon_from_ne(
+                                        shim_byte_span(
+                                            g_exe_bytes.data,
+                                            g_exe_bytes.size),
+                                        kHelix[i],
+                                        g_helix_rgba[i]))
+                                    ++g_helix_loaded;
+                        }
                     }
                     sl_bytes_init(&exe);
                     sl_string_free(&exe_path);
@@ -4252,7 +4371,17 @@ static int run(CliOptions *options) {
                 } else {
                     quit = true;
                 }
-            } else if (event.type == PlatformEventType_FocusLost) {
+            } else if (event.type == PlatformEventType_Minimized ||
+                       event.type == PlatformEventType_FocusLost) {
+                if (event.type == PlatformEventType_Minimized &&
+                    !g_iconic) {
+                    g_iconic = true;
+                    g_helix_frame = 0;
+                    g_helix_next_ms = 0;
+                    if (platform && g_helix_loaded > 0)
+                        Platform_set_window_icon(
+                            platform, g_helix_rgba[0]);
+                }
                 MainLoop_set_app_active(&main_loop, false);
                 Platform_set_timer(platform, 340);
                 /* Hunt 3: key-ups released while unfocused never
@@ -4266,12 +4395,32 @@ static int run(CliOptions *options) {
                 MainLoop_cancel_input_transients(&main_loop);
                 main_loop.species_popup_open = false;
                 GameInputHandler_release_held(&input_handler);
-            } else if (event.type == PlatformEventType_FocusGained) {
+            } else if (event.type == PlatformEventType_Restored ||
+                       event.type == PlatformEventType_FocusGained) {
+                if (event.type == PlatformEventType_Restored &&
+                    g_iconic) {
+                    g_iconic = false;
+                    if (platform && g_icon_loaded)
+                        Platform_set_window_icon(platform,
+                                                 g_icon_rgba);
+                }
                 MainLoop_set_app_active(&main_loop, true);
                 Platform_set_timer(platform, 34);
                 /* Next key/mouse event re-feeds modifier state. */
             } else if (event.type == PlatformEventType_Timer) {
                 saw_timer = true;
+                /* HELIX cycle while iconic (340 ms timer). */
+                if (g_iconic && platform && g_helix_loaded > 1) {
+                    const uint64_t now = Platform_now_ms(platform);
+                    if (now >= g_helix_next_ms) {
+                        g_helix_frame =
+                            (g_helix_frame + 1) % g_helix_loaded;
+                        Platform_set_window_icon(
+                            platform,
+                            g_helix_rgba[g_helix_frame]);
+                        g_helix_next_ms = now + 340;
+                    }
+                }
             } else if (MainLoop_modal_open(&main_loop) &&
                        event.type == PlatformEventType_KeyDown) {
                 /* Hunt 4: modal owns the keyboard too.  Hunt 7:
@@ -5000,15 +5149,45 @@ static int run(CliOptions *options) {
             main_draw_text(&framebuffer, &draw_ctx, 186, 162, title,
                            0, 7);
             if (g_picker_mode == 3) {
-                main_draw_text(&framebuffer, &draw_ctx, 186, 196,
-                               "SimLife (1992) Decompilation", 0, 7);
-                main_draw_text(&framebuffer, &draw_ctx, 186, 216,
-                               "Native Windows/Linux port (C17).",
-                               0, 7);
-                main_draw_text(&framebuffer, &draw_ctx, 186, 236,
-                               "Bring your own SimLife data.", 0, 7);
-                main_draw_text(&framebuffer, &draw_ctx, 186, 276,
-                               "Click to close", 0, 7);
+                /* _AboutDialog: scrolling credits from type-4
+                 * table 1700 (64 entries on disc).  Up/Down
+                 * scrolls; without data the port credit lines
+                 * below stay readable. */
+                const OrigStrings *orig =
+                    main_orig_strings(&draw_ctx);
+                const int credits = OrigStrings_count(orig, 1700);
+                if (credits > 0) {
+                    g_picker_count = credits;
+                    for (int i = 0; i < 9; ++i) {
+                        const int idx = g_picker_scroll + i;
+                        if (idx >= credits) break;
+                        const char *line = OrigStrings_get(
+                            orig, 1700, idx + 1);
+                        if (line && line[0])
+                            main_draw_text(&framebuffer, &draw_ctx,
+                                           186, 192 + i * 16, line,
+                                           0, 7);
+                    }
+                    main_draw_text(&framebuffer, &draw_ctx, 186,
+                                   336,
+                                   "Up/Down: scroll  Click: close",
+                                   0, 7);
+                } else {
+                    main_draw_text(&framebuffer, &draw_ctx, 186,
+                                   196,
+                                   "SimLife (1992) Decompilation",
+                                   0, 7);
+                    main_draw_text(&framebuffer, &draw_ctx, 186,
+                                   216,
+                                   "Native Windows/Linux port (C17).",
+                                   0, 7);
+                    main_draw_text(&framebuffer, &draw_ctx, 186,
+                                   236,
+                                   "Bring your own SimLife data.",
+                                   0, 7);
+                    main_draw_text(&framebuffer, &draw_ctx, 186,
+                                   276, "Click to close", 0, 7);
+                }
             } else if (g_picker_mode == 5) {
                 char line[560];
                 snprintf(line, sizeof line, "%s already exists.",

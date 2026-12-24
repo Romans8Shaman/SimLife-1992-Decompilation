@@ -352,12 +352,35 @@ void draw_census_diversity_window(Framebuffer *fb, DrawContext *ctx,
                                   DrawStats *draw_stats, PanelStats *stats,
                                   HitRectVec *hits);
 
-/* ClimateLab composite: base objects plus the _win_DrawClimateLabWindow
- * tile 0xb at object 0x1311.  The three gauge pattern fills
- * (unnamed helper at 12:0x4e16) are not lifted. */
+/* ClimateLab composite (session 29 item 6): base objects plus
+ * _win_DrawClimateLabWindow's tile 0xb at object 0x1311 and
+ * the three seasonal-pattern graphs (unnamed helper
+ * 1040:0x4e16, decoded from segment disassembly): each
+ * pattern area (0x1312 day length colour 0xb, 0x1313 rainfall
+ * colour 2, 0x1314 temperature colour 1) gets a colour-0
+ * horizontal axis at its vertical middle and a colour-0
+ * vertical axis at its left edge, then one full sine cycle
+ * across the area width: angle starts at the peak offset
+ * (0x00 +pi/2, 0x40 0, 0x80 -pi/2, 0xc0 pi, in radians*2^18)
+ * and advances 0x1921fb/width per pixel; the y offset is
+ * lookup_sine(angle) / (var ? 0xb1642/var : 0xb1642), so
+ * var 255 peaks at +-23 px in the 46px-high area and var 0
+ * is flat on the axis.  The static "1" / "Days" / %d row
+ * under the graphs is the x-axis scale (day 1 .. days per
+ * year), drawn by the base objects.  The original redraws a
+ * changed graph by overdrawing the old curve in colour 8;
+ * the port redraws the whole panel, so only the current
+ * curve is drawn.  NULL pattern draws base objects + tile
+ * only. */
+typedef struct {
+    int var[3];  /* day length, rainfall, temperature (bytes) */
+    int peak[3]; /* peak-season bytes 0x00/0x40/0x80/0xc0 */
+} ClimateLabPattern;
+int climate_pattern_offset(int var, int peak, int x, int width);
 void draw_climate_lab_window(Framebuffer *fb, DrawContext *ctx,
                              const WindowDef *window, int origin_x,
                              int origin_y, const PanelTileHook *hook,
+                             const ClimateLabPattern *pattern,
                              DrawStats *draw_stats, PanelStats *stats,
                              HitRectVec *hits);
 

@@ -737,12 +737,16 @@ static void sdl_pump_events(SdlPlatform *self) {
                 event.height = sdl_event.window.data2;
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
-            case SDL_EVENT_WINDOW_MINIMIZED:
                 event.type = PlatformEventType_FocusLost;
                 break;
+            case SDL_EVENT_WINDOW_MINIMIZED:
+                event.type = PlatformEventType_Minimized;
+                break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
-            case SDL_EVENT_WINDOW_RESTORED:
                 event.type = PlatformEventType_FocusGained;
+                break;
+            case SDL_EVENT_WINDOW_RESTORED:
+                event.type = PlatformEventType_Restored;
                 break;
             case SDL_EVENT_TEXT_INPUT:
                 sdl_push_text(self, sdl_event.text.text);
@@ -786,17 +790,23 @@ static void sdl_pump_events(SdlPlatform *self) {
                 break;
             case SDL_WINDOWEVENT:
                 if (sdl_event.window.event ==
-                        SDL_WINDOWEVENT_FOCUS_LOST ||
-                    sdl_event.window.event ==
-                        SDL_WINDOWEVENT_MINIMIZED) {
+                    SDL_WINDOWEVENT_FOCUS_LOST) {
                     event.type = PlatformEventType_FocusLost;
                     break;
                 }
                 if (sdl_event.window.event ==
-                        SDL_WINDOWEVENT_FOCUS_GAINED ||
-                    sdl_event.window.event ==
-                        SDL_WINDOWEVENT_RESTORED) {
+                    SDL_WINDOWEVENT_MINIMIZED) {
+                    event.type = PlatformEventType_Minimized;
+                    break;
+                }
+                if (sdl_event.window.event ==
+                    SDL_WINDOWEVENT_FOCUS_GAINED) {
                     event.type = PlatformEventType_FocusGained;
+                    break;
+                }
+                if (sdl_event.window.event ==
+                    SDL_WINDOWEVENT_RESTORED) {
+                    event.type = PlatformEventType_Restored;
                     break;
                 }
                 /* SIZE_CHANGED fires for every resize (maximize,
@@ -1124,6 +1134,9 @@ typedef struct {
     int mouse_x_, mouse_y_;
     HCURSOR cursor_; /* s28 owned custom cursor */
     HICON icon_;     /* s28 item4 owned window icon */
+    bool minimized_; /* s29 item5: SIZE_RESTORED also fires on
+                      * every normal drag-resize, so Restored is
+                      * only synthesised after SIZE_MINIMIZED */
     /* Session 28 item 6 present cache: DIB section + memory DC
      * created once per surface size (previously GetDC +
      * CreateCompatibleDC + CreateDIBSection + a framebuffer
@@ -1419,7 +1432,20 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT message,
                 ReleaseCapture();
             break;
         case WM_SIZE:
-            event.type = PlatformEventType_Resize;
+            if (wparam == SIZE_MINIMIZED) {
+                self->minimized_ = true;
+                event.type = PlatformEventType_Minimized;
+            } else if (wparam == SIZE_RESTORED && self->minimized_) {
+                self->minimized_ = false;
+                event.type = PlatformEventType_Restored;
+            } else {
+                /* SIZE_RESTORED (normal drag-resize) and
+                 * SIZE_MAXIMIZED keep the Resize path so window
+                 * size / mouse mapping stay current. */
+                if (wparam != SIZE_MINIMIZED)
+                    self->minimized_ = false;
+                event.type = PlatformEventType_Resize;
+            }
             event.width = (int)LOWORD(lparam);
             event.height = (int)HIWORD(lparam);
             break;
