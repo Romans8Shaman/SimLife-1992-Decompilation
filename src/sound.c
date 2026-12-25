@@ -895,6 +895,40 @@ size_t SoundPlayer_advance_time_ms(SoundPlayer *self, uint64_t delta_ms) {
     return written;
 }
 
+size_t SoundPlayer_pull_mix(SoundPlayer *self, int16_t *out,
+                            size_t frames) {
+    if (!out || !self->sink_) return 0;
+    int channels = PcmSink_channels(self->sink_);
+    if (channels < 1 || channels > 8) return 0;
+    size_t done = 0;
+    while (done < frames && SoundPlayer_playing(self)) {
+        PcmBuffer *front = &self->queue_.data[self->queue_head_];
+        size_t avail = PcmBuffer_frames(front) - self->offset_;
+        size_t take = sl_min_sz(frames - done, avail);
+        for (size_t i = 0; i < take * (size_t)channels; ++i) {
+            int32_t v = (int32_t)out[done * (size_t)channels + i] +
+                front->samples.data[self->offset_ *
+                                    (size_t)channels + i];
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            out[done * (size_t)channels + i] = (int16_t)v;
+        }
+        done += take;
+        self->played_ += take;
+        self->offset_ += take;
+        if (self->offset_ >= PcmBuffer_frames(front)) {
+            PcmBuffer_free(front);
+            PcmBuffer_init(front);
+            self->queue_head_++;
+            self->offset_ = 0;
+        }
+    }
+    if (!SoundPlayer_playing(self)) {
+        self->remainder_ = 0;
+        player_clear_queue(self);
+    }
+    return done;
+}
 size_t SoundPlayer_flush(SoundPlayer *self) {
     size_t total = 0;
     while (SoundPlayer_playing(self)) {

@@ -1126,3 +1126,15 @@ if(BUILD_TESTING)
   endif()
   set_tests_properties(session30_item5_test PROPERTIES TIMEOUT 300)
 endif()
+
+# Session 31: release-readiness regressions.
+if(BUILD_TESTING)
+  add_executable(session31_release_test
+      tests/session31_release_test.c)
+  target_link_libraries(session31_release_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session31_release_test)
+  add_test(NAME session31_release_test
+           COMMAND session31_release_test)
+  set_tests_properties(session31_release_test PROPERTIES TIMEOUT 300)
+endif()

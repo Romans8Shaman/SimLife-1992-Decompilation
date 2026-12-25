@@ -290,6 +290,11 @@ uint64_t SoundPlayer_total_frames_played(const SoundPlayer *self);
  * returns frames written.  Deterministic; the sink sees exactly
  * the queued frames, in order. */
 size_t SoundPlayer_flush(SoundPlayer *self);
+/* Session 31: pull up to frames into out (channels interleaved),
+ * ADDING with saturation (mixing); returns frames pulled.
+ * Caller zeroes out first for a clean mix. */
+size_t SoundPlayer_pull_mix(SoundPlayer *self, int16_t *out,
+                            size_t frames);
 
 /* _PlayResourceSound animal-ID rate limiting, verified from
  * disassembly (sfx_trace.md): per-ID counter, first two calls

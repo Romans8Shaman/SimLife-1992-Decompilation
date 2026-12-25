@@ -422,11 +422,11 @@ static void test_audio_path(void) {
     /* SFX: decode -> queue -> sink on timer frames. */
     CHECK(MainLoop_play_sfx_id(&f.loop, 10000, 0));
     CHECK(f.loop.stats.sfx_played == 1);
-    CHECK(SoundPlayer_queued_frames(&f.loop.player) > 0);
-    size_t queued = SoundPlayer_queued_frames(&f.loop.player);
-    for (int i = 0; i < 200 && SoundPlayer_playing(&f.loop.player); ++i)
+    CHECK(SoundPlayer_queued_frames(&f.loop.sound.sfx_player) > 0);
+    size_t queued = SoundPlayer_queued_frames(&f.loop.sound.sfx_player);
+    for (int i = 0; i < 200 && SoundPlayer_playing(&f.loop.sound.sfx_player); ++i)
         MainLoop_on_timer_frame(&f.loop, 34, false);
-    CHECK(!SoundPlayer_playing(&f.loop.player));
+    CHECK(!SoundPlayer_playing(&f.loop.sound.sfx_player));
     PcmBuffer played_sfx = MemorySink_buffer(&f.sink);
     CHECK(PcmBuffer_frames(&played_sfx) == queued);
     PcmBuffer_free(&played_sfx);

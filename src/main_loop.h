@@ -531,6 +531,11 @@ typedef struct {
         uint64_t shown, dismissed, auto_dismissed, suppressed,
             queued, queue_dropped, blocked_ticks, blocked_inputs;
         int last_result, last_return;
+        bool save_prompt_proceeding; /* session 31: true only while
+         * dismissing a save prompt that said proceed, so the
+         * quit/new-scenario continuation does not re-prompt;
+         * Cancel/failed save never sets it (was: main.c latches
+         * set before the outcome, disarming the next prompt). */
         int focus; /* hunt 7: keyboard-focused button index */
     } modal;
     int sim_stop_depth;  /* _StopSimulation nesting depth */
@@ -603,6 +608,7 @@ typedef struct {
     bool update_all_wind;
     uint64_t clock_ms;
     int64_t last_dawdle_tick;
+    int last_dawdle_speed; /* session 31 burst guard */
     MainLoopStats stats;
     /* Session 28 item 2 hold-repeat: last stepper press
      * (populate count / physics arrows / SpeciesLab
@@ -985,6 +991,10 @@ typedef enum {
     MainModalPending_BuildWipeConfirm
 } MainModalPending;
 
+static inline bool MainLoop_save_prompt_proceeding(
+    const MainLoop *self) {
+    return self->modal.save_prompt_proceeding;
+}
 static inline bool MainLoop_modal_open(const MainLoop *self) {
     return self->modal.open;
 }

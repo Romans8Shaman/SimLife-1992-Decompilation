@@ -144,11 +144,11 @@ static void test_world_species(void) {
     sl_bytes_init(&set);
     CHECK(World_save_species_bytes(&w, true, 1, &one),
           "save one");
-    CHECK(one.size == 128 + 22 + 384, "one size %zu", one.size);
+    CHECK(one.size == 128 + 512, "one size %zu", one.size); /* padded fork */
     CHECK(memcmp(one.data + 65, "SPAL", 4) == 0, "SPAL type");
     CHECK(World_save_species_bytes(&w, true, -1, &set),
           "save set");
-    CHECK(set.size == 128 + 22 + 2 * 384, "set size %zu",
+    CHECK(set.size == 128 + 896, "set size %zu", /* padded fork */
           set.size);
     CHECK(memcmp(set.data + 65, "SLAS", 4) == 0, "SLAS type");
     /* Load one appends; kind mismatch rejected. */

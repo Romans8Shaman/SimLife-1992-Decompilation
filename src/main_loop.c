@@ -1196,7 +1196,23 @@ void MainLoop_on_timer_frame(MainLoop *self, uint64_t elapsed_ms,
     }
     const bool stopped = self->sim_stop_depth > 0;
     if (stopped && tick_world_enabled) ++self->modal.blocked_ticks;
+    if ((stopped || !tick_world_enabled) && self->input) {
+        /* Session 31: splash/picker/modal time must not bank
+         * into a tick burst on entry (was 3-4 ticks). */
+        self->last_dawdle_tick =
+            (int64_t)(self->clock_ms / kTickCountDivisorMs);
+        self->last_dawdle_speed = self->input->state.sim_speed;
+    }
     if (!stopped && tick_world_enabled && self->input) {
+        if (self->input->state.sim_speed !=
+            self->last_dawdle_speed) {
+            /* Speed/pause change resets dawdle clock (original
+             * _gLastDawdleTime reset; port reset a dead field). */
+            self->last_dawdle_speed =
+                self->input->state.sim_speed;
+            self->last_dawdle_tick =
+                (int64_t)(self->clock_ms / kTickCountDivisorMs);
+        }
         /* Session 21 sweep 1: dawdle elapsed from the 64-bit
          * clock, not MainLoop_now_ticks (uint32 ms truncation
          * stalled a frame at the 2^32 ms wrap and fed dawdle_plan
@@ -1526,6 +1542,17 @@ static void main_loop_physics_restore(MainLoop *self) {
     RESTORE(gKrillOdds); RESTORE(gSunKrillOdds);
 #undef RESTORE
 }
+/* Session 31: leaving Physics by any route other than Make
+ * It So cancels (restore snapshot); Make It So invalidates
+ * the snapshot first so close commits. */
+static void main_loop_physics_cancel(MainLoop *self) {
+    if (self->panel.active == MainPanel_Physics &&
+        self->panel.physics_snapshot_valid) {
+        main_loop_physics_restore(self);
+        make_physics_consistent(self->sim, NULL);
+    }
+    self->panel.physics_snapshot_valid = false;
+}
 
 bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
     if (panel < MainPanel_None || panel > MainPanel_WorldOptions)
@@ -1552,7 +1579,7 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
         self->sim->gPhysicsDialogOpen = 0;
         self->sim->gAnimalGenomeEdOpen = 0;
         self->panel.genome_scratch_valid = false;
-        self->panel.physics_snapshot_valid = false;
+        main_loop_physics_cancel(self);
         if (self->panel.opt_stop_held) {
             /* Leaving World Building Options without its
              * Make It So discards the pending locals, as
@@ -1659,7 +1686,7 @@ void MainLoop_close_panel(MainLoop *self) {
     self->sim->gPhysicsDialogOpen = 0;
     self->sim->gAnimalGenomeEdOpen = 0;
     self->panel.genome_scratch_valid = false;
-    self->panel.physics_snapshot_valid = false;
+    main_loop_physics_cancel(self);
     if (self->panel.opt_stop_held) {
         self->panel.opt_stop_held = false;
         MainLoop_restart_simulation(self);
@@ -2909,6 +2936,7 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
             return_value = 0;
         }
         if (return_value != 0) {
+            self->modal.save_prompt_proceeding = true;
             if (pending == MainModalPending_SavePromptQuit &&
                 self->hooks.quit.fn)
                 self->hooks.quit.fn(self->hooks.quit.ctx);
@@ -2924,6 +2952,7 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
             if (pending == MainModalPending_BuildSavePrompt &&
                 return_value != 0)
                 main_loop_build_confirm_stage(self);
+            self->modal.save_prompt_proceeding = false;
         }
     } else if (kind == MainModal_General) {
         const GeneralDialogResult result =
@@ -3676,6 +3705,24 @@ bool MainLoop_on_panel_key(MainLoop *self, int vk) {
     if (self->modal.open || self->panel.active == MainPanel_None)
         return false;
     if (vk != kVkEscape) return false;
+    /* Session 31: Esc cancels a sub-popup first, panel second. */
+    if (self->panel.lab_icon_popup_open) {
+        self->panel.lab_icon_popup_open = false;
+        return true;
+    }
+    if (self->panel.value_popup.open) {
+        self->panel.value_popup.open = false;
+        self->panel.value_popup_field = -1;
+        return true;
+    }
+    if (self->panel.census_state.popup.open) {
+        main_loop_clear_census_popup(self);
+        return true;
+    }
+    if (self->species_popup_open) {
+        self->species_popup_open = false;
+        return true;
+    }
     /* Esc closes BioLab/Climate/Census/etc. (no close button
      * was reachable); dialogs cancel with their semantics. */
     if (self->panel.active == MainPanel_Physics &&
@@ -5440,6 +5487,7 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                 return true;
             }
             if (id == 0x1051) { /* Make It So */
+                p->physics_snapshot_valid = false; /* commit */
                 make_physics_consistent(self->sim, NULL);
                 MainLoop_tutor_response(self, 0x54d, 0x96);
                 return main_loop_dialog_close(self, 0x547, 0x54c,

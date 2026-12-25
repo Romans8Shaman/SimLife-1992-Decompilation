@@ -699,6 +699,24 @@ static void initialise(World *w, int32_t seed, const BioGameState *bio) {
     hooks.get_percent_daylight.ctx = s;
     hooks.get_rain_temp_factor.fn = physics_rain_temp;
     hooks.get_rain_temp_factor.ctx = s;
+    if (bio) {
+        /* Session 31: crafted/corrupt exponents froze the
+         * clock (daily block every tick).  Clamp to the
+         * Physics popup ranges. */
+        if (s->gDaysPerYearExp < 0) s->gDaysPerYearExp = 0;
+        if (s->gDaysPerYearExp > 8) s->gDaysPerYearExp = 8;
+        if (s->gTicksPerDayExp < 0) s->gTicksPerDayExp = 0;
+        if (s->gTicksPerDayExp > 8) s->gTicksPerDayExp = 8;
+        /* Disaster odds are not in BioGameRec; derive from
+         * in-progress flags so save/reload mid-disaster does
+         * not zero them (in-process original retains global). */
+        if (s->gDroughtInProgress)
+            s->gFloodDroughtOdds = s->gOptionKey == 1 ? 0x28 : 0xe;
+        else if (s->gFloodInProgress)
+            s->gFloodDroughtOdds = s->gOptionKey == 1 ? 0x48 : 0x20;
+        if (s->gPlagueInProgress)
+            s->gPlaguePct = s->gOptionKey == 1 ? 0x1e : 8;
+    }
     make_physics_consistent(s, &hooks);
     if (bio) do_day_calculation(s);
     // Original seeds last (_SetQRandSeed after _gPostLoadRefresh).
@@ -5750,6 +5768,15 @@ bool World_save_species_bytes(World *self, bool is_animal,
                                   (int16_t)(first + i));
     sl_bytes_clear(out);
     memset(header, 0, sizeof header);
+    {   /* MacBinary name: first species name, Pascal at +0
+         * (session 31; was blank, strict interchange rejects). */
+        const char *nm =
+            sl_string_cstr(&records->data[first].name);
+        size_t nl = strlen(nm);
+        if (nl > 63) nl = 63;
+        header[1] = (uint8_t)nl; /* length at +1, name at +2 */
+        memcpy(header + 2, nm, nl);
+    }
     memcpy(header + 65, tag, 4);      /* MacBinary type */
     memcpy(header + 69, "SMLS", 4);   /* creator */
     header[74] = world_color_flag(self);
@@ -5769,6 +5796,12 @@ bool World_save_species_bytes(World *self, bool is_animal,
         const SpeciesRecord *r = &records->data[first + i];
         sl_bytes_append(out, r->raw.data, r->raw.size);
     }
+    {   /* Pad data fork to 128-byte boundary (MacBinary). */
+        size_t fork = 22 + count * (is_animal ? 384 : 680);
+        static const uint8_t zeros[128] = {0};
+        if (fork % 128)
+            sl_bytes_append(out, zeros, 128 - fork % 128);
+    }
     return true;
 }
 int World_load_species_bytes(World *self, bool is_animal,
@@ -5785,7 +5818,10 @@ int World_load_species_bytes(World *self, bool is_animal,
     SpeciesFile_init(&file);
     sl_string_init(&error);
     if (!parse_species_file(data, &file, &error) ||
-        file.is_animal != is_animal || file.records.size == 0) {
+        file.is_animal != is_animal || file.records.size == 0 ||
+        /* Load One/Set must match single/set chunk tag. */
+        ((memcmp(file.chunk_tag, "SLAS", 4) == 0 ||
+          memcmp(file.chunk_tag, "SLPS", 4) == 0) != replace_set)) {
         SpeciesFile_free(&file);
         sl_string_free(&error);
         return -1;

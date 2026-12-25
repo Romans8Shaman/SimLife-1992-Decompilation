@@ -729,15 +729,29 @@ void species_lab_editor_copy(SpeciesLabEditor *editor) {
         memcpy(editor->clipboard[1],
                editor->scratch[editor_second_part(editor)], 128);
     editor->clipboard_valid = true;
+    editor->clipboard_plant = editor->plant_mode;
 }
 bool species_lab_editor_paste(SpeciesLabEditor *editor) {
     if (!editor || !editor->clipboard_valid) return false;
     editor_save_undo(editor, false);
     memcpy(editor->scratch[editor->selected_part],
            editor->clipboard[0], 128);
-    if (!editor->plant_mode)
-        memcpy(editor->scratch[editor_second_part(editor)],
-               editor->clipboard[1], 128);
+    if (!editor->plant_mode) {
+        uint8_t *second =
+            editor->scratch[editor_second_part(editor)];
+        if (editor->clipboard_plant) {
+            /* Plant copy has no second part: mirror the copied
+             * part instead of pasting stale clipboard[1]. */
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 16; ++x)
+                    editor_set_scratch_pixel(
+                        second, 15 - x, y,
+                        species_lab_editor_pixel(
+                            editor, editor->selected_part, x, y));
+        } else {
+            memcpy(second, editor->clipboard[1], 128);
+        }
+    }
     return true;
 }
 bool species_lab_editor_undo(SpeciesLabEditor *editor,

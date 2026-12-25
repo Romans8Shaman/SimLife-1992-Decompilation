@@ -247,7 +247,9 @@ typedef struct {
      * union with a SoundPlayer member of the same address, so the
      * pre-session-13 `loop.player` spelling (main.c, mainloop8
      * test) keeps working unchanged.  Do not reorder. */
-    SoundPlayer player;      /* over caller's sink, not owned */
+    SoundPlayer player;      /* music queue, over caller's sink */
+    SoundPlayer sfx_player;  /* session 31: SFX queue, mixed with
+     * music at advance (was: one FIFO, SFX waited behind song) */
     SoundMainConfig config;
     SoundMainHooks hooks;
     SfxRateLimiter limiter;
@@ -255,6 +257,7 @@ typedef struct {
     int cycle_code;          /* MAINWNDPROC 0x23ac raw SZ code */
     bool deactivated;
     bool saved_music_on, saved_animal_on, saved_other_on;
+    uint64_t advance_remainder; /* sub-frame carry */
     bool mm_sound;           /* _IsMMSound branch for SFX rates */
 } SoundMain;
 /* sink/hooks/config may be NULL (defaults: unity gain, flags as
@@ -325,6 +328,8 @@ void SoundMain_set_master_gain_q8(SoundMain *self, int gain_q8);
 bool SoundMain_begin_song_smf(SoundMain *self, SoundByteSpan smf_bytes,
                               int song_id);
 /* Copies *pcm into the queue (caller keeps ownership). */
+bool SoundMain_enqueue_sfx_pcm(SoundMain *self,
+                               const PcmBuffer *pcm);
 bool SoundMain_enqueue_pcm(SoundMain *self, const PcmBuffer *pcm,
                            SoundPlayMode mode);
 

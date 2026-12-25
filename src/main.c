@@ -1111,8 +1111,8 @@ typedef struct {
     PresentationConsumer *presentation;
     int sim_speed; /* last known, for data-log NOTE on toggle */
     GameInputHandler *input;
-    bool quit_prompt_done;
-    bool picker_after_prompt;
+    int pending_picker_mode; /* session 31: picker mode awaiting
+     * the save prompt; cleared on open, never a latch */
     uint64_t tile_supplies, tile_readbacks, tile_readback_changes;
 } MainRunContext;
 static void sync_panel_data(MainLoop *loop, World *world);
@@ -1412,9 +1412,20 @@ static void hook_dialog_action(void *ctx, int action, int a, int b) {
     if (run_ctx->loop) sync_panel_data(run_ctx->loop, world);
 }
 static void hook_beep(void *ctx) {
+    /* _QBeep is MessageBeep: a short platform beep, not the
+     * plague sample gated by animal sound (session 31). */
     MainRunContext *run_ctx = (MainRunContext *)ctx;
-    if (run_ctx->loop)
-        MainLoop_play_sfx_id(run_ctx->loop, 10006, 0);
+    if (!run_ctx->loop) return;
+    PcmBuffer pcm;
+    PcmBuffer_init(&pcm);
+    pcm.sample_rate = 22050;
+    pcm.channels = 1;
+    for (int i = 0; i < 2205; ++i) {
+        int16_t v = (i / 28) % 2 ? 6000 : -6000; /* ~880 Hz */
+        SL_VEC_PUSH(pcm.samples, v);
+    }
+    SoundMain_enqueue_sfx_pcm(&run_ctx->loop->sound, &pcm);
+    PcmBuffer_free(&pcm);
 }
 
 static void hook_tick_world(void *ctx, int ticks) {
@@ -1478,6 +1489,8 @@ static int g_species_action; /* MainBioLabAction */
 static bool g_species_plant;
 static int g_species_sel;
 static char g_species_name[128];
+static int g_overwrite_return_mode = 2; /* editor to return to */
+static bool g_overwrite_species;
 /* Session 28 item 2 cursors: EXE bytes kept for RT_CURSOR
  * decode (bring-your-own-data; freed at exit via atexit-less
  * static, process-lifetime like the picker state). */
@@ -1565,16 +1578,17 @@ static bool picker_collect_dir(const char *dir) {
 static void picker_open(MainRunContext *run_ctx, int mode) {
     /* Open/New with a live world: save prompt first (session
      * 27; was: loaded over unsaved work).  The prompt's
-     * continuation reopens the picker via picker_after_prompt. */
+     * continuation reopens the requested picker mode. */
     if ((mode == 1 || mode == 4) && run_ctx->have_world &&
-        run_ctx->loop && !run_ctx->picker_after_prompt &&
+        run_ctx->loop &&
+        !MainLoop_save_prompt_proceeding(run_ctx->loop) &&
         !MainLoop_modal_open(run_ctx->loop)) {
-        run_ctx->picker_after_prompt = true;
+        run_ctx->pending_picker_mode = mode;
         MainLoop_show_save_prompt(
             run_ctx->loop, MainModalPending_SavePromptNewScenario);
         return;
     }
-    run_ctx->picker_after_prompt = false;
+    run_ctx->pending_picker_mode = 0;
     g_picker_mode = mode;
     g_picker_count = 0;
     g_picker_scroll = 0;
@@ -1775,6 +1789,8 @@ static void picker_saveas_ok(MainRunContext *run_ctx) {
     if (sl_file_exists(g_saveas_target) &&
         strcmp(g_saveas_target,
                sl_string_cstr(&run_ctx->options->save_path)) != 0) {
+        g_overwrite_return_mode = 2;
+        g_overwrite_species = false;
         g_picker_mode = 5; /* confirm overwrite */
         return;
     }
@@ -1852,6 +1868,15 @@ static void picker_species_ok(MainRunContext *run_ctx) {
         sl_string_free(&name);
         return;
     }
+    if (sl_file_exists(sl_string_cstr(&name)) &&
+        !g_overwrite_species) {
+        g_overwrite_return_mode = 7;
+        g_overwrite_species = true;
+        g_picker_mode = 5; /* confirm overwrite */
+        sl_string_free(&name);
+        return;
+    }
+    g_overwrite_species = false;
     if (run_ctx->loop) MainLoop_lab_flush_gauges(run_ctx->loop);
     main_supply_tile_bank(run_ctx);
     SlBytes out;
@@ -1884,13 +1909,16 @@ static bool picker_click(MainRunContext *run_ctx, int x, int y) {
             y >= kPickerYesNoY &&
             y < kPickerYesNoY + kPickerYesNoH) {
             g_picker_mode = 0;
-            if (!picker_do_save_as(run_ctx))
+            if (g_overwrite_return_mode == 7)
+                picker_species_ok(run_ctx);
+            else if (!picker_do_save_as(run_ctx))
                 g_picker_mode = 2; /* retry, name preserved */
         } else if (x >= kPickerNoX &&
                    x < kPickerNoX + kPickerYesNoW &&
                    y >= kPickerYesNoY &&
                    y < kPickerYesNoY + kPickerYesNoH) {
-            g_picker_mode = 0;
+            g_overwrite_species = false;
+            g_picker_mode = g_overwrite_return_mode;
         }
         return true;
     }
@@ -2129,6 +2157,11 @@ static bool picker_key(MainRunContext *run_ctx, int vk) {
     if (!g_picker_mode) return false;
     switch (vk) {
         case 0x1b: /* Esc */
+            if (g_picker_mode == 5) {
+                g_overwrite_species = false;
+                g_picker_mode = g_overwrite_return_mode;
+                break;
+            }
             if (g_picker_mode == 6)
                 DumpLogDialog_click(&g_datalog_dlg, 2, false);
             g_picker_mode = 0;
@@ -2309,15 +2342,17 @@ static void main_edit_follow(MainRunContext *ctx) {
 }
 static void hook_new_scenario(void *ctx) {
     MainRunContext *run_ctx = (MainRunContext *)ctx;
-    run_ctx->picker_after_prompt = true;
-    picker_open(run_ctx, 4);
+    /* Continuation of the save prompt: reopen the picker mode
+     * that was actually requested (Open=1 vs New=4). */
+    picker_open(run_ctx, run_ctx->pending_picker_mode
+                             ? run_ctx->pending_picker_mode
+                             : 4);
 }
 static void hook_quit(void *ctx) {
     MainRunContext *run_ctx = (MainRunContext *)ctx;
     if (run_ctx->have_world && run_ctx->loop &&
-        !run_ctx->quit_prompt_done &&
+        !MainLoop_save_prompt_proceeding(run_ctx->loop) &&
         !MainLoop_modal_open(run_ctx->loop)) {
-        run_ctx->quit_prompt_done = true;
         MainLoop_show_save_prompt(
             run_ctx->loop, MainModalPending_SavePromptQuit);
         return;
@@ -2350,8 +2385,6 @@ static bool hook_save_game(void *ctx, bool save_as) {
 }
 
 static void hook_menu_action(void *ctx, const MenuEvent *ev) {
-    if (ev->action == MenuAction_Cleanup)
-        ((MainRunContext *)ctx)->quit_prompt_done = true;
     if (ev->action == MenuAction_OpenGame)
         picker_open((MainRunContext *)ctx, 1);
     else if (ev->action == MenuAction_About)
@@ -4665,9 +4698,10 @@ static int run(CliOptions *options) {
                 platform_left_down_after(&event, mouse_left_down);
             if (event.type == PlatformEventType_Quit) {
                 if (have_world && !headless &&
-                    !run_ctx.quit_prompt_done &&
-                    !MainLoop_modal_open(&main_loop)) {
-                    run_ctx.quit_prompt_done = true;
+                    MainLoop_modal_open(&main_loop)) {
+                    /* Close during a modal: ignore, do not quit
+                     * past the save prompt. */
+                } else if (have_world && !headless) {
                     MainLoop_show_save_prompt(
                         &main_loop,
                         MainModalPending_SavePromptQuit);
@@ -4686,6 +4720,7 @@ static int run(CliOptions *options) {
                             platform, g_helix_rgba[0]);
                 }
                 MainLoop_set_app_active(&main_loop, false);
+                MainLoop_sound_deactivate(&main_loop);
                 Platform_set_timer(platform, 340);
                 /* Hunt 3: key-ups released while unfocused never
                  * arrive; clear held-key state so modifiers/keys
@@ -4708,6 +4743,7 @@ static int run(CliOptions *options) {
                                                  g_icon_rgba);
                 }
                 MainLoop_set_app_active(&main_loop, true);
+                MainLoop_sound_activate(&main_loop);
                 Platform_set_timer(platform, 34);
                 /* Next key/mouse event re-feeds modifier state. */
             } else if (event.type == PlatformEventType_Timer) {

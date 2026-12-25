@@ -1097,12 +1097,12 @@ static void cancel_switch_adversarial(World *base,
     fx_click(&f, MainPanel_Physics, 0x1052, 0, 0, 0);
     CHECK(f.world.state.gErosionFactor == p0.gErosionFactor,
           "%s physics defaults-then-cancel", what);
-    /* Physics mutate then switch panel: implicit Make It So. */
+    /* Physics mutate then switch panel: cancels (session 31). */
     MainLoop_open_panel(&f.loop, MainPanel_Physics);
     fx_click(&f, MainPanel_Physics, 0x1078, 100, gauge_y(0x1078), 0);
     MainLoop_open_panel(&f.loop, MainPanel_BioLab);
-    CHECK(f.world.state.gErosionFactor == 0,
-          "%s physics switch keeps live edit (documented)", what);
+    CHECK(f.world.state.gErosionFactor == p0.gErosionFactor,
+          "%s physics switch cancels edit", what);
     /* Build: change size+gauges, Never Mind, reopen, Make It
      * So untouched -> cancelled size must NOT apply. */
     const int16_t size0 = f.world.state.gWorldSize;

@@ -279,6 +279,7 @@ typedef struct {
     uint8_t undo[4][128];
     uint8_t clipboard[2][128]; /* current + animal second */
     bool clipboard_valid;
+    bool clipboard_plant; /* session 31: kind copied from */
     bool undo_valid;
     bool undo_full; /* all four parts vs current/second */
     int undo_part;  /* part the snapshot belongs to (hunt 4:

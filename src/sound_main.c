@@ -332,6 +332,7 @@ void SoundMain_init(SoundMain *self, PcmSink *sink,
         SoundMainHooks_init(&self->hooks);
     }
     SoundPlayer_init(&self->player, sink);
+    SoundPlayer_init(&self->sfx_player, sink);
     SfxRateLimiter_init(&self->limiter);
     SoundMainStats_init(&self->stats);
     self->cycle_code = SOUND_SZ_CODE_BASE;
@@ -339,6 +340,7 @@ void SoundMain_init(SoundMain *self, PcmSink *sink,
 }
 void SoundMain_free(SoundMain *self) {
     SoundPlayer_free(&self->player);
+    SoundPlayer_free(&self->sfx_player);
     SfxRateLimiter_free(&self->limiter);
     SoundMainHooks_init(&self->hooks);
     SoundMainStats_init(&self->stats);
@@ -498,7 +500,7 @@ bool SoundMain_play_sfx_id(SoundMain *self, int id, int qrand_value) {
     if (have && decoded.ok)
         scale_pcm(&decoded.pcm, effective_gain_q8(self));
     const bool ok = have && decoded.ok &&
-                    SoundPlayer_enqueue(&self->player, &decoded.pcm,
+                    SoundPlayer_enqueue(&self->sfx_player, &decoded.pcm,
                                         SoundPlayMode_Queue);
     SoundDecodeResult_free(&decoded);
     if (!ok) {
@@ -558,6 +560,7 @@ int SoundMain_toggle_music(SoundMain *self, bool driver_ok,
 }
 void SoundMain_deactivate(SoundMain *self) {
     SoundMain_end_song(self); /* _StopSong */
+    SoundPlayer_stop(&self->sfx_player);
     if (!self->deactivated) {
         self->saved_music_on = self->config.music_on;
         self->saved_animal_on = self->config.animal_sound_on;
@@ -584,21 +587,60 @@ bool SoundMain_tutorial_completed(SoundMain *self) {
     (void)self;
     return false; /* _BagTheTutorial: no sound call */
 }
+/* Session 31: music and SFX are separate queues mixed at
+ * advance, as the original's MIDI + sampled paths were. */
+static size_t sound_main_mix_frames(SoundMain *self, size_t due) {
+    PcmSink *sink = self->player.sink_;
+    if (!sink || due == 0) return 0;
+    int channels = PcmSink_channels(sink);
+    if (channels < 1 || channels > 8) return 0;
+    size_t written = 0;
+    while (due > 0) {
+        int16_t buf[4096];
+        size_t chunk = due < 512 ? due : 512;
+        memset(buf, 0, chunk * (size_t)channels * sizeof *buf);
+        size_t a = SoundPlayer_pull_mix(&self->player, buf, chunk);
+        size_t b = SoundPlayer_pull_mix(&self->sfx_player, buf, chunk);
+        size_t n = a > b ? a : b;
+        if (n == 0) break;
+        PcmFrameSpan span = { buf, n * (size_t)channels };
+        if (!PcmSink_write(sink, span)) break;
+        written += n;
+        due -= n;
+        if (n < chunk) break;
+    }
+    self->stats.frames_written += written;
+    return written;
+}
 size_t SoundMain_advance_ms(SoundMain *self, uint64_t delta_ms) {
-    size_t frames = SoundPlayer_advance_time_ms(&self->player, delta_ms);
-    self->stats.frames_written += frames;
-    return frames;
+    if (!self->player.sink_ || delta_ms == 0) return 0;
+    uint64_t rate = (uint64_t)PcmSink_sample_rate(self->player.sink_);
+    if (rate == 0) return 0;
+    uint64_t units = delta_ms > (UINT64_MAX - self->advance_remainder) / rate
+                         ? UINT64_MAX
+                         : self->advance_remainder + delta_ms * rate;
+    uint64_t due = units / 1000;
+    self->advance_remainder = units % 1000;
+    size_t queued = SoundPlayer_queued_frames(&self->player);
+    size_t sq = SoundPlayer_queued_frames(&self->sfx_player);
+    if (sq > queued) queued = sq;
+    if (due > queued) due = queued;
+    return sound_main_mix_frames(self, (size_t)due);
 }
 size_t SoundMain_flush(SoundMain *self) {
-    size_t frames = SoundPlayer_flush(&self->player);
-    self->stats.frames_written += frames;
-    return frames;
+    size_t queued = SoundPlayer_queued_frames(&self->player);
+    size_t sq = SoundPlayer_queued_frames(&self->sfx_player);
+    if (sq > queued) queued = sq;
+    return sound_main_mix_frames(self, queued);
 }
 void SoundMain_set_master_gain_q8(SoundMain *self, int gain_q8) {
     if (gain_q8 < 0) gain_q8 = 0;
     if (gain_q8 > 512) gain_q8 = 512;
     self->config.master_gain_q8 = gain_q8;
-    if (gain_q8 == 0) SoundMain_end_song(self);
+    if (gain_q8 == 0) {
+        SoundMain_end_song(self);
+        SoundPlayer_stop(&self->sfx_player);
+    }
 }
 
 bool SoundMain_begin_song_smf(SoundMain *self, SoundByteSpan smf_bytes,
@@ -627,6 +669,12 @@ bool SoundMain_begin_song_smf(SoundMain *self, SoundByteSpan smf_bytes,
     ++self->stats.songs_started;
     self->stats.current_song = song_id;
     return true;
+}
+bool SoundMain_enqueue_sfx_pcm(SoundMain *self,
+                               const PcmBuffer *pcm) {
+    if (!self->sfx_player.sink_) return false;
+    return SoundPlayer_enqueue(&self->sfx_player, pcm,
+                               SoundPlayMode_Queue);
 }
 bool SoundMain_enqueue_pcm(SoundMain *self, const PcmBuffer *pcm,
                            SoundPlayMode mode) {
