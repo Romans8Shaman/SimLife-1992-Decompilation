@@ -3848,6 +3848,72 @@ void World_scramble_extinct_species(World *self) {
      * path, exactly as in the daily-block call. */
 }
 
+
+void World_fill_up_random_species(World *self, int count) {
+    if (!self || World_num_cells(self) <= 0) return;
+    if (count > 0x20) count = 0x20;
+    if (count < 0) count = 0;
+    SimState *s = &self->state;
+    world_reserve_species_storage(self);
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    DailyWorldIO *io = &owner.io;
+    if (s->gDoPlantMutants != 0) {
+        for (int i = 0; i < count; ++i)
+            if (!io->leaf[i])
+                randomize_plant_species(io, (int16_t)i, true);
+    }
+    if (s->gDoAnimalMutants != 0) {
+        for (int i = 0; i < count; ++i) {
+            if (s->gLastError != 0) break;
+            if (!io->zoo[i])
+                randomize_animal_species(io, (int16_t)i, true);
+        }
+    }
+    static const int8_t kSizeIndex[17] = {
+        0, 1, -1, -1, 2, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, 3,
+    };
+    for (int i = 0; i < count; ++i) {
+        if (s->gLastError != 0) break;
+        for (int kind = 0; kind < 2; ++kind) {
+            const bool is_animal = kind == 1;
+            if (is_animal ? s->gDoAnimalMutants == 0
+                          : s->gDoPlantMutants == 0)
+                continue;
+            uint8_t *proto = is_animal ? io->zoo[i] : io->leaf[i];
+            if (!proto) continue;
+            const int32_t pop = (int32_t)(
+                proto[4] | (proto[5] << 8) | (proto[6] << 16) |
+                ((uint32_t)proto[7] << 24));
+            if (pop != 0) continue;
+            if (s->gWorldSize >= 0 && s->gWorldSize <= 0x10 &&
+                kSizeIndex[s->gWorldSize] >= 0)
+                s->gPopulatePlaceNumber = s->gDefsWords
+                    [(is_animal ? 46 : 42) +
+                     kSizeIndex[s->gWorldSize]];
+            s->gPopulateGrouping =
+                (SimRng_q_random(&self->rng) & 1) == 0 ? 10 : 9;
+            s->gPopulatePlacement =
+                is_animal
+                    ? ((proto[0x4c] & 0xf) == 4 ? 0x13 : 0x12)
+                    : ((proto[0x4a] & 0x30) == 0 ? 0x13 : 0x12);
+            s->gSelectedOrgot = proto[1000];
+            s->gTotalNumPopulated = 0;
+            s->gTotalNumRequested = s->gPopulatePlaceNumber;
+            populate(io, s->gPopulatePlaceNumber, is_animal,
+                     (int16_t)proto[1000]);
+        }
+    }
+    s->gLastError = 0;
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    s->gRedrawCensus = 1;
+    s->gRedrawDashboard = 1;
+    s->gDrawAllMapCells = 1;
+    s->gDrawAllEditTiles = 1;
+}
+
 /* Session 27: Populate dialog through the proper member model
  * (owner_add_one: slot alloc/reuse, genome, cell layers, proto
  * counts, IDs).  placement 0x12 land / 0x13 water / 0x18 any;

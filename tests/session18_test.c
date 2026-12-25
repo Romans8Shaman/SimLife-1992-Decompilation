@@ -522,6 +522,17 @@ static void panel_click(Fixture *f, int object_id) {
     ev.event_word = kEventLeftDown;
     MainLoop_on_panel_event(&f->loop, &ev);
 }
+
+/* Session 30 item 1: Build World Make It So now runs the
+ * save-prompt + confirm sequence; drive it (No to save,
+ * Yes/OK to the confirm). */
+static void build_confirm_drive(Fixture *f) {
+    if (MainLoop_modal_open(&f->loop))
+        MainLoop_dismiss_modal(&f->loop, 7 /* No: don't save */);
+    if (MainLoop_modal_open(&f->loop))
+        MainLoop_dismiss_modal(&f->loop,
+                               f->loop.modal.style == 0x40 ? 1 : 6);
+}
 static void test_ribbon_mapping(void) {
     Fixture f;
     fixture_init(&f);
@@ -574,6 +585,7 @@ static void test_dialogs_and_bag(void) {
     CHECK(f.loop.panel.world_size_code == 4);
     const uint64_t before = f.loop.panel.dialog_actions;
     panel_click(&f, 0x212);
+    build_confirm_drive(&f);
     CHECK(f.loop.panel.dialog_actions == before + 1);
     CHECK(MainLoop_active_panel(&f.loop) == MainPanel_None);
     fixture_free(&f);

@@ -65,7 +65,8 @@ typedef enum {
     UiWindowKind_CensusHistory = 28,
     UiWindowKind_ShowVariables = 30,
     UiWindowKind_Rename = 41,
-    UiWindowKind_GeneOrder = 43
+    UiWindowKind_GeneOrder = 43,
+    UiWindowKind_WorldBuildingOptions = 32 /* _DoWorldBuildingOptionDLOG 0x2000 */
 } UiWindowKind;
 static inline int window_id(UiWindowKind kind) {
     return (int)kind << 8;

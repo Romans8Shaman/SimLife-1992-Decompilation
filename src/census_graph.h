@@ -614,7 +614,23 @@ typedef struct {
     uint32_t score;
     int32_t percent_change; /* vs last score, x300 form [V] */
     bool object_visible[16]; /* 0x1503..0x1512 */
+    /* Session 30 item 2: table-1020 label/title text fed by
+     * the caller from the user's data (fallbacks without);
+     * NULL = omit the line.  Status phrases (ptr45-75) stay
+     * remainder: their producer conditions are unlifted. */
+    const char *score_label;  /* ptr22 */
+    const char *rating_label; /* ptr23 */
+    const char *status_label; /* ptr24 */
+    const char *rating_title; /* ptr1-21 via rating_ptr */
+    const char *hint;         /* ptr42/44/65 by condition */
 } CensusEvaluationData;
+/* Rating title ptr (1-21) from score thresholds
+ * 500/2000/20000/100000/200000/400000 and percent-change
+ * bands (seg10 draw helper + rating fn, session 30 item 2):
+ * change >= 1 -> ptr15-21, -3..0 -> ptr1-7, <= -4 -> ptr8-14,
+ * ascending with score inside each band. */
+int census_evaluation_rating_ptr(uint32_t score,
+                                 int32_t percent_change);
 void CensusEvaluationData_init(CensusEvaluationData *self);
 int census_diversity_nonzero(const int16_t *table, int count);
 int32_t census_evaluation_percent_change(uint32_t score,

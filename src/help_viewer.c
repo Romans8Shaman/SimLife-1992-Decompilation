@@ -721,10 +721,18 @@ void WinHelpPicture_init(WinHelpPicture *self) {
     self->picture_number = -1;
     sl_string_init(&self->internal_name);
     sl_string_init(&self->object_text);
+    sl_string_init(&self->object_dll);
+    sl_string_init(&self->object_verb);
+    sl_string_init(&self->object_params);
+    sl_string_init(&self->block_text);
 }
 void WinHelpPicture_free(WinHelpPicture *self) {
     sl_string_free(&self->internal_name);
     sl_string_free(&self->object_text);
+    sl_string_free(&self->object_dll);
+    sl_string_free(&self->object_verb);
+    sl_string_free(&self->object_params);
+    sl_string_free(&self->block_text);
     WinHelpPicture_init(self);
 }
 void WinHelpTopic_init(WinHelpTopic *self) {
@@ -775,6 +783,16 @@ void WinHelpDocument_init(WinHelpDocument *self) {
     SL_VEC_INIT(self->tomap);
     SL_VEC_INIT(self->keywords);
     SL_VEC_INIT(self->topics);
+    SL_VEC_INIT(self->config_macros);
+    SL_VEC_INIT(self->keyword_list_names);
+    SL_VEC_INIT(self->window_names);
+    SL_VEC_INIT(self->catalog_offsets);
+    SL_VEC_INIT(self->titles);
+    SL_VEC_INIT(self->keyword_maps);
+    SL_VEC_INIT(self->mvindex_directory);
+    SL_VEC_INIT(self->tabs);
+    SL_VEC_INIT(self->print_topics);
+    self->index_show = -1;
 }
 void WinHelpDocument_free(WinHelpDocument *self) {
     WinHelpFile_free(&self->file);
@@ -789,6 +807,27 @@ void WinHelpDocument_free(WinHelpDocument *self) {
     for (size_t i = 0; i < self->topics.size; ++i)
         WinHelpTopic_free(&self->topics.data[i]);
     SL_VEC_FREE(self->topics);
+    for (size_t i = 0; i < self->config_macros.size; ++i)
+        sl_string_free(&self->config_macros.data[i]);
+    SL_VEC_FREE(self->config_macros);
+    for (size_t i = 0; i < self->keyword_list_names.size; ++i)
+        sl_string_free(&self->keyword_list_names.data[i]);
+    SL_VEC_FREE(self->keyword_list_names);
+    for (size_t i = 0; i < self->window_names.size; ++i)
+        sl_string_free(&self->window_names.data[i]);
+    SL_VEC_FREE(self->window_names);
+    SL_VEC_FREE(self->catalog_offsets);
+    for (size_t i = 0; i < self->titles.size; ++i)
+        WinHelpTitleEntry_free(&self->titles.data[i]);
+    SL_VEC_FREE(self->titles);
+    SL_VEC_FREE(self->keyword_maps);
+    for (size_t i = 0; i < self->mvindex_directory.size; ++i)
+        WinHelpMvIndexDirEntry_free(&self->mvindex_directory.data[i]);
+    SL_VEC_FREE(self->mvindex_directory);
+    for (size_t i = 0; i < self->tabs.size; ++i)
+        WinHelpTab_free(&self->tabs.data[i]);
+    SL_VEC_FREE(self->tabs);
+    SL_VEC_FREE(self->print_topics);
     WinHelpDocument_init(self);
 }
 
@@ -864,6 +903,477 @@ static bool parse_paragraph_info(SlConstByteSpan d, size_t *pos) {
         }
     }
     return true;
+}
+
+/* ---- Session 30 item 3: MVB completion parsers ---- */
+
+void WinHelpTitleEntry_init(WinHelpTitleEntry *self) {
+    memset(self, 0, sizeof *self);
+    sl_string_init(&self->title);
+}
+void WinHelpTitleEntry_free(WinHelpTitleEntry *self) {
+    sl_string_free(&self->title);
+    WinHelpTitleEntry_init(self);
+}
+void WinHelpMvIndexDirEntry_init(WinHelpMvIndexDirEntry *self) {
+    memset(self, 0, sizeof *self);
+    sl_string_init(&self->word);
+    self->block_id = -1;
+}
+void WinHelpMvIndexDirEntry_free(WinHelpMvIndexDirEntry *self) {
+    sl_string_free(&self->word);
+    WinHelpMvIndexDirEntry_init(self);
+}
+void WinHelpTab_init(WinHelpTab *self) {
+    memset(self, 0, sizeof *self);
+    sl_string_init(&self->label);
+    sl_string_init(&self->macro);
+    sl_string_init(&self->tooltip);
+}
+void WinHelpTab_free(WinHelpTab *self) {
+    sl_string_free(&self->label);
+    sl_string_free(&self->macro);
+    sl_string_free(&self->tooltip);
+    WinHelpTab_init(self);
+}
+
+/* Trim spaces/tabs/CR/LF at both ends of a span into out. */
+static void assign_trimmed(SlString *out, const char *s, size_t n) {
+    while (n > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' ||
+                     s[0] == '\n')) {
+        ++s;
+        --n;
+    }
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                     s[n - 1] == '\r' || s[n - 1] == '\n'))
+        --n;
+    sl_string_assign_n(out, s, n);
+}
+
+/* Classify a type-5 embedded-object command:
+ * "dll, verb, `params'" (params may be empty).  Disc forms:
+ * VERMONT1 DBB001 bitmaps, VERMONT1 LINE rules, VRX1 BLOCK
+ * headings, simlife_toc contents.  Anything else is OTHER
+ * with its parts still recorded; nothing is executed. */
+static void classify_object(WinHelpPicture *pic) {
+    pic->object_kind = WINHELP_OBJECT_OTHER;
+    const char *cmd = sl_string_cstr(&pic->object_text);
+    const char *comma1 = strchr(cmd, ',');
+    if (!comma1) {
+        assign_trimmed(&pic->object_dll, cmd, strlen(cmd));
+        return;
+    }
+    assign_trimmed(&pic->object_dll, cmd, (size_t)(comma1 - cmd));
+    const char *rest = comma1 + 1;
+    const char *comma2 = strchr(rest, ',');
+    if (!comma2) {
+        assign_trimmed(&pic->object_verb, rest, strlen(rest));
+        return;
+    }
+    assign_trimmed(&pic->object_verb, rest,
+                   (size_t)(comma2 - rest));
+    const char *params = comma2 + 1;
+    while (*params == ' ' || *params == '\t') ++params;
+    if (*params == '`') {
+        ++params;
+        const char *end = strchr(params, '\'');
+        if (end)
+            sl_string_assign_n(&pic->object_params, params,
+                               (size_t)(end - params));
+        else
+            sl_string_assign(&pic->object_params, params);
+    } else {
+        assign_trimmed(&pic->object_params, params,
+                       strlen(params));
+    }
+    const char *verb = sl_string_cstr(&pic->object_verb);
+    const char *dll = sl_string_cstr(&pic->object_dll);
+    if (strcmp(verb, "simlife_toc") == 0) {
+        pic->object_kind = WINHELP_OBJECT_TOC;
+    } else if (strcmp(verb, "LINE") == 0) {
+        pic->object_kind = WINHELP_OBJECT_LINE;
+        /* Params: 0,thickness,R,G,B,percent,0,0/10 (disc). */
+        int fields[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        const char *p = sl_string_cstr(&pic->object_params);
+        for (int i = 0; i < 8 && *p; ++i) {
+            char *end = NULL;
+            const long v = strtol(p, &end, 10);
+            if (end == p) break;
+            fields[i] = (int)v;
+            p = end;
+            if (*p == ',') ++p;
+        }
+        pic->line_thickness = fields[1] > 0 ? fields[1] : 1;
+        for (int i = 0; i < 3; ++i) {
+            int c = fields[2 + i];
+            if (c < 0) c = 0;
+            if (c > 255) c = 255;
+            pic->line_rgb[i] = (uint8_t)c;
+        }
+        pic->line_percent = fields[5];
+    } else if (strcmp(verb, "BLOCK") == 0) {
+        pic->object_kind = WINHELP_OBJECT_BLOCK;
+        /* Params: level, heading text (disc: "1, TEXT "). */
+        const char *p = sl_string_cstr(&pic->object_params);
+        const char *comma = strchr(p, ',');
+        if (comma)
+            assign_trimmed(&pic->block_text, comma + 1,
+                           strlen(comma + 1));
+        else
+            assign_trimmed(&pic->block_text, p, strlen(p));
+    } else if (pic->internal_name.size > 0 ||
+               strncmp(verb, "DBB", 3) == 0) {
+        pic->object_kind = WINHELP_OBJECT_BITMAP;
+    }
+    (void)dll;
+}
+
+/* |SYSTEM extras: type-4 config macros, type-14 keyword
+ * list names, type-8 secondary window names, type-6 main
+ * window name.  Tolerant: a malformed record stops the
+ * scan, it does not reject the document (the records are
+ * text data; structural entries below are strict). */
+static void parse_system_extras(WinHelpDocument *doc) {
+    const WinHelpEntry *entry = winhelp_find(&doc->file, "|SYSTEM");
+    if (!entry) return;
+    const SlConstByteSpan data = winhelp_entry_data(&doc->file, entry);
+    if (data.size < 12 || rd16(data, 2) <= 16) return;
+    size_t o = 12;
+    while (o + 4 <= data.size) {
+        const uint16_t type = rd16(data, o);
+        const uint16_t size = rd16(data, o + 2);
+        if (o + 4 + size > data.size) break;
+        const uint8_t *rec = data.data + o + 4;
+        if (type == 4 && size > 0) {
+            SlString macro;
+            sl_string_init(&macro);
+            size_t len = size;
+            if (len > 0 && rec[len - 1] == 0) --len;
+            sl_string_assign_n(&macro, (const char *)rec, len);
+            if (macro.size > 0)
+                SL_VEC_PUSH(doc->config_macros, macro);
+            else
+                sl_string_free(&macro);
+        } else if (type == 14) {
+            /* |nKWBTREE\0 |nKWMAP\0 u16 |nKWDATA\0 u8 name\0
+             * (name field is a reused fixed buffer on disc;
+             * the first NUL string is the list name). */
+            size_t q = 0;
+            int set = -1;
+            for (int part = 0; part < 3 && q < size; ++part) {
+                size_t end = q;
+                while (end < size && rec[end] != 0) ++end;
+                if (part == 0 && end - q >= 2 && rec[q] == '|' &&
+                    rec[q + 1] >= '0' && rec[q + 1] <= '4')
+                    set = rec[q + 1] - '0';
+                q = end + 1;
+                if (part == 1) q += 2; /* u16 between names */
+            }
+            if (set >= 0 && q < size) {
+                ++q; /* u8 before the name */
+                size_t end = q;
+                while (end < size && rec[end] != 0) ++end;
+                while ((int)doc->keyword_list_names.size <= set) {
+                    SlString empty;
+                    sl_string_init(&empty);
+                    SL_VEC_PUSH(doc->keyword_list_names, empty);
+                }
+                sl_string_assign_n(
+                    &doc->keyword_list_names.data[set],
+                    (const char *)rec + q, end - q);
+            }
+        } else if ((type == 8 || type == 6) && size > 2) {
+            /* u16 id, NUL-terminated window name. */
+            size_t end = 2;
+            while (end < size && rec[end] != 0) ++end;
+            if (end > 2 && end < size) {
+                SlString name;
+                sl_string_init(&name);
+                sl_string_assign_n(&name, (const char *)rec + 2,
+                                   end - 2);
+                SL_VEC_PUSH(doc->window_names, name);
+            }
+        }
+        o += 4 + (size_t)size;
+    }
+}
+
+/* |CATALOG: 44-byte header + monotonic u32 TOPICOFFSETs. */
+static bool parse_catalog(WinHelpDocument *doc, SlString *error) {
+    const WinHelpEntry *entry = winhelp_find(&doc->file, "|CATALOG");
+    if (!entry) return true;
+    const SlConstByteSpan data = winhelp_entry_data(&doc->file, entry);
+    if (data.size < 44 || (data.size - 44) % 4 != 0)
+        return fail(error, "bad |CATALOG size");
+    for (int i = 0; i < 4; ++i)
+        doc->catalog_header[i] = rd16(data, (size_t)i * 2);
+    uint32_t prev = 0;
+    for (size_t o = 44; o + 4 <= data.size; o += 4) {
+        const uint32_t off = rd32(data, o);
+        if (doc->catalog_offsets.size > 0 && off <= prev)
+            return fail(error, "|CATALOG offsets not increasing");
+        prev = off;
+        SL_VEC_PUSH(doc->catalog_offsets, off);
+    }
+    doc->has_catalog = true;
+    return true;
+}
+
+/* |TTLBTREE: "Lz" B-tree, leaf {u32 offset, NUL title}. */
+static bool parse_titles(WinHelpDocument *doc, SlString *error) {
+    const WinHelpEntry *entry = winhelp_find(&doc->file, "|TTLBTREE");
+    if (!entry) return true;
+    const SlConstByteSpan data = winhelp_entry_data(&doc->file, entry);
+    BTreeHeader hdr;
+    if (!btree_header(data, &hdr) ||
+        strcmp(hdr.structure, "Lz") != 0)
+        return fail(error, "bad |TTLBTREE header");
+    for (uint16_t pg = 0; pg < hdr.total_pages; ++pg) {
+        const size_t p = 38 + (size_t)pg * hdr.page_size;
+        const uint16_t unused = rd16(data, p);
+        const uint16_t count = rd16(data, p + 2);
+        size_t q = p + 8;
+        size_t tentative = 0;
+        bool leaf = true;
+        for (uint16_t i = 0; i < count && leaf; ++i) {
+            if (q + 5 > p + hdr.page_size) { leaf = false; break; }
+            size_t end = q + 4;
+            while (end < p + hdr.page_size && data.data[end] != 0)
+                ++end;
+            if (end >= p + hdr.page_size) { leaf = false; break; }
+            q = end + 1;
+            ++tentative;
+        }
+        if (!leaf || (q - p) + unused != hdr.page_size)
+            continue; /* index page */
+        q = p + 8;
+        for (size_t i = 0; i < tentative; ++i) {
+            WinHelpTitleEntry te;
+            WinHelpTitleEntry_init(&te);
+            te.offset = rd32(data, q);
+            size_t end = q + 4;
+            while (data.data[end] != 0) ++end;
+            sl_string_assign_n(&te.title,
+                               (const char *)data.data + q + 4,
+                               end - (q + 4));
+            SL_VEC_PUSH(doc->titles, te);
+            q = end + 1;
+        }
+    }
+    if (doc->titles.size != hdr.total_entries)
+        return fail(error, "|TTLBTREE entry count mismatch");
+    return true;
+}
+
+/* |nKWMAP: u16 count + {u32 first keyword index, u16 page}. */
+static bool parse_keyword_maps(WinHelpDocument *doc,
+                               SlString *error) {
+    for (int set = 0; set < 5; ++set) {
+        char name[16];
+        snprintf(name, sizeof name, "|%dKWMAP", set);
+        const WinHelpEntry *entry = winhelp_find(&doc->file, name);
+        if (!entry) continue;
+        const SlConstByteSpan data =
+            winhelp_entry_data(&doc->file, entry);
+        if (data.size < 2) return fail(error, "bad |nKWMAP size");
+        const uint16_t count = rd16(data, 0);
+        if (data.size != 2 + (size_t)count * 6)
+            return fail(error, "bad |nKWMAP size");
+        uint32_t prev = 0;
+        for (uint16_t i = 0; i < count; ++i) {
+            WinHelpKeywordMapEntry e;
+            e.set = set;
+            e.first_index = rd32(data, 2 + (size_t)i * 6);
+            e.page = rd16(data, 6 + (size_t)i * 6);
+            if (i > 0 && e.first_index <= prev)
+                return fail(error, "|nKWMAP not increasing");
+            if (e.page != i)
+                return fail(error, "|nKWMAP page sequence");
+            prev = e.first_index;
+            SL_VEC_PUSH(doc->keyword_maps, e);
+        }
+    }
+    return true;
+}
+
+/* |MVINDEX header + sparse directory page (see header
+ * comment).  The directory page is the first page starting
+ * with u16 2 followed by a front-coded entry chain that
+ * consumes the page up to FF padding; on disc that is
+ * page 3.  Posting bitstreams are not decoded. */
+static bool parse_mvindex(WinHelpDocument *doc, SlString *error) {
+    const WinHelpEntry *entry = winhelp_find(&doc->file, "|MVINDEX");
+    if (!entry) return true;
+    const SlConstByteSpan data = winhelp_entry_data(&doc->file, entry);
+    if (data.size == 0 || data.size % 2048 != 0)
+        return fail(error, "bad |MVINDEX size");
+    doc->has_mvindex = true;
+    doc->mvindex_pages = data.size / 2048;
+    for (int i = 0; i < 18; ++i)
+        doc->mvindex_header[i] = rd16(data, (size_t)i * 2);
+    for (size_t pg = 1; pg < doc->mvindex_pages; ++pg) {
+        const size_t base = pg * 2048;
+        if (rd16(data, base) != 2) continue;
+        /* Tentative directory parse for this page. */
+        struct { WinHelpMvIndexDirEntry *data; size_t size, cap; }
+            tentative;
+        SL_VEC_INIT(tentative);
+        SlString prev;
+        sl_string_init(&prev);
+        size_t q = base + 2;
+        bool ok = true;
+        int prev_id = -1;
+        while (q < base + 2048 && data.data[q] != 0xff) {
+            const uint8_t fc = data.data[q];
+            if ((fc & 0x80u) == 0) { ok = false; break; }
+            const size_t prefix = (fc >> 4) & 7u;
+            const size_t suffix = fc & 0x0fu;
+            if (suffix == 0 || prefix > prev.size ||
+                q + 1 + suffix + 2 > base + 2048 ||
+                data.data[q + 1 + suffix] != 0) {
+                ok = false;
+                break;
+            }
+            WinHelpMvIndexDirEntry de;
+            WinHelpMvIndexDirEntry_init(&de);
+            sl_string_append_n(&de.word, sl_string_cstr(&prev),
+                               prefix);
+            sl_string_append_n(
+                &de.word, (const char *)data.data + q + 1, suffix);
+            de.block_id = data.data[q + 2 + suffix];
+            if (de.block_id <= prev_id ||
+                (tentative.size > 0 &&
+                 strcmp(sl_string_cstr(&de.word),
+                        sl_string_cstr(
+                            &tentative.data[tentative.size - 1]
+                                 .word)) <= 0)) {
+                WinHelpMvIndexDirEntry_free(&de);
+                ok = false;
+                break;
+            }
+            prev_id = de.block_id;
+            sl_string_assign(&prev, sl_string_cstr(&de.word));
+            SL_VEC_PUSH(tentative, de);
+            q += 3 + suffix;
+        }
+        sl_string_free(&prev);
+        /* Directory page: entries then FF padding to page end,
+         * at least a handful of entries. */
+        if (ok && tentative.size >= 8) {
+            while (q < base + 2048 && data.data[q] == 0xff) ++q;
+            if (q == base + 2048) {
+                for (size_t i = 0; i < tentative.size; ++i)
+                    SL_VEC_PUSH(doc->mvindex_directory,
+                                tentative.data[i]);
+                SL_VEC_FREE(tentative);
+                return true;
+            }
+        }
+        for (size_t i = 0; i < tentative.size; ++i)
+            WinHelpMvIndexDirEntry_free(&tentative.data[i]);
+        SL_VEC_FREE(tentative);
+    }
+    return fail(error, "|MVINDEX directory page not found");
+}
+
+/* words.txt: CRLF word list; count non-empty lines. */
+static void parse_fts_words(WinHelpDocument *doc) {
+    const WinHelpEntry *entry = winhelp_find(&doc->file, "words.txt");
+    if (!entry) return;
+    const SlConstByteSpan data = winhelp_entry_data(&doc->file, entry);
+    size_t count = 0;
+    bool in_line = false;
+    for (size_t i = 0; i < data.size; ++i) {
+        if (data.data[i] == '\n') {
+            if (in_line) ++count;
+            in_line = false;
+        } else if (data.data[i] != '\r') {
+            in_line = true;
+        }
+    }
+    if (in_line) ++count;
+    doc->fts_word_count = count;
+}
+
+/* init INI text: [Tabs] TabN="label","macro","tooltip",
+ * [Toc] StartAtLevel, [Index] Show, [Print Topics] List.
+ * Tolerant text parse; unknown lines are ignored. */
+static bool ini_quoted(const char **pp, SlString *out) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+    if (*p != '"') return false;
+    ++p;
+    const char *end = strchr(p, '"');
+    if (!end) return false;
+    sl_string_assign_n(out, p, (size_t)(end - p));
+    *pp = end + 1;
+    return true;
+}
+static void parse_init(WinHelpDocument *doc) {
+    const WinHelpEntry *entry = winhelp_find(&doc->file, "init");
+    if (!entry) return;
+    const SlConstByteSpan data = winhelp_entry_data(&doc->file, entry);
+    if (data.size == 0) return;
+    SlString text;
+    sl_string_init(&text);
+    sl_string_assign_n(&text, (const char *)data.data, data.size);
+    char section[32] = "";
+    char *cursor = (char *)sl_string_cstr(&text);
+    while (cursor && *cursor) {
+        char *line = cursor;
+        char *nl = strchr(line, '\n');
+        if (nl) { *nl = '\0'; cursor = nl + 1; }
+        else cursor = NULL;
+        const size_t llen = strlen(line);
+        if (llen > 0 && line[llen - 1] == '\r')
+            line[llen - 1] = '\0';
+        while (*line == ' ' || *line == '\t') ++line;
+        if (line[0] == '[') {
+            const char *end = strchr(line, ']');
+            if (end && (size_t)(end - line - 1) < sizeof section) {
+                memcpy(section, line + 1,
+                       (size_t)(end - line - 1));
+                section[end - line - 1] = '\0';
+            }
+            continue;
+        }
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *value = eq + 1;
+        if (strcmp(section, "Tabs") == 0 &&
+            strncmp(line, "Tab", 3) == 0 && line[3] >= '1' &&
+            line[3] <= '9') {
+            WinHelpTab tab;
+            WinHelpTab_init(&tab);
+            const char *p = value;
+            if (ini_quoted(&p, &tab.label) &&
+                ini_quoted(&p, &tab.macro)) {
+                ini_quoted(&p, &tab.tooltip);
+                SL_VEC_PUSH(doc->tabs, tab);
+            } else {
+                WinHelpTab_free(&tab);
+            }
+        } else if (strcmp(section, "Toc") == 0 &&
+                   strcmp(line, "StartAtLevel") == 0) {
+            doc->toc_start_level = atoi(value);
+        } else if (strcmp(section, "Index") == 0 &&
+                   strcmp(line, "Show") == 0) {
+            doc->index_show = atoi(value);
+        } else if (strcmp(section, "Print Topics") == 0 &&
+                   strcmp(line, "List") == 0) {
+            const char *p = value;
+            while (*p) {
+                char *end = NULL;
+                const long v = strtol(p, &end, 10);
+                if (end == p) break;
+                SL_VEC_PUSH(doc->print_topics, (int)v);
+                p = end;
+                if (*p == ',') ++p;
+            }
+        }
+    }
+    sl_string_free(&text);
 }
 
 typedef struct {
@@ -1048,6 +1558,7 @@ static bool parse_command_stream(RecordParse *rp) {
             } else {
                 goto pic_fail;
             }
+            if (pic.type == 5) classify_object(&pic);
             rp->pos1 += (size_t)size;
             SL_VEC_PUSH(rp->topic->pictures, pic);
             ++rp->doc->picture_count;
@@ -1263,7 +1774,7 @@ static bool parse_text_record(WinHelpDocument *doc,
  * refs are TOPICOFFSETs (HC31/MVB) or TOPICPOS (HC30). */
 static bool parse_keyword_set(WinHelpDocument *doc, int set,
                               SlString *error) {
-    char btree_name[16], data_name[16];
+    char btree_name[24], data_name[24];
     if (set < 0) {
         snprintf(btree_name, sizeof btree_name, "|KWBTREE");
         snprintf(data_name, sizeof data_name, "|KWDATA");
@@ -1396,6 +1907,28 @@ bool winhelp_document_open(SlConstByteSpan bytes,
             SL_VEC_PUSH(doc.tomap, rd32(data, i * 4));
     }
     if (!parse_keywords(&doc, error)) goto fail;
+    /* Session 30 item 3: MVB completion entries.  Structural
+     * entries (|CATALOG/|TTLBTREE/|nKWMAP/|MVINDEX) reject
+     * cleanly when malformed; text entries (config macros,
+     * init, words.txt) are tolerant. */
+    parse_system_extras(&doc);
+    if (!parse_catalog(&doc, error)) goto fail;
+    if (!parse_titles(&doc, error)) goto fail;
+    if (!parse_keyword_maps(&doc, error)) goto fail;
+    if (!parse_mvindex(&doc, error)) goto fail;
+    parse_fts_words(&doc);
+    parse_init(&doc);
+    for (size_t i = 0; i < doc.keyword_maps.size; ++i) {
+        const WinHelpKeywordMapEntry *e =
+            &doc.keyword_maps.data[i];
+        size_t set_count = 0;
+        for (size_t k = 0; k < doc.keywords.size; ++k)
+            if (doc.keywords.data[k].set == e->set) ++set_count;
+        if (e->first_index >= set_count && set_count > 0) {
+            fail(error, "|nKWMAP first index out of range");
+            goto fail;
+        }
+    }
 
     const WinHelpEntry *topic_entry = winhelp_find(&doc.file, "|TOPIC");
     if (!topic_entry) {
@@ -1652,6 +2185,24 @@ bool winhelp_document_open(SlConstByteSpan bytes,
     }
     SL_VEC_FREE(block_off);
     SL_VEC_FREE(block_len);
+    /* Catalog/title offsets must resolve into the topic
+     * stream (HC31 TOPICOFFSET space). */
+    if (!doc.hc30) {
+        const uint64_t limit = (uint64_t)doc.block_count *
+                               WINHELP_TOPICOFFSET_STRIDE;
+        for (size_t i = 0; i < doc.catalog_offsets.size; ++i) {
+            if (doc.catalog_offsets.data[i] >= limit) {
+                fail(error, "|CATALOG offset out of range");
+                goto fail;
+            }
+        }
+        for (size_t i = 0; i < doc.titles.size; ++i) {
+            if (doc.titles.data[i].offset >= limit) {
+                fail(error, "|TTLBTREE offset out of range");
+                goto fail;
+            }
+        }
+    }
     if (out) {
         WinHelpDocument_free(out);
         *out = doc;
@@ -1750,6 +2301,253 @@ size_t winhelp_document_search(const WinHelpDocument *self,
         }
     }
     return total;
+}
+
+
+/* ---- Session 30 item 3: lookups + macro parsing ---- */
+
+const WinHelpTopic *winhelp_document_catalog_topic(
+    const WinHelpDocument *self, size_t index) {
+    if (!self || index >= self->catalog_offsets.size) return NULL;
+    return winhelp_document_topic_by_ref(
+        self, self->catalog_offsets.data[index]);
+}
+const WinHelpTopic *winhelp_document_title_topic(
+    const WinHelpDocument *self, size_t index) {
+    if (!self || index >= self->titles.size) return NULL;
+    return winhelp_document_topic_by_ref(
+        self, self->titles.data[index].offset);
+}
+int winhelp_mvindex_block_for_term(const WinHelpDocument *self,
+                                   const char *term) {
+    if (!self || !term || !term[0]) return -1;
+    int best = -1;
+    for (size_t i = 0; i < self->mvindex_directory.size; ++i) {
+        const WinHelpMvIndexDirEntry *de =
+            &self->mvindex_directory.data[i];
+        const char *key = sl_string_cstr(&de->word);
+        size_t k = 0;
+        while (key[k] && term[k] &&
+               ascii_lower(key[k]) == ascii_lower(term[k]))
+            ++k;
+        const bool key_le_term =
+            key[k] == '\0' ||
+            (term[k] != '\0' &&
+             ascii_lower(key[k]) < ascii_lower(term[k]));
+        if (key_le_term) best = de->block_id;
+        else break;
+    }
+    return best;
+}
+const char *winhelp_document_keyword_list_name(
+    const WinHelpDocument *self, int set) {
+    if (!self || set < 0 ||
+        (size_t)set >= self->keyword_list_names.size)
+        return "";
+    return sl_string_cstr(&self->keyword_list_names.data[set]);
+}
+
+void WinHelpMacroCall_init(WinHelpMacroCall *self) {
+    memset(self, 0, sizeof *self);
+    sl_string_init(&self->verb);
+    SL_VEC_INIT(self->args);
+}
+void WinHelpMacroCall_free(WinHelpMacroCall *self) {
+    sl_string_free(&self->verb);
+    for (size_t i = 0; i < self->args.size; ++i)
+        sl_string_free(&self->args.data[i]);
+    SL_VEC_FREE(self->args);
+    WinHelpMacroCall_init(self);
+}
+void WinHelpMacroList_init(WinHelpMacroList *self) {
+    SL_VEC_INIT(*self);
+}
+void WinHelpMacroList_free(WinHelpMacroList *self) {
+    for (size_t i = 0; i < self->size; ++i)
+        WinHelpMacroCall_free(&self->data[i]);
+    SL_VEC_FREE(*self);
+    WinHelpMacroList_init(self);
+}
+
+
+/* Scan a backquote-quoted string at p (p[0] == '`'): pairs
+ * nest (a macro argument may itself contain quoted args,
+ * disc: `JumpID(`file', `ID')').  Returns pointer just past
+ * the closing single quote, or NULL when unbalanced. */
+static const char *macro_scan_backquote(const char *p) {
+    int depth = 0;
+    while (*p) {
+        if (*p == '`') ++depth;
+        else if (*p == '\'') {
+            --depth;
+            if (depth == 0) return p + 1;
+        }
+        ++p;
+    }
+    return NULL;
+}
+static bool macro_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+/* Parse one argument at *pp: quoted string (`...' or "..."),
+ * nested call (kept raw), or bare token up to ',' / ')'.
+ * Advances *pp past the argument (not the delimiter). */
+static bool macro_parse_arg(const char **pp, SlString *out) {
+    const char *p = *pp;
+    while (macro_is_space(*p)) ++p;
+    if (*p == '`') {
+        const char *end = macro_scan_backquote(p);
+        if (!end) return false;
+        sl_string_assign_n(out, p + 1,
+                           (size_t)(end - p - 2));
+        *pp = end;
+        return true;
+    }
+    if (*p == '"') {
+        ++p;
+        const char *end = strchr(p, '"');
+        if (!end) return false;
+        sl_string_assign_n(out, p, (size_t)(end - p));
+        *pp = end + 1;
+        return true;
+    }
+    if (*p == '\0' || *p == ',' || *p == ')') return false;
+    const char *start = p;
+    int depth = 0;
+    while (*p) {
+        if (*p == '`') {
+            const char *end = macro_scan_backquote(p);
+            if (!end) return false;
+            p = end;
+            continue;
+        }
+        if (*p == '"') {
+            const char *end = strchr(p + 1, '"');
+            if (!end) return false;
+            p = end + 1;
+            continue;
+        }
+        if (*p == '(') ++depth;
+        else if (*p == ')') {
+            if (depth == 0) break;
+            --depth;
+        } else if (*p == ',' && depth == 0) {
+            break;
+        }
+        ++p;
+    }
+    if (depth != 0) return false;
+    assign_trimmed(out, start, (size_t)(p - start));
+    *pp = p;
+    return out->size > 0;
+}
+
+bool winhelp_macro_parse(const char *text, WinHelpMacroCall *out) {
+    if (!text || !out) return false;
+    WinHelpMacroCall call;
+    WinHelpMacroCall_init(&call);
+    const char *p = text;
+    while (macro_is_space(*p)) ++p;
+    const char *verb_start = p;
+    if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+          *p == '_'))
+        goto fail;
+    while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+           (*p >= '0' && *p <= '9') || *p == '_')
+        ++p;
+    sl_string_assign_n(&call.verb, verb_start,
+                       (size_t)(p - verb_start));
+    while (macro_is_space(*p)) ++p;
+    if (*p == '(') {
+        ++p;
+        while (macro_is_space(*p)) ++p;
+        if (*p == ')') {
+            ++p;
+        } else {
+            for (;;) {
+                SlString arg;
+                sl_string_init(&arg);
+                if (!macro_parse_arg(&p, &arg)) {
+                    sl_string_free(&arg);
+                    goto fail;
+                }
+                SL_VEC_PUSH(call.args, arg);
+                while (macro_is_space(*p)) ++p;
+                if (*p == ',') { ++p; continue; }
+                if (*p == ')') { ++p; break; }
+                goto fail;
+            }
+        }
+    }
+    while (macro_is_space(*p) || *p == ';') ++p;
+    if (*p != '\0') goto fail;
+    WinHelpMacroCall_free(out);
+    *out = call;
+    return true;
+fail:
+    WinHelpMacroCall_free(&call);
+    return false;
+}
+
+bool winhelp_macro_parse_sequence(const char *text,
+                                  WinHelpMacroList *out) {
+    if (!text || !out) return false;
+    WinHelpMacroList list;
+    WinHelpMacroList_init(&list);
+    const char *p = text;
+    for (;;) {
+        while (macro_is_space(*p) || *p == ';') ++p;
+        if (*p == '\0') break;
+        /* Find the end of this call: ';' at paren depth 0
+         * outside quotes. */
+        const char *start = p;
+        int depth = 0;
+        bool bad = false;
+        while (*p) {
+            if (*p == '`') {
+                const char *end = macro_scan_backquote(p);
+                if (!end) { bad = true; break; }
+                p = end;
+                continue;
+            }
+            if (*p == '"') {
+                const char *end = strchr(p + 1, '"');
+                if (!end) { bad = true; break; }
+                p = end + 1;
+                continue;
+            }
+            if (*p == '(') ++depth;
+            else if (*p == ')') {
+                if (depth == 0) { bad = true; break; }
+                --depth;
+            } else if (*p == ';' && depth == 0) {
+                break;
+            }
+            ++p;
+        }
+        if (bad || depth != 0) goto fail;
+        SlString part;
+        sl_string_init(&part);
+        sl_string_assign_n(&part, start, (size_t)(p - start));
+        WinHelpMacroCall call;
+        WinHelpMacroCall_init(&call);
+        const bool ok =
+            winhelp_macro_parse(sl_string_cstr(&part), &call);
+        sl_string_free(&part);
+        if (!ok) {
+            WinHelpMacroCall_free(&call);
+            goto fail;
+        }
+        SL_VEC_PUSH(list, call);
+        if (*p == ';') ++p;
+    }
+    for (size_t i = 0; i < list.size; ++i)
+        SL_VEC_PUSH(*out, list.data[i]);
+    SL_VEC_FREE(list);
+    return true;
+fail:
+    WinHelpMacroList_free(&list);
+    return false;
 }
 
 const WinHelpTopic *winhelp_document_contents(

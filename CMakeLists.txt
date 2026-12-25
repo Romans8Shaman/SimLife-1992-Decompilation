@@ -1033,3 +1033,96 @@ if(BUILD_TESTING)
   endif()
   set_tests_properties(session29_item7_test PROPERTIES TIMEOUT 300)
 endif()
+
+# Session 30 item 1: World Building Options panel, Build
+# World confirm dialogs, scenario 5 fill-up.
+if(BUILD_TESTING)
+  add_executable(session30_item1_test
+      tests/session30_item1_test.c)
+  target_link_libraries(session30_item1_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session30_item1_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session30_item1_test
+             COMMAND session30_item1_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session30_item1_test
+             COMMAND session30_item1_test)
+  endif()
+  set_tests_properties(session30_item1_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 30 item 2: string-triage wiring (rating bands, modal
+# text source, wired ptr resolution, checksum).
+if(BUILD_TESTING)
+  add_executable(session30_item2_test
+      tests/session30_item2_test.c)
+  target_link_libraries(session30_item2_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session30_item2_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session30_item2_test
+             COMMAND session30_item2_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session30_item2_test
+             COMMAND session30_item2_test)
+  endif()
+  set_tests_properties(session30_item2_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 30 item 3: MVB completion (|MVINDEX directory,
+# |CATALOG, |TTLBTREE TOC, macros, MediaView chrome,
+# malformed/fuzz, checksum).
+if(BUILD_TESTING)
+  add_executable(session30_item3_test
+      tests/session30_item3_test.c)
+  target_link_libraries(session30_item3_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session30_item3_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session30_item3_test
+             COMMAND session30_item3_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session30_item3_test
+             COMMAND session30_item3_test)
+  endif()
+  set_tests_properties(session30_item3_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 30 item 4: intelligent hunt at session 29/30 seams
+# (build matrix/cancel/corrupt, modal queue, Climate graph,
+# MVB navigation loops, journey fuzz, checksum).
+if(BUILD_TESTING)
+  add_executable(session30_item4_test
+      tests/session30_item4_test.c)
+  target_link_libraries(session30_item4_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session30_item4_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session30_item4_test
+             COMMAND session30_item4_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session30_item4_test
+             COMMAND session30_item4_test)
+  endif()
+  set_tests_properties(session30_item4_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 30 item 5: chrome/contact-sheet audit regressions
+# (canvas magenta key, no-data panel fallback visibility,
+# mortality axis under grid, cursor decode, MVB footer fit).
+if(BUILD_TESTING)
+  add_executable(session30_item5_test
+      tests/session30_item5_test.c)
+  target_link_libraries(session30_item5_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session30_item5_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session30_item5_test
+             COMMAND session30_item5_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session30_item5_test
+             COMMAND session30_item5_test)
+  endif()
+  set_tests_properties(session30_item5_test PROPERTIES TIMEOUT 300)
+endif()

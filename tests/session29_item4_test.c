@@ -382,6 +382,12 @@ static void test_dialog_cancel_ok(void) {
     MainLoop_open_panel(&f.loop, MainPanel_WorldDesign);
     panel_click(&f, 0x20f); /* 256x128 */
     panel_click(&f, 0x212); /* Make It So */
+    /* Session 30 item 1: save prompt (No) then size-change
+     * verify (Yes) before the build fires. */
+    CHECK(MainLoop_modal_open(&f.loop), "OK save prompt first");
+    MainLoop_dismiss_modal(&f.loop, 7);
+    CHECK(MainLoop_modal_open(&f.loop), "OK verify second");
+    MainLoop_dismiss_modal(&f.loop, 6);
     CHECK(f.build_actions == 1, "OK builds once");
     CHECK(f.world.state.gThingsToCreate == 5,
           "OK size change converts things (%d)",

@@ -1027,7 +1027,10 @@ static void test_disc(const char *disc) {
             MainLoop_draw_help(&f.loop, &fb);
             Framebuffer_free(&fb);
         }
-        for (int y = 56; y < 400; y += 13)
+        /* Session 30 item 3: chrome row (tabs/buttons) sits
+         * at y 48-64; the hotspot grid starts below it.
+         * Chrome clicks are covered in session30_item3. */
+        for (int y = 70; y < 400; y += 13)
             for (int x = 50; x < 600; x += 37)
                 MainLoop_on_help_click(&f.loop, x, y, NULL);
         CHECK(MainLoop_help_open(&f.loop),

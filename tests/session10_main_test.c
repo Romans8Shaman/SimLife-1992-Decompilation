@@ -404,10 +404,12 @@ static void test_panel_no_windows(void) {
                                       NULL));
     CHECK(f.loop.panel.draw_failures == 0); /* none active: no-op */
     MainLoop_open_panel(&f.loop, MainPanel_BioLab);
-    CHECK(!MainLoop_draw_active_panel(&f.loop, &fb, &f.ctx, NULL,
-                                      NULL));
-    CHECK(f.loop.panel.draw_failures == 1);
-    CHECK(Framebuffer_checksum(&fb) == before); /* untouched */
+    /* Session 30 item 5: no-data panels draw a visible
+     * labelled placeholder instead of nothing. */
+    CHECK(MainLoop_draw_active_panel(&f.loop, &fb, &f.ctx, NULL,
+                                     NULL));
+    CHECK(f.loop.panel.draw_failures == 0);
+    CHECK(Framebuffer_checksum(&fb) != before); /* visible */
     CHECK(!MainLoop_open_panel(&f.loop, (MainPanel)99));
     MainLoop_close_panel(&f.loop);
     MainLoop_close_panel(&f.loop); /* idempotent */

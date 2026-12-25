@@ -1101,6 +1101,19 @@ int draw_census_species_grid_overlay(Framebuffer *fb,
     if (!census_object_rect(window, info->overlay_object, origin_x,
                             origin_y, &rect))
         return 0;
+    /* Session 30 item 5: axis outlines first, so where the
+     * authored axis rect overlaps the grid object the grid
+     * fill/icons paint over the axis edge instead of the
+     * outline crossing the icon cells. */
+    if (kind == CensusWindow_Mortality) {
+        for (int obj = 0x180a; obj <= 0x180b; ++obj) {
+            RectI ar;
+            if (census_object_rect(window, obj, origin_x, origin_y, &ar)) {
+                panel_outline_rect(fb, ar, 0, 1);
+                if (stats) stats->objects_overlaid++;
+            }
+        }
+    }
     panel_fill_rect(fb, rect, 8);
     /* [H] layout: 4 cols x 8 rows of 18px-pitch tile+bar cells
      * inside the main object (helpers use 18px pitch and inset
@@ -1126,16 +1139,6 @@ int draw_census_species_grid_overlay(Framebuffer *fb,
         drawn++;
     }
     if (stats) stats->objects_overlaid++;
-    if (kind == CensusWindow_Mortality) {
-        /* Axis objects 0x180a/0x180b [V]: outline only [H]. */
-        for (int obj = 0x180a; obj <= 0x180b; ++obj) {
-            RectI ar;
-            if (census_object_rect(window, obj, origin_x, origin_y, &ar)) {
-                panel_outline_rect(fb, ar, 0, 1);
-                if (stats) stats->objects_overlaid++;
-            }
-        }
-    }
     return drawn;
 }
 
@@ -1172,6 +1175,19 @@ uint32_t census_evaluation_score(int animal_diversity,
     uint64_t score = (weight * eco_score) >> 6;
     score = (score * (uint64_t)(log_factor + 1)) >> 6;
     return score > 0xffffffffu ? 0xffffffffu : (uint32_t)score;
+}
+
+int census_evaluation_rating_ptr(uint32_t score,
+                                 int32_t percent_change) {
+    static const uint32_t kThresholds[6] = {500, 2000, 20000,
+                                            100000, 200000,
+                                            400000};
+    int band = 0;
+    while (band < 6 && score >= kThresholds[band]) ++band;
+    const int base = percent_change >= 1    ? 15
+                     : percent_change <= -4 ? 8
+                                            : 1;
+    return base + band;
 }
 
 int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
@@ -1224,14 +1240,47 @@ int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
                         RectI_make(best.left + 1, best.top + 12,
                                    best.left + pw, best.top + 19),
                         2);
-        char buf[32];
-        snprintf(buf, sizeof buf, "%lu (%ld)",
+        /* Table-1020 text block [H geometry; draw helper
+         * 10:0xef70 unlifted]: four lines ending at the
+         * score box bottom so none clip. */
+        char buf[160];
+        const ResolvedFont font = resolve_font(&ctx->fonts, 0);
+        const RectI text_rect = RectI_make(
+            best.left - 150 > origin_x ? best.left - 150
+                                       : origin_x,
+            best.bottom - 58, best.right, best.bottom);
+        panel_fill_rect(fb, text_rect, 7);
+        panel_outline_rect(fb, text_rect, 0, 1);
+        int ty = text_rect.top + 2;
+        snprintf(buf, sizeof buf, "%s %lu (%ld)",
+                 data->score_label ? data->score_label : "Score:",
                  (unsigned long)data->score,
                  (long)data->percent_change);
-        const ResolvedFont font = resolve_font(&ctx->fonts, 0);
-        draw_text_clipped(fb, best, best.left + 2, best.top + 22,
+        draw_text_clipped(fb, text_rect, text_rect.left + 2, ty,
                           sl_string_view(buf), &font, 0,
                           sl_optional_u8_none());
+        ty += 14;
+        if (data->rating_title) {
+            snprintf(buf, sizeof buf, "%s %s",
+                     data->rating_label ? data->rating_label
+                                        : "Rating:",
+                     data->rating_title);
+            draw_text_clipped(fb, text_rect, text_rect.left + 2,
+                              ty, sl_string_view(buf), &font, 0,
+                              sl_optional_u8_none());
+            ty += 14;
+        }
+        if (data->status_label) {
+            draw_text_clipped(fb, text_rect, text_rect.left + 2,
+                              ty, sl_string_view(data->status_label),
+                              &font, 0, sl_optional_u8_none());
+            ty += 14;
+        }
+        if (data->hint) {
+            draw_text_clipped(fb, text_rect, text_rect.left + 2,
+                              ty, sl_string_view(data->hint),
+                              &font, 0, sl_optional_u8_none());
+        }
         if (stats) stats->objects_overlaid++;
         drawn++;
     }

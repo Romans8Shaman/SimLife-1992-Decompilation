@@ -1374,7 +1374,11 @@ void draw_species_lab_canvas(Framebuffer *fb, RectI rect,
                 continue;
             if (cell.right > rect.right) cell.right = rect.right;
             if (cell.bottom > rect.bottom) cell.bottom = rect.bottom;
-            panel_fill_rect(fb, cell, (uint8_t)px);
+            /* Session 30 item 5: 13 is the transparent key;
+             * the opaque tile path (_gr_FastMaskTileNoMask)
+             * maps it to white (15), it is never shown raw. */
+            panel_fill_rect(fb, cell,
+                            (uint8_t)(px == 13 ? 15 : px));
             if (stats) stats->edit_cells++;
         }
     }

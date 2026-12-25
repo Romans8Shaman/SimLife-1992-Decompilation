@@ -25,10 +25,16 @@ The game root is auto-detected inside folders and images, and
 SZDD-compressed installer discs are decompressed transparently.
 Default world: BREMSBIZ.
 
-Includes Build World terrain generation, the original popup
-menus and string tables from your data, Climate Lab seasonal
-graphs, and a viewer for the SIMLIFE.MVB manual
-(`--help-file .../SIMLIFE.MVB --help-contents`).
+Includes Build World terrain generation with the original
+World Building Options panel and build confirm dialogs, the
+original popup menus and string tables from your data,
+Climate Lab seasonal graphs, all eight scenarios, and a
+viewer for the SIMLIFE.MVB manual with contents, index,
+search and chapter navigation
+(`--help-file .../SIMLIFE.MVB --help-contents`). Every
+interface surface has been rendered and inspected with real
+data and with no data; without data, panels explain what
+is missing instead of opening invisibly.
 
 Music timbre: `--music-timbre gm` (default, wavetable-style) |
 `fm` (OPL-style Sound Blaster/AdLib) | `all` (legacy doubled).

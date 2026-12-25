@@ -473,6 +473,16 @@ static void fx_click(Fx *f, MainPanel panel, int object_id,
     MainLoop_on_panel_event(&f->loop, &ev);
 }
 
+
+/* Session 30 item 1: drive Build World save-prompt (No) +
+ * confirm (Yes/OK) sequence after Make It So. */
+static void fx_build_confirm_drive(Fx *f) {
+    if (MainLoop_modal_open(&f->loop))
+        MainLoop_dismiss_modal(&f->loop, 7);
+    if (MainLoop_modal_open(&f->loop))
+        MainLoop_dismiss_modal(&f->loop,
+                               f->loop.modal.style == 0x40 ? 1 : 6);
+}
 /* ---- per-world matrix --------------------------------------- */
 /* Every species: rename (15-char / empty / plain), gauges at
  * 0/255 extremes, genome head+inner pattern, picture bytes,
@@ -646,6 +656,7 @@ static void world_environment(World *base, const char *label) {
             fx_click(&f, MainPanel_WorldDesign, 0x211, 0, 0, 0);
     }
     fx_click(&f, MainPanel_WorldDesign, 0x212, 0, 0, 0);
+    fx_build_confirm_drive(&f);
     const SimState built = f.world.state;
     /* Populate/kill extremes via dialog: count 400 animal,
      * count 1 plant, kill 400 plant, kill 1 animal. */
@@ -1104,6 +1115,7 @@ static void cancel_switch_adversarial(World *base,
     fx_click(&f, MainPanel_WorldDesign, 0x211, 0, 0, 0); /* cancel */
     MainLoop_open_panel(&f.loop, MainPanel_WorldDesign);
     fx_click(&f, MainPanel_WorldDesign, 0x212, 0, 0, 0); /* Make It So */
+    fx_build_confirm_drive(&f);
     CHECK(f.world.state.gWorldSize == size0,
           "%s build cancel size leak %d vs %d", what,
           f.world.state.gWorldSize, size0);

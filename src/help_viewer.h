@@ -436,6 +436,15 @@ typedef struct {
 void WinHelpHotspot_init(WinHelpHotspot *self);
 void WinHelpHotspot_free(WinHelpHotspot *self);
 
+typedef enum {
+    WINHELP_OBJECT_NONE = 0,  /* plain picture reference */
+    WINHELP_OBJECT_BITMAP,    /* VERMONT1 DBB001 .bmp object */
+    WINHELP_OBJECT_LINE,      /* VERMONT1 LINE rule */
+    WINHELP_OBJECT_BLOCK,     /* VRX1 BLOCK heading block */
+    WINHELP_OBJECT_TOC,       /* simlife_toc contents object */
+    WINHELP_OBJECT_OTHER      /* unrecognised object command */
+} WinHelpObjectKind;
+
 typedef struct {
     uint8_t code;          /* 0x86 inline, 0x87 left, 0x88 right */
     uint8_t type;          /* 3 / 0x22 picture, 5 embedded object */
@@ -449,6 +458,14 @@ typedef struct {
     bool internal_exists;  /* internal_name is in the directory */
     SlString object_text;  /* type 5 embedded-object command
                               (user data), or "" */
+    WinHelpObjectKind object_kind;
+    SlString object_dll;   /* parsed object command parts */
+    SlString object_verb;
+    SlString object_params; /* inside the backquote pair */
+    int line_thickness;    /* LINE: params field 1, else 0 */
+    uint8_t line_rgb[3];   /* LINE: params fields 2-4 */
+    int line_percent;      /* LINE: params field 5 */
+    SlString block_text;   /* BLOCK: heading text (user data) */
 } WinHelpPicture;
 void WinHelpPicture_init(WinHelpPicture *self);
 void WinHelpPicture_free(WinHelpPicture *self);
@@ -494,6 +511,34 @@ void WinHelpKeyword_init(WinHelpKeyword *self);
 void WinHelpKeyword_free(WinHelpKeyword *self);
 
 typedef struct {
+    uint32_t offset;   /* TOPICOFFSET */
+    SlString title;    /* user data */
+} WinHelpTitleEntry;
+void WinHelpTitleEntry_init(WinHelpTitleEntry *self);
+void WinHelpTitleEntry_free(WinHelpTitleEntry *self);
+
+typedef struct {
+    int set;           /* keyword set 0..4 */
+    uint32_t first_index; /* first keyword on the leaf page */
+    uint16_t page;     /* leaf page number within |nKWBTREE */
+} WinHelpKeywordMapEntry;
+
+typedef struct {
+    SlString word;     /* sparse directory key (user data) */
+    int block_id;
+} WinHelpMvIndexDirEntry;
+void WinHelpMvIndexDirEntry_init(WinHelpMvIndexDirEntry *self);
+void WinHelpMvIndexDirEntry_free(WinHelpMvIndexDirEntry *self);
+
+typedef struct {
+    SlString label;    /* tab label (user data) */
+    SlString macro;    /* tab macro text (user data) */
+    SlString tooltip;  /* user data, may be empty */
+} WinHelpTab;
+void WinHelpTab_init(WinHelpTab *self);
+void WinHelpTab_free(WinHelpTab *self);
+
+typedef struct {
     WinHelpFile file;
     bool hc30;
     bool is_mvb; /* Multimedia Viewer title (|MVINDEX present
@@ -525,6 +570,28 @@ typedef struct {
     size_t topic_length_mismatches; /* TopicLength != DataLen2 +
                                        picture hotspots */
     size_t rest_size_mismatches;    /* clong rest-size inexact */
+    /* Session 30 item 3: MVB completion data (empty/absent
+     * in plain HLP files). */
+    struct { SlString *data; size_t size, cap; } config_macros;
+    struct { SlString *data; size_t size, cap; }
+        keyword_list_names; /* per set 0..4, may be empty */
+    struct { SlString *data; size_t size, cap; } window_names;
+    bool has_catalog;
+    uint16_t catalog_header[4];
+    struct { uint32_t *data; size_t size, cap; } catalog_offsets;
+    struct { WinHelpTitleEntry *data; size_t size, cap; } titles;
+    struct { WinHelpKeywordMapEntry *data; size_t size, cap; }
+        keyword_maps;
+    bool has_mvindex;
+    size_t mvindex_pages;
+    uint16_t mvindex_header[18];
+    struct { WinHelpMvIndexDirEntry *data; size_t size, cap; }
+        mvindex_directory;
+    size_t fts_word_count; /* words.txt lines, 0 when absent */
+    struct { WinHelpTab *data; size_t size, cap; } tabs;
+    int toc_start_level;   /* init [Toc], 0 when absent */
+    int index_show;        /* init [Index] Show, -1 absent */
+    struct { int *data; size_t size, cap; } print_topics;
 } WinHelpDocument;
 void WinHelpDocument_init(WinHelpDocument *self);
 void WinHelpDocument_free(WinHelpDocument *self);
@@ -575,6 +642,46 @@ typedef struct {
 size_t winhelp_document_search(const WinHelpDocument *self,
                                const char *query,
                                WinHelpSearchHit *out, size_t cap);
+
+/* Session 30 item 3 lookups.  Catalog/title entries resolve
+ * to the containing topic (NULL when out of range).  The
+ * MVINDEX block for a term is the directory entry with the
+ * greatest key not past the term (ASCII case-insensitive),
+ * or -1 when there is no directory / the term sorts before
+ * the first key.  Keyword list name is "" when unnamed. */
+const WinHelpTopic *winhelp_document_catalog_topic(
+    const WinHelpDocument *self, size_t index);
+const WinHelpTopic *winhelp_document_title_topic(
+    const WinHelpDocument *self, size_t index);
+int winhelp_mvindex_block_for_term(const WinHelpDocument *self,
+                                   const char *term);
+const char *winhelp_document_keyword_list_name(
+    const WinHelpDocument *self, int set);
+
+/* Macro call parsing (config/entry/tab/hotspot macro text).
+ * A call is Verb(arg, ...) where args are backquote- or
+ * double-quote-delimited strings, numbers, or nested calls
+ * kept as raw text.  Parsing never executes anything; the
+ * viewer interprets a safe verb subset.  Malformed text
+ * (unbalanced quotes/parens, empty verb) is rejected. */
+typedef struct {
+    SlString verb;
+    struct { SlString *data; size_t size, cap; } args;
+} WinHelpMacroCall;
+void WinHelpMacroCall_init(WinHelpMacroCall *self);
+void WinHelpMacroCall_free(WinHelpMacroCall *self);
+bool winhelp_macro_parse(const char *text, WinHelpMacroCall *out);
+/* Split a macro sequence on ';' outside quotes/parens and
+ * parse each call; appends to out (initialised by caller).
+ * False when any part is malformed. */
+typedef struct {
+    WinHelpMacroCall *data;
+    size_t size, cap;
+} WinHelpMacroList;
+void WinHelpMacroList_init(WinHelpMacroList *self);
+void WinHelpMacroList_free(WinHelpMacroList *self);
+bool winhelp_macro_parse_sequence(const char *text,
+                                  WinHelpMacroList *out);
 
 /* --- View: one open topic, wrapped lines, scrolling --------- */
 

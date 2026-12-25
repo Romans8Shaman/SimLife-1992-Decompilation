@@ -255,7 +255,9 @@ typedef enum {
     MainPanel_WorldDesign,      /* win 2, _ShowWorldDesignDLOG */
     MainPanel_Physics,          /* win 16, _ProcPhysicsDlg */
     MainPanel_AnimalGenome,     /* win 14, _ProcAnimalGenome */
-    MainPanel_PlantGenome       /* win 15, _ProcPlantGenome */
+    MainPanel_PlantGenome,      /* win 15, _ProcPlantGenome */
+    /* Session 30 item 1: World Building Options dialog. */
+    MainPanel_WorldOptions      /* win 32, _DoWorldBuildingOptionDLOG */
 } MainPanel;
 const char *MainPanel_name(MainPanel panel);
 /* win_ id for a panel, -1 for MainPanel_None. */
@@ -269,6 +271,13 @@ MainPanel MainPanel_from_window_kind(UiWindowKind kind);
 /* Census kind for a panel; false for non-census panels. */
 bool MainPanel_census_kind(MainPanel panel, CensusWindowKind *out);
 MainPanel MainPanel_from_census_kind(CensusWindowKind kind);
+/* Session 30 item 1: reconstructed no-data fallback geometry
+ * for the World Design / World Building Options dialogs
+ * (client coords; drawn and hit-tested from the same rects
+ * when the user's WINGALF window definition is absent).
+ * Returns the object id at index, or -1 past the end. */
+int MainLoop_fallback_object(MainPanel panel, int index,
+                             RectI *out_rect);
 
 /* Session 15: SpeciesLab editing producer hooks.  The caller
  * (main.c) owns the tile bank, species protos and RNG; MainLoop
@@ -436,6 +445,14 @@ typedef struct {
     /* Build World pending gauge values 0..0x40 by object order
      * 0x21c..0x224; -1 = untouched (use live field). */
     int build_gauges[9];
+    /* Session 30 item 1: World Building Options pending state
+     * (_DoWorldBuildingOptionDLOG locals: gShowWorldSteps,
+     * gMakeLakes, gThingsToCreate normalised 1..5).  Committed
+     * only by 0x2009/fa0d; 0x200a/fa1b/Esc discard. */
+    int opt_show_steps;
+    int opt_make_lakes;
+    int opt_things;
+    bool opt_stop_held; /* _StopSimulation depth held by panel */
     /* Session 29 item 5: original value popup
      * (_ms_PopUpMenuResource) for Physics/Genome/Climate
      * discrete fields; value_popup_field is the descriptor
@@ -500,10 +517,15 @@ typedef struct {
         int style;       /* MessageBox style (general) */
         int bitmap_id;   /* DISASTERDLG paint bitmap */
         int pending;     /* MainModalPending confirm action */
+        int text_table;  /* session 30 item 2: WINGALF type-4
+                          * table for _ShowGeneralDialog text,
+                          * 0 = type-10 archive text by code */
+        int text_ptr;    /* original ptr index in text_table */
         uint64_t elapsed_ms;
         bool iconic;     /* IsIconic(main) gate input */
         struct {
             int kind, code, news_index, news_event, style, pending;
+            int text_table, text_ptr;
         } queue[8];
         int queue_count;
         uint64_t shown, dismissed, auto_dismissed, suppressed,
@@ -540,6 +562,29 @@ typedef struct {
         size_t hit_total;
         char cached_query[64];
         bool cache_valid;
+        /* Session 30 item 3 MediaView chrome state. */
+        int surface; /* 0 topic, 1 keyword index, 2 goto menu */
+        int index_set;
+        size_t index_scroll;
+        size_t index_sel;
+        char footer[64];  /* SetFooter entry macro */
+        int active_tab;   /* SetTab entry macro, -1 none */
+        char status[96];  /* print/bookmark status line */
+        int macro_executed;
+        int macro_rejected;
+        int macro_depth;
+        int routines_registered;
+        int buttons_changed;
+        struct { char label[48]; char macro[160]; }
+            goto_items[16];
+        int goto_count;
+        char menu_labels[8][32];
+        int menu_count;
+        char marks[8][48];
+        int mark_count;
+        bool has_bookmark;
+        size_t bookmark_topic;
+        size_t bookmark_scroll;
     } help_nav;
     /* Session 28 item 4: _DoHelpText (5:0x8f42) type-10 text
      * popup, distinct from WinHelp HELP_CONTEXT.  Panel help
@@ -924,7 +969,20 @@ typedef enum {
      * confirm (general dialog 0x3f0 when gMessagesOn). */
     MainModalPending_BioLabDeleteOne,
     MainModalPending_BioLabDeleteAll,
-    MainModalPending_BioLabLoadSet
+    MainModalPending_BioLabLoadSet,
+    /* Session 30 item 1: Build World OK sequence
+     * (_ShowWorldDesignDLOG): tutor-bag confirm, save prompt
+     * (_CheckSaveGame type-10 0x7d9), partial-build info
+     * (_ShowMessage) / size-change verify (_VerifyMessage),
+     * population-wipe confirm (_ShowGeneralDialog 0x3f0 with
+     * _gWorldStringPtrs[1]).  Modal code = gThingsToCreate
+     * for info/verify text resolution. */
+    MainModalPending_BuildBagTutorial,
+    MainModalPending_BuildBagTutorialCancel,
+    MainModalPending_BuildSavePrompt,
+    MainModalPending_BuildInfo,
+    MainModalPending_BuildVerify,
+    MainModalPending_BuildWipeConfirm
 } MainModalPending;
 
 static inline bool MainLoop_modal_open(const MainLoop *self) {
@@ -953,6 +1011,12 @@ bool MainLoop_show_disaster_over_news(MainLoop *self, int news_index,
                                       int event);
 bool MainLoop_show_general_dialog(MainLoop *self, int dialog_id,
                                   MainModalPending pending);
+/* Session 30 item 2: _ShowGeneralDialog(text, dialog_id) where
+ * text is a WINGALF type-4 string-table entry (original ptr
+ * index); fallback wording is used without the user's data. */
+bool MainLoop_show_general_dialog_text(MainLoop *self, int table_id,
+                                       int ptr_index, int dialog_id,
+                                       MainModalPending pending);
 bool MainLoop_show_general_stop_dialog(MainLoop *self);
 /* _CheckSaveGame 7:0x1028: Yes/No/Cancel MessageBox
  * (_YesNoCancelDialog 5:0xb23e, style 0x23, stop/restart).
@@ -1003,6 +1067,14 @@ bool MainLoop_open_help_context(MainLoop *self, uint32_t context_id);
 void MainLoop_scroll_help(MainLoop *self, int delta_lines);
 void MainLoop_close_help(MainLoop *self);
 bool MainLoop_help_open(const MainLoop *self);
+/* Session 30 item 3: execute one macro text through the
+ * viewer's safe verb subset (SetFooter/SetTab/JumpID/
+ * PopupID/DoSearch/DoIndex/DoContents/Credits/DoPrint/
+ * DefineBookmark/KeyJump/menu+button declarations/
+ * SaveMark/IfThen).  Unknown or malformed macros are
+ * counted in help_nav.macro_rejected and return false;
+ * macro text is never executed as code. */
+bool MainLoop_help_exec_macro(MainLoop *self, const char *text);
 bool MainLoop_draw_help(MainLoop *self, Framebuffer *fb);
 /* Session 28 item 4: _DoHelpText type-10 popup (see help_text
  * field).  show_help_text opens it; any key/click dismisses

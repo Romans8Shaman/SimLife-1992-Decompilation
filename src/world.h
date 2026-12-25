@@ -305,6 +305,17 @@ int32_t World_free_one_species(World *self, bool is_animal,
  * for menus/tests).  Randomize/populate now run because the
  * initialize hook is World-backed. */
 void World_scramble_extinct_species(World *self);
+/* Session 30 item 1: _FillUpRandomSpecies 4:0x8524 (scenario
+ * 5): randomize empty plant slots then empty animal slots up
+ * to count (clamped 0x20; gates gDoPlantMutants/
+ * gDoAnimalMutants), then populate each empty-population
+ * species interleaved plant/animal with gDefs words 42..45
+ * (plant) / 46..49 (animal) counts by world size, grouping
+ * 9/10 by _QRandom&1, placement by proto habitat bits.
+ * Existing extinct protos are populated, not re-randomized
+ * (the original randomizes only null slots; port slots are
+ * retained). */
+void World_fill_up_random_species(World *self, int count);
 int World_populate_species(World *self, bool is_animal, int species,
                            int count, int placement, int grouping);
 int World_kill_species(World *self, bool is_animal, int species,

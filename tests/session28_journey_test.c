@@ -527,7 +527,7 @@ static bool is_census_panel(MainPanel p) {
 static bool invariants(Fx *f, const char **why) {
     MainLoop *loop = &f->loop;
     const MainPanel panel = MainLoop_active_panel(loop);
-    if ((int)panel < 0 || panel > MainPanel_PlantGenome) {
+    if ((int)panel < 0 || panel > MainPanel_WorldOptions) {
         *why = "panel out of range"; return false;
     }
     if (loop->sim_stop_depth < 0) { *why = "stop depth < 0"; return false; }
@@ -732,7 +732,7 @@ static bool save_probe(Fx *f) {
 static bool draw_probe(Fx *f) {
     Framebuffer fb;
     Framebuffer_init(&fb, f->surface_w, f->surface_h, 0);
-    for (int p = 1; p <= MainPanel_PlantGenome; ++p) {
+    for (int p = 1; p <= MainPanel_WorldOptions; ++p) {
         fx_sync_panel(f);
         MainLoop_open_panel(&f->loop, (MainPanel)p);
         MainLoop_draw_active_panel(&f->loop, &fb, NULL, NULL, NULL);
@@ -792,6 +792,7 @@ static int gen_obj_id(Rng *r, MainPanel panel, int *kind) {
     case MainPanel_Physics: return 0x1000 + rng_below(r, 0x79);
     case MainPanel_AnimalGenome: return 0xe00 + rng_below(r, 0x60);
     case MainPanel_PlantGenome: return 0xf00 + rng_below(r, 0x30);
+    case MainPanel_WorldOptions: return 0x2000 + rng_below(r, 0xc);
     default: /* census panels */
         return (*kind << 8) + rng_below(r, 0x34);
     }

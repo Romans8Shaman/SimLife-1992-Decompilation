@@ -51,6 +51,12 @@ static bool main_loop_lab_execute_pop_proto(MainLoop *self,
 static bool main_loop_modal_present(MainLoop *self, int kind, int code,
                                     int news_index, int news_event,
                                     int style, int pending);
+/* Session 30 item 1: Build World OK sequence (defined with
+ * the dialog panels below; dismiss_modal drives it). */
+static void main_loop_build_save_stage(MainLoop *self);
+static void main_loop_build_confirm_stage(MainLoop *self);
+static void main_loop_build_do(MainLoop *self);
+static void main_loop_build_cancel(MainLoop *self);
 
 /* --- Panels (session 10) ---------------------------------------- */
 const char *MainPanel_name(MainPanel panel) {
@@ -72,6 +78,7 @@ const char *MainPanel_name(MainPanel panel) {
         case MainPanel_Physics: return "physics";
         case MainPanel_AnimalGenome: return "animalgenome";
         case MainPanel_PlantGenome: return "plantgenome";
+        case MainPanel_WorldOptions: return "worldoptions";
         case MainPanel_None: return "none";
     }
     return "none";
@@ -103,6 +110,8 @@ UiWindowKind MainPanel_window_kind(MainPanel panel) {
         case MainPanel_Physics: return UiWindowKind_Physics;
         case MainPanel_AnimalGenome: return UiWindowKind_AnimalGenome;
         case MainPanel_PlantGenome: return UiWindowKind_PlantGenome;
+        case MainPanel_WorldOptions:
+            return UiWindowKind_WorldBuildingOptions;
         case MainPanel_None: return UiWindowKind_Edit;
     }
     return UiWindowKind_Edit;
@@ -138,6 +147,8 @@ MainPanel MainPanel_from_window_kind(UiWindowKind kind) {
         case UiWindowKind_Physics: return MainPanel_Physics;
         case UiWindowKind_AnimalGenome: return MainPanel_AnimalGenome;
         case UiWindowKind_PlantGenome: return MainPanel_PlantGenome;
+        case UiWindowKind_WorldBuildingOptions:
+            return MainPanel_WorldOptions;
         default: return MainPanel_None;
     }
 }
@@ -746,6 +757,19 @@ static bool main_loop_do_command_inner(MainLoop *self, int id) {
             self->sim->gPhysicsDialogOpen = 1;
             MainLoop_open_panel(self, MainPanel_Physics);
             return true;
+        case 0x883: /* _ShowWorldDesignDLOG + _BuildAWorld on OK;
+                     * the build fires from Make It So through
+                     * the dialog_action hook, as the ribbon
+                     * 0x303/0x403 path does. */
+            MainLoop_tutor_response(self, 0x4f3, 0x96);
+            self->sim->gBuildWorldDialogOpen = 1;
+            MainLoop_open_panel(self, MainPanel_WorldDesign);
+            return true;
+        case 0x8ab: /* _DoWorldBuildingOptionDLOG (win 0x2000);
+                     * _DoCommandB gates it on no tutor message. */
+            if (self->tutor.state.curr_msg != 0) return false;
+            MainLoop_open_panel(self, MainPanel_WorldOptions);
+            return true;
         case 0x843: /* teleport disaster (one-shot body) */
             if (self->hooks.disaster_body.fn)
                 self->hooks.disaster_body.fn(self->hooks.disaster_body.ctx,
@@ -758,6 +782,14 @@ static bool main_loop_do_command_inner(MainLoop *self, int id) {
 
 bool MainLoop_do_command(MainLoop *self, int id) {
     ++self->stats.do_commands;
+    if (self->modal.open) {
+        /* Session 30 item 4 hunt: DialogBox disables the
+         * owner; dispatch/menu/panel paths already guard,
+         * but a direct command (tutor hook, shortcut) could
+         * switch panels behind an open modal. */
+        ++self->modal.blocked_inputs;
+        return false;
+    }
     const bool handled = main_loop_do_command_inner(self, id);
     if (handled) {
         ++self->stats.do_commands_handled;
@@ -1284,6 +1316,7 @@ static void main_loop_panel_redraw_flag(MainLoop *self, MainPanel panel,
         case MainPanel_Physics:
         case MainPanel_AnimalGenome:
         case MainPanel_PlantGenome:
+        case MainPanel_WorldOptions:
         case MainPanel_None:
             break;
     }
@@ -1495,7 +1528,7 @@ static void main_loop_physics_restore(MainLoop *self) {
 }
 
 bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
-    if (panel < MainPanel_None || panel > MainPanel_PlantGenome)
+    if (panel < MainPanel_None || panel > MainPanel_WorldOptions)
         return false;
     if (panel == MainPanel_None) {
         MainLoop_close_panel(self);
@@ -1520,6 +1553,13 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
         self->sim->gAnimalGenomeEdOpen = 0;
         self->panel.genome_scratch_valid = false;
         self->panel.physics_snapshot_valid = false;
+        if (self->panel.opt_stop_held) {
+            /* Leaving World Building Options without its
+             * Make It So discards the pending locals, as
+             * _DoWorldBuildingOptionDLOG's Never Mind does. */
+            self->panel.opt_stop_held = false;
+            MainLoop_restart_simulation(self);
+        }
         main_loop_clear_census_popup(self);
         self->panel.value_popup.open = false;
         self->panel.value_popup_field = -1;
@@ -1556,6 +1596,20 @@ bool MainLoop_open_panel(MainLoop *self, MainPanel panel) {
             self->panel.world_size_code != 4 &&
             self->panel.world_size_code != 0x10)
             self->panel.world_size_code = 1;
+    }
+    if (panel == MainPanel_WorldOptions) {
+        /* _DoWorldBuildingOptionDLOG 5:0xbfaa: _StopSimulation,
+         * locals seeded from gShowWorldSteps/gMakeLakes/
+         * gThingsToCreate (invalid things normalised to 5),
+         * written back only on Make It So (0x2009/fa0d). */
+        self->panel.opt_show_steps = self->sim->gShowWorldSteps;
+        self->panel.opt_make_lakes = self->sim->gMakeLakes;
+        self->panel.opt_things = self->sim->gThingsToCreate;
+        if (self->panel.opt_things < 1 ||
+            self->panel.opt_things > 5)
+            self->panel.opt_things = 5;
+        self->panel.opt_stop_held = true;
+        MainLoop_stop_simulation(self);
     }
     if (panel == MainPanel_AnimalGenome ||
         panel == MainPanel_PlantGenome) {
@@ -1606,6 +1660,10 @@ void MainLoop_close_panel(MainLoop *self) {
     self->sim->gAnimalGenomeEdOpen = 0;
     self->panel.genome_scratch_valid = false;
     self->panel.physics_snapshot_valid = false;
+    if (self->panel.opt_stop_held) {
+        self->panel.opt_stop_held = false;
+        MainLoop_restart_simulation(self);
+    }
     main_loop_clear_census_popup(self);
     self->panel.value_popup.open = false;
     self->panel.value_popup_field = -1;
@@ -1704,9 +1762,25 @@ void MainLoop_set_census_hooks(MainLoop *self,
 }
 void MainLoop_set_census_overlay_data(MainLoop *self,
                                       const CensusOverlayData *data) {
-    if (data)
+    if (data) {
+        /* Preserve caller-fed evaluation text (session 30
+         * item 2): sync rebuilds numeric data each frame,
+         * text pointers are fed separately. */
+        CensusEvaluationData *ev =
+            &self->panel.census_data.evaluation;
+        const char *score_label = ev->score_label;
+        const char *rating_label = ev->rating_label;
+        const char *status_label = ev->status_label;
+        const char *rating_title = ev->rating_title;
+        const char *hint = ev->hint;
         self->panel.census_data = *data;
-    else
+        ev = &self->panel.census_data.evaluation;
+        if (!ev->score_label) ev->score_label = score_label;
+        if (!ev->rating_label) ev->rating_label = rating_label;
+        if (!ev->status_label) ev->status_label = status_label;
+        if (!ev->rating_title) ev->rating_title = rating_title;
+        if (!ev->hint) ev->hint = hint;
+    } else
         CensusOverlayData_init(&self->panel.census_data);
 }
 
@@ -1768,6 +1842,301 @@ void MainLoop_panel_layout_origin(const MainLoop *self, int fb_width,
     *out_y = (fb_height - bbox_h) / 2 - min_y;
 }
 
+
+/* --- Session 30 item 1: no-data fallback dialogs ----------------
+ * Without the user's WINGALF window definitions the World
+ * Design / World Building Options panels drew nothing
+ * (draw_failures++, invisible but open).  Reconstructed
+ * geometry, labelled as such: one rect table drives both
+ * the fallback draw and hit-testing (main.c registers these
+ * objects when the authored definition is absent), so the
+ * control drawn is the control clicked.  Labels are the
+ * authored dialog's English names from the evidence notes;
+ * exact layout/pixels are not original. */
+typedef struct { int id, x, y, w, h; } FallbackObject;
+static const FallbackObject kFallbackOptions[] = {
+    {0x2002, 40, 48, 360, 26},   /* show world steps toggle */
+    {0x2003, 40, 84, 360, 26},   /* make lakes toggle */
+    {0x2004, 40, 144, 360, 20},  /* things 1..5 */
+    {0x2005, 40, 166, 360, 20},
+    {0x2006, 40, 188, 360, 20},
+    {0x2007, 40, 210, 360, 20},
+    {0x2008, 40, 232, 360, 20},
+    {0x200a, 40, 276, 170, 30},  /* Never Mind (left, authored) */
+    {0x2009, 230, 276, 170, 30}, /* Make It So (right) */
+};
+static const FallbackObject kFallbackDesign[] = {
+    {0x21c, 190, 44, 220, 18}, {0x21d, 190, 68, 220, 18},
+    {0x21e, 190, 92, 220, 18}, {0x21f, 190, 116, 220, 18},
+    {0x220, 190, 140, 220, 18}, {0x221, 190, 164, 220, 18},
+    {0x222, 190, 188, 220, 18}, {0x223, 190, 212, 220, 18},
+    {0x224, 190, 236, 220, 18},
+    {0x20d, 30, 272, 105, 26}, {0x20e, 145, 272, 105, 26},
+    {0x20f, 260, 272, 105, 26}, {0x210, 375, 272, 105, 26},
+    {0x211, 30, 314, 200, 30},  /* Never Mind */
+    {0x212, 280, 314, 200, 30}, /* Make It So */
+};
+static void fallback_box_size(MainPanel panel, int *w, int *h) {
+    if (panel == MainPanel_WorldOptions) { *w = 440; *h = 330; }
+    else { *w = 520; *h = 366; }
+}
+int MainLoop_fallback_object(MainPanel panel, int index,
+                             RectI *out_rect) {
+    const FallbackObject *table;
+    int count;
+    if (panel == MainPanel_WorldOptions) {
+        table = kFallbackOptions;
+        count = (int)(sizeof kFallbackOptions /
+                      sizeof kFallbackOptions[0]);
+    } else if (panel == MainPanel_WorldDesign) {
+        table = kFallbackDesign;
+        count = (int)(sizeof kFallbackDesign /
+                      sizeof kFallbackDesign[0]);
+    } else {
+        return -1;
+    }
+    if (index < 0 || index >= count) return -1;
+    if (out_rect)
+        *out_rect = RectI_make(table[index].x, table[index].y,
+                               table[index].x + table[index].w - 1,
+                               table[index].y + table[index].h - 1);
+    return table[index].id;
+}
+static bool main_loop_fallback_rect(const MainLoop *self,
+                                    MainPanel panel, int object_id,
+                                    RectI *out) {
+    for (int i = 0;; ++i) {
+        RectI r;
+        const int id = MainLoop_fallback_object(panel, i, &r);
+        if (id < 0) return false;
+        if (id == object_id) {
+            *out = RectI_make(self->panel.origin_x + r.left,
+                              self->panel.origin_y + r.top,
+                              self->panel.origin_x + r.right,
+                              self->panel.origin_y + r.bottom);
+            return true;
+        }
+    }
+}
+static void fallback_text(Framebuffer *fb, const ResolvedFont *font,
+                          int x, int y, const char *text) {
+    draw_text_clipped(fb, RectI_make(0, 0, fb->width - 1,
+                                     fb->height - 1),
+                      x, y, sl_string_view(text), font, 0,
+                      sl_optional_u8_some(7));
+}
+static void fallback_button(Framebuffer *fb,
+                            const ResolvedFont *font, RectI r,
+                            const char *label, bool selected) {
+    Framebuffer_fill_rect(fb, r.left, r.top, r.right - r.left + 1,
+                          r.bottom - r.top + 1, selected ? 14 : 15);
+    panel_outline_rect(fb, r, 0, selected ? 2 : 1);
+    fallback_text(fb, font, r.left + 8, r.top + 5, label);
+}
+static bool main_loop_draw_fallback_panel(MainLoop *self,
+                                          Framebuffer *fb,
+                                          MainPanel panel) {
+    int bw, bh;
+    fallback_box_size(panel, &bw, &bh);
+    const int ox = (fb->width - bw) / 2;
+    const int oy = (fb->height - bh) / 2;
+    self->panel.origin_x = ox;
+    self->panel.origin_y = oy;
+    if (self->input)
+        GameInputHandler_set_active_origin(self->input, ox, oy);
+    self->panel.surface_w = fb->width;
+    self->panel.surface_h = fb->height;
+    const int dy = oy + self->panel.draw_offset_y;
+    Framebuffer_fill_rect(fb, ox, dy, bw, bh, 7);
+    panel_outline_rect(fb, RectI_make(ox, dy, ox + bw - 1,
+                                      dy + bh - 1), 0, 2);
+    ResolvedFont font = embedded_font();
+    char line[128];
+    if (panel == MainPanel_WorldOptions) {
+        fallback_text(fb, &font, ox + 24, dy + 14,
+                      "World Building Options");
+        RectI r;
+        main_loop_fallback_rect(self, panel, 0x2002, &r);
+        r.top += self->panel.draw_offset_y;
+        r.bottom += self->panel.draw_offset_y;
+        snprintf(line, sizeof line, "Show Steps: %s",
+                 self->panel.opt_show_steps != 0 ? "Yes" : "No");
+        fallback_button(fb, &font, r, line,
+                        self->panel.opt_show_steps != 0);
+        main_loop_fallback_rect(self, panel, 0x2003, &r);
+        r.top += self->panel.draw_offset_y;
+        r.bottom += self->panel.draw_offset_y;
+        snprintf(line, sizeof line, "Lake Size: %s",
+                 self->panel.opt_make_lakes == 1 ? "Large"
+                                                  : "Small");
+        fallback_button(fb, &font, r, line,
+                        self->panel.opt_make_lakes == 1);
+        fallback_text(fb, &font, ox + 40, dy + 122,
+                      "Create the Environment's:");
+        static const char *kThings[5] = {
+            "Temperature Zones", "Moisture Zones",
+            "Rivers and Lakes", "Artifacts", "Everything"};
+        for (int i = 0; i < 5; ++i) {
+            main_loop_fallback_rect(self, panel, 0x2004 + i, &r);
+            r.top += self->panel.draw_offset_y;
+            r.bottom += self->panel.draw_offset_y;
+            snprintf(line, sizeof line, "%s %s",
+                     self->panel.opt_things == i + 1 ? "(*)" : "( )",
+                     kThings[i]);
+            fallback_button(fb, &font, r, line,
+                            self->panel.opt_things == i + 1);
+        }
+        main_loop_fallback_rect(self, panel, 0x2009, &r);
+        r.top += self->panel.draw_offset_y;
+        r.bottom += self->panel.draw_offset_y;
+        fallback_button(fb, &font, r, "Make It So", false);
+        main_loop_fallback_rect(self, panel, 0x200a, &r);
+        r.top += self->panel.draw_offset_y;
+        r.bottom += self->panel.draw_offset_y;
+        fallback_button(fb, &font, r, "Never Mind", false);
+    } else {
+        fallback_text(fb, &font, ox + 24, dy + 14, "World Design");
+        static const char *kGauges[9] = {
+            "World Average Temp.", "Regional Weather Variation",
+            "World Average Moisture", "Rivers And Lakes",
+            "Mountains", "Toxins", "Mutagens", "Food Sources",
+            "Barriers"};
+        const int live[9] = {
+            self->sim->gTempPct, self->sim->gRegionalPct,
+            self->sim->gHumidPct, self->sim->gWaterPct,
+            self->sim->gMountainsPct, self->sim->gToxinsPct,
+            self->sim->gMutagensPct, self->sim->gFoodPct,
+            self->sim->gWallsPct};
+        for (int i = 0; i < 9; ++i) {
+            RectI r;
+            main_loop_fallback_rect(self, panel, 0x21c + i, &r);
+            r.top += self->panel.draw_offset_y;
+            r.bottom += self->panel.draw_offset_y;
+            fallback_text(fb, &font, ox + 24, r.top + 3,
+                          kGauges[i]);
+            Framebuffer_fill_rect(fb, r.left, r.top,
+                                  r.right - r.left + 1,
+                                  r.bottom - r.top + 1, 15);
+            int v = self->panel.build_gauges[i] >= 0
+                        ? self->panel.build_gauges[i]
+                        : live[i];
+            if (v < 0) v = 0;
+            if (v > 0x40) v = 0x40;
+            Framebuffer_fill_rect(
+                fb, r.left, r.top,
+                (r.right - r.left + 1) * v / 0x40,
+                r.bottom - r.top + 1, 14);
+            panel_outline_rect(fb, r, 0, 1);
+            snprintf(line, sizeof line, "%d", v);
+            fallback_text(fb, &font, r.right + 10, r.top + 3, line);
+        }
+        static const char *kSizes[4] = {"Tiny", "Small", "Medium",
+                                        "Large"};
+        static const int kCodes[4] = {0, 1, 4, 0x10};
+        for (int i = 0; i < 4; ++i) {
+            RectI r;
+            main_loop_fallback_rect(self, panel, 0x20d + i, &r);
+            r.top += self->panel.draw_offset_y;
+            r.bottom += self->panel.draw_offset_y;
+            fallback_button(fb, &font, r, kSizes[i],
+                            self->panel.world_size_code ==
+                                kCodes[i]);
+        }
+        RectI r;
+        main_loop_fallback_rect(self, panel, 0x211, &r);
+        r.top += self->panel.draw_offset_y;
+        r.bottom += self->panel.draw_offset_y;
+        fallback_button(fb, &font, r, "Never Mind", false);
+        main_loop_fallback_rect(self, panel, 0x212, &r);
+        r.top += self->panel.draw_offset_y;
+        r.bottom += self->panel.draw_offset_y;
+        fallback_button(fb, &font, r, "Make It So", false);
+    }
+    ++self->panel.draws;
+    main_loop_panel_redraw_flag(self, panel, 0);
+    return true;
+}
+
+/* Session 30 item 5: authored-only panels (labs, census,
+ * populate, physics, genomes) opened without the user's
+ * WINGALF definitions drew nothing -- invisible but open.
+ * Draw a framed, labelled placeholder instead: it names
+ * the panel, says what data is missing and how to close
+ * it.  No controls are registered for it (nothing drawn
+ * is clickable, nothing clickable is undrawn); Esc closes
+ * through the normal panel-key path.  Reconstructed
+ * chrome, not original pixels. */
+static const char *main_loop_panel_title(MainPanel panel) {
+    switch (panel) {
+        case MainPanel_BioLab: return "The Biology Lab";
+        case MainPanel_SpeciesLab: return "Species Lab";
+        case MainPanel_ClimateLab: return "The Climate Lab";
+        case MainPanel_CensusGraph: return "Graphs";
+        case MainPanel_CensusDiversity: return "Diversity";
+        case MainPanel_CensusEvaluation: return "Evaluation";
+        case MainPanel_CensusGenePool: return "Gene Pool";
+        case MainPanel_CensusAttractor:
+            return "Population Interaction";
+        case MainPanel_CensusMortality: return "Mortality";
+        case MainPanel_CensusPopulation: return "Population";
+        case MainPanel_CensusFoodWeb: return "Food Web";
+        case MainPanel_CensusHistory: return "History";
+        case MainPanel_Populate: return "Populate";
+        case MainPanel_WorldDesign: return "World Design";
+        case MainPanel_Physics: return "The Laws of Physics";
+        case MainPanel_AnimalGenome: return "Animal Genome";
+        case MainPanel_PlantGenome: return "Plant Genome";
+        case MainPanel_WorldOptions:
+            return "World Building Options";
+        case MainPanel_None: return "";
+    }
+    return "";
+}
+static bool main_loop_draw_nodata_panel(MainLoop *self,
+                                        Framebuffer *fb,
+                                        MainPanel panel) {
+    int bw = 440, bh = 200;
+    if (bw > fb->width) bw = fb->width;
+    if (bh > fb->height) bh = fb->height;
+    if (bw < 8 || bh < 8) return false;
+    const int ox = (fb->width - bw) / 2;
+    const int oy = (fb->height - bh) / 2;
+    self->panel.origin_x = ox;
+    self->panel.origin_y = oy;
+    if (self->input)
+        GameInputHandler_set_active_origin(self->input, ox, oy);
+    self->panel.surface_w = fb->width;
+    self->panel.surface_h = fb->height;
+    const int dy = oy + self->panel.draw_offset_y;
+    Framebuffer_fill_rect(fb, ox, dy, bw, bh, 7);
+    panel_outline_rect(fb, RectI_make(ox, dy, ox + bw - 1,
+                                      dy + bh - 1), 0, 2);
+    /* Title bar, like the authored panels' grey strip. */
+    Framebuffer_fill_rect(fb, ox + 2, dy + 2, bw - 4, 22, 8);
+    ResolvedFont font = embedded_font();
+    draw_text_clipped(
+        fb, RectI_make(ox, dy, ox + bw - 1, dy + bh - 1),
+        ox + 16, dy + 6,
+        sl_string_view(main_loop_panel_title(panel)), &font, 0,
+        sl_optional_u8_some(8));
+    static const char *kLines[] = {
+        "This panel is drawn from your SimLife data",
+        "(WINGALF.DAT window definitions), which is",
+        "not loaded.  Start with --data pointing at",
+        "your SimLife disc, folder or SIMLIFEW.EXE.",
+        "",
+        "Esc closes this panel.",
+    };
+    for (size_t i = 0; i < sizeof kLines / sizeof kLines[0];
+         ++i) {
+        const int y = dy + 44 + (int)i * 20;
+        if (y + 14 > dy + bh) break;
+        fallback_text(fb, &font, ox + 24, y, kLines[i]);
+    }
+    ++self->panel.draws;
+    main_loop_panel_redraw_flag(self, panel, 0);
+    return true;
+}
 bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                                 DrawContext *ctx,
                                 const PanelTileHook *hook,
@@ -1780,7 +2149,22 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                   self->panel.windows,
                   (int)MainPanel_window_kind(panel))
             : NULL;
-    if (!fb || !ctx || !window) {
+    if (!fb) {
+        ++self->panel.draw_failures;
+        return false;
+    }
+    if (!window) {
+        /* Session 30 item 1: reconstructed fallback so the
+         * build dialogs are visible and clickable without
+         * the user's WINGALF definitions.  Item 5: every
+         * other panel gets a visible labelled placeholder
+         * instead of drawing nothing. */
+        if (panel == MainPanel_WorldDesign ||
+            panel == MainPanel_WorldOptions)
+            return main_loop_draw_fallback_panel(self, fb, panel);
+        return main_loop_draw_nodata_panel(self, fb, panel);
+    }
+    if (!ctx) {
         ++self->panel.draw_failures;
         return false;
     }
@@ -1980,6 +2364,7 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
         }
         case MainPanel_Populate:
         case MainPanel_WorldDesign:
+        case MainPanel_WorldOptions:
         case MainPanel_Physics:
         case MainPanel_AnimalGenome:
         case MainPanel_PlantGenome:
@@ -2050,10 +2435,14 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
 static bool main_loop_panel_object_rect(const MainLoop *self,
                                         MainPanel panel, int object_id,
                                         RectI *out) {
-    if (!self->panel.windows) return false;
-    const WindowDef *window = WingalfWindows_find(
-        self->panel.windows, (int)MainPanel_window_kind(panel));
-    if (!window) return false;
+    const WindowDef *window =
+        self->panel.windows
+            ? WingalfWindows_find(
+                  self->panel.windows,
+                  (int)MainPanel_window_kind(panel))
+            : NULL;
+    if (!window)
+        return main_loop_fallback_rect(self, panel, object_id, out);
     const int index = object_id & 0xff;
     if (index < 0 || index >= (int)window->objects.size) return false;
     const ObjectDef *o = &window->objects.data[index];
@@ -2264,15 +2653,15 @@ static bool main_loop_lab_pop_proto_click(MainLoop *self,
                            ((uint32_t)proto[10] << 16) |
                            ((uint32_t)proto[11] << 24);
     if (pop == seeds) {
-        const bool shown = MainLoop_show_general_dialog(
-            self, 0x3ec, MainModalPending_None);
+        const bool shown = MainLoop_show_general_dialog_text(
+            self, 1007, 22, 0x3ec, MainModalPending_None);
         if (!pop_to_proto)
             MainLoop_tutor_response(self, 0x4ec, 0x96);
         return shown;
     }
     if (self->sim->gMessagesOn != 0)
-        return MainLoop_show_general_dialog(
-            self, 0x3f0,
+        return MainLoop_show_general_dialog_text(
+            self, 1007, pop_to_proto ? 23 : 21, 0x3f0,
             pop_to_proto ? MainModalPending_SpeciesLabPopToProto
                          : MainModalPending_SpeciesLabProtoToPop);
     const bool done =
@@ -2370,13 +2759,39 @@ static int main_loop_modal_bitmap(int kind, int code) {
         return code;
     return 0;
 }
-static bool main_loop_modal_present(MainLoop *self, int kind, int code,
-                                    int news_index, int news_event,
-                                    int style, int pending) {
+static bool main_loop_modal_present_text(MainLoop *self, int kind,
+                                         int code, int news_index,
+                                         int news_event, int style,
+                                         int pending, int text_table,
+                                         int text_ptr) {
     if (self->modal.open) {
         if (self->modal.queue_count >= 8) {
-            ++self->modal.queue_dropped;
-            return false;
+            /* Session 30 item 4 hunt: a pending-action modal
+             * (build confirm, save-prompt quit, lab apply...)
+             * must never be dropped behind a full queue of
+             * informational boxes -- dropping it silently
+             * cancels the action it gates.  Evict the oldest
+             * informational entry to make room; only when
+             * every queued entry carries a pending action is
+             * the incoming box dropped. */
+            int evict = -1;
+            if (pending != MainModalPending_None)
+                for (int i = 0; i < self->modal.queue_count; ++i)
+                    if (self->modal.queue[i].pending ==
+                        MainModalPending_None) {
+                        evict = i;
+                        break;
+                    }
+            if (evict < 0) {
+                ++self->modal.queue_dropped;
+                return false;
+            }
+            memmove(&self->modal.queue[evict],
+                    &self->modal.queue[evict + 1],
+                    (size_t)(self->modal.queue_count - evict - 1) *
+                        sizeof self->modal.queue[0]);
+            --self->modal.queue_count;
+            ++self->modal.queue_dropped; /* the evicted box */
         }
         const int i = self->modal.queue_count++;
         self->modal.queue[i].kind = kind;
@@ -2385,6 +2800,8 @@ static bool main_loop_modal_present(MainLoop *self, int kind, int code,
         self->modal.queue[i].news_event = news_event;
         self->modal.queue[i].style = style;
         self->modal.queue[i].pending = pending;
+        self->modal.queue[i].text_table = text_table;
+        self->modal.queue[i].text_ptr = text_ptr;
         ++self->modal.queued;
         return true;
     }
@@ -2396,11 +2813,20 @@ static bool main_loop_modal_present(MainLoop *self, int kind, int code,
     self->modal.style = style;
     self->modal.bitmap_id = main_loop_modal_bitmap(kind, code);
     self->modal.pending = pending;
+    self->modal.text_table = text_table;
+    self->modal.text_ptr = text_ptr;
     self->modal.elapsed_ms = 0;
     self->modal.focus = 0;
     ++self->modal.shown;
     MainLoop_stop_simulation(self);
     return true;
+}
+static bool main_loop_modal_present(MainLoop *self, int kind, int code,
+                                    int news_index, int news_event,
+                                    int style, int pending) {
+    return main_loop_modal_present_text(self, kind, code, news_index,
+                                        news_event, style, pending,
+                                        0, 0);
 }
 bool MainLoop_show_disaster_dialog(MainLoop *self, int code) {
     const DisasterDialogPlan plan = disaster_dialog_plan(
@@ -2431,6 +2857,16 @@ bool MainLoop_show_general_dialog(MainLoop *self, int dialog_id,
     if (plan.early_return) return true; /* iconic: return 1 */
     return main_loop_modal_present(self, MainModal_General, dialog_id,
                                    -1, -1, plan.style, (int)pending);
+}
+bool MainLoop_show_general_dialog_text(MainLoop *self, int table_id,
+                                       int ptr_index, int dialog_id,
+                                       MainModalPending pending) {
+    const GeneralDialogPlan plan =
+        general_dialog_plan(dialog_id, self->modal.iconic);
+    if (plan.early_return) return true;
+    return main_loop_modal_present_text(
+        self, MainModal_General, dialog_id, -1, -1, plan.style,
+        (int)pending, table_id, ptr_index);
 }
 bool MainLoop_show_general_stop_dialog(MainLoop *self) {
     return main_loop_modal_present(
@@ -2481,6 +2917,13 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
                 self->hooks.new_scenario.fn)
                 self->hooks.new_scenario.fn(
                     self->hooks.new_scenario.ctx);
+            /* Build World save prompt: Yes (saved) / No proceed
+             * to the confirm stage; Cancel or a failed save
+             * stays in the design dialog, as _ShowWorldDesign-
+             * DLOG's local_c = -1 loop does. */
+            if (pending == MainModalPending_BuildSavePrompt &&
+                return_value != 0)
+                main_loop_build_confirm_stage(self);
         }
     } else if (kind == MainModal_General) {
         const GeneralDialogResult result =
@@ -2536,19 +2979,59 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
         if (return_value != 0) Tutor_bag(&self->tutor);
         MainLoop_close_panel(self);
     }
-    if (self->modal.queue_count > 0) {
+    /* Session 30 item 1: Build World confirm sequence.  A No
+     * at the tutor-bag confirm stays in the dialog (the
+     * original only sets local_c when the confirm returns
+     * nonzero); a No at verify/wipe cancels the whole build
+     * with gauges/size/things untouched. */
+    if (pending == MainModalPending_BuildBagTutorial &&
+        return_value != 0) {
+        Tutor_bag(&self->tutor);
+        main_loop_build_save_stage(self);
+    }
+    if (pending == MainModalPending_BuildBagTutorialCancel &&
+        return_value != 0) {
+        Tutor_bag(&self->tutor);
+        main_loop_build_cancel(self);
+    }
+    if (pending == MainModalPending_BuildInfo)
+        main_loop_build_do(self);
+    if (pending == MainModalPending_BuildVerify) {
+        if (return_value != 0) {
+            self->sim->gThingsToCreate = 5;
+            main_loop_build_do(self);
+        } else {
+            main_loop_build_cancel(self);
+        }
+    }
+    if (pending == MainModalPending_BuildWipeConfirm) {
+        if (return_value != 0)
+            main_loop_build_do(self);
+        else
+            main_loop_build_cancel(self);
+    }
+    /* Session 30 item 4 hunt: only dequeue when the pending
+     * handler did not already present the next stage.  The
+     * unconditional dequeue re-queued queue[0] at the back
+     * (present_text queues while a box is open), rotating
+     * queued informational modals out of FIFO order at every
+     * build-confirm stage. */
+    if (!self->modal.open && self->modal.queue_count > 0) {
         const int kind0 = self->modal.queue[0].kind;
         const int code0 = self->modal.queue[0].code;
         const int news0 = self->modal.queue[0].news_index;
         const int event0 = self->modal.queue[0].news_event;
         const int style0 = self->modal.queue[0].style;
         const int pending0 = self->modal.queue[0].pending;
+        const int text_table0 = self->modal.queue[0].text_table;
+        const int text_ptr0 = self->modal.queue[0].text_ptr;
         memmove(&self->modal.queue[0], &self->modal.queue[1],
                 (size_t)(self->modal.queue_count - 1) *
                     sizeof self->modal.queue[0]);
         --self->modal.queue_count;
-        main_loop_modal_present(self, kind0, code0, news0, event0,
-                                style0, pending0);
+        main_loop_modal_present_text(self, kind0, code0, news0,
+                                     event0, style0, pending0,
+                                     text_table0, text_ptr0);
     }
     return return_value;
 }
@@ -2614,6 +3097,297 @@ bool MainLoop_on_modal_key_ex(MainLoop *self, int vk, bool shift) {
             return true; /* modal owns the keyboard */
     }
 }
+/* --- Session 30 item 3: MediaView chrome + macro subset ---
+ * Chrome geometry is reconstructed (no oracle); the data it
+ * shows is the document's own: init tabs, SetFooter/SetTab
+ * entry macros, config-macro Goto menu items, keyword-list
+ * names, TTL/catalog TOC entries, BLOCK/LINE objects.
+ * Macros execute only through the safe verb subset below;
+ * unknown verbs are counted and rejected, never run. */
+#define HELP_PAGE_X 40
+#define HELP_PAGE_Y 30
+#define HELP_PAGE_W 560
+#define HELP_CHROME_Y 48
+#define HELP_CHROME_H 16
+enum { HELP_SURFACE_TOPIC = 0, HELP_SURFACE_INDEX = 1,
+       HELP_SURFACE_GOTO = 2 };
+
+static bool help_has_chrome(const MainLoop *self) {
+    return self->help_loaded &&
+           (self->help_doc.is_mvb || self->help_doc.tabs.size > 0);
+}
+static int help_text_top(const MainLoop *self) {
+    return help_has_chrome(self) ? 70 : 56;
+}
+static bool help_topic_is_toc(const MainLoop *self) {
+    const WinHelpTopic *t = self->help_view.topic;
+    if (!t) return false;
+    for (size_t i = 0; i < t->pictures.size; ++i)
+        if (t->pictures.data[i].object_kind ==
+            WINHELP_OBJECT_TOC)
+            return true;
+    return false;
+}
+static bool help_topic_has_block(const MainLoop *self) {
+    const WinHelpTopic *t = self->help_view.topic;
+    if (!t) return false;
+    for (size_t i = 0; i < t->pictures.size; ++i)
+        if (t->pictures.data[i].object_kind ==
+            WINHELP_OBJECT_BLOCK)
+            return true;
+    return false;
+}
+/* Body text top: BLOCK heading banner sits above the text. */
+static int help_body_top(const MainLoop *self) {
+    return help_text_top(self) +
+           (help_topic_has_block(self) ? 22 : 0);
+}
+static void help_set_status(MainLoop *self, const char *text) {
+    snprintf(self->help_nav.status,
+             sizeof self->help_nav.status, "%s", text);
+}
+static const WinHelpKeyword *help_index_keyword_at(
+    const MainLoop *self, size_t ordinal) {
+    size_t seen = 0;
+    for (size_t i = 0; i < self->help_doc.keywords.size; ++i) {
+        const WinHelpKeyword *kw = &self->help_doc.keywords.data[i];
+        if (kw->set != self->help_nav.index_set) continue;
+        if (seen == ordinal) return kw;
+        ++seen;
+    }
+    return NULL;
+}
+static size_t help_index_keyword_count(const MainLoop *self) {
+    size_t count = 0;
+    for (size_t i = 0; i < self->help_doc.keywords.size; ++i)
+        if (self->help_doc.keywords.data[i].set ==
+            self->help_nav.index_set)
+            ++count;
+    return count;
+}
+static bool help_jump_to_topic(MainLoop *self,
+                               const WinHelpTopic *topic,
+                               bool push_history);
+static bool help_macro_exec_text(MainLoop *self, const char *text);
+
+static bool help_macro_is_marked(MainLoop *self, const char *name) {
+    for (int i = 0; i < self->help_nav.mark_count; ++i)
+        if (strcmp(self->help_nav.marks[i], name) == 0)
+            return true;
+    return false;
+}
+static const char *help_macro_arg(const WinHelpMacroCall *call,
+                                  size_t index) {
+    return index < call->args.size
+               ? sl_string_cstr(&call->args.data[index])
+               : "";
+}
+/* JumpID/PopupID argument form: (file>window, context) or
+ * (context).  The context name is the last argument. */
+static bool help_macro_jump(MainLoop *self,
+                            const WinHelpMacroCall *call) {
+    if (call->args.size == 0) return false;
+    const char *context =
+        help_macro_arg(call, call->args.size - 1);
+    /* "CONTEXT>window" form (disc splash PopupID). */
+    char context_name[96];
+    snprintf(context_name, sizeof context_name, "%s", context);
+    char *gt = strchr(context_name, '>');
+    if (gt) *gt = '\0';
+    const WinHelpTopic *topic =
+        winhelp_document_topic_by_context_name(&self->help_doc,
+                                               context_name);
+    if (!topic) return false;
+    return help_jump_to_topic(self, topic, true);
+}
+static bool help_macro_exec_call(MainLoop *self,
+                                 const WinHelpMacroCall *call) {
+    const char *verb = sl_string_cstr(&call->verb);
+    if (strcmp(verb, "SetFooter") == 0) {
+        snprintf(self->help_nav.footer,
+                 sizeof self->help_nav.footer, "%s",
+                 help_macro_arg(call, 0));
+        return true;
+    }
+    if (strcmp(verb, "SetTab") == 0) {
+        self->help_nav.active_tab = atoi(help_macro_arg(call, 0));
+        return true;
+    }
+    if (strcmp(verb, "JumpID") == 0 ||
+        strcmp(verb, "PopupID") == 0 ||
+        strcmp(verb, "JumpContext") == 0)
+        return help_macro_jump(self, call);
+    if (strcmp(verb, "DoSearch") == 0) {
+        self->help_nav.surface = HELP_SURFACE_TOPIC;
+        self->help_nav.searching = true;
+        return true;
+    }
+    if (strcmp(verb, "DoIndex") == 0) {
+        self->help_nav.surface = HELP_SURFACE_INDEX;
+        return true;
+    }
+    if (strcmp(verb, "DoContents") == 0 ||
+        strcmp(verb, "DoHelp") == 0) {
+        self->help_nav.surface = HELP_SURFACE_TOPIC;
+        return MainLoop_open_help_contents(self);
+    }
+    if (strcmp(verb, "Credits") == 0) {
+        for (size_t i = 0; i < self->help_doc.titles.size; ++i) {
+            if (strcmp(sl_string_cstr(
+                           &self->help_doc.titles.data[i].title),
+                       "Credits") == 0)
+                return help_jump_to_topic(
+                    self,
+                    winhelp_document_title_topic(&self->help_doc, i),
+                    true);
+        }
+        return false;
+    }
+    if (strcmp(verb, "DoPrint") == 0) {
+        char buf[96];
+        snprintf(buf, sizeof buf,
+                 "Print: %zu print topics (no printer in port)",
+                 self->help_doc.print_topics.size);
+        help_set_status(self, buf);
+        return true;
+    }
+    if (strcmp(verb, "DefineBookmark") == 0 ||
+        strcmp(verb, "DefineUser") == 0) {
+        if (!self->help_view.topic) return false;
+        self->help_nav.has_bookmark = true;
+        self->help_nav.bookmark_topic = (size_t)(
+            self->help_view.topic - self->help_doc.topics.data);
+        self->help_nav.bookmark_scroll =
+            self->help_view.scroll_line;
+        help_set_status(self, "Bookmark defined");
+        return true;
+    }
+    if (strcmp(verb, "KeyJump") == 0) {
+        const WinHelpTopic *out[1] = {NULL};
+        if (winhelp_document_keyword_topics(
+                &self->help_doc, help_macro_arg(call, 0), out, 1) ==
+                0 ||
+            !out[0])
+            return false;
+        return help_jump_to_topic(self, out[0], true);
+    }
+    if (strcmp(verb, "InsertMenu") == 0) {
+        if (self->help_nav.menu_count < 8)
+            snprintf(
+                self->help_nav
+                    .menu_labels[self->help_nav.menu_count++],
+                32, "%s", help_macro_arg(call, 1));
+        return true;
+    }
+    if (strcmp(verb, "InsertItem") == 0) {
+        if (strcmp(help_macro_arg(call, 0), "mnu_goto") == 0 &&
+            self->help_nav.goto_count < 16) {
+            const int at = self->help_nav.goto_count++;
+            snprintf(self->help_nav.goto_items[at].label, 48,
+                     "%s", help_macro_arg(call, 2));
+            snprintf(self->help_nav.goto_items[at].macro, 160,
+                     "%s", help_macro_arg(call, 3));
+        }
+        return true;
+    }
+    if (strcmp(verb, "RegisterRoutine") == 0) {
+        ++self->help_nav.routines_registered;
+        return true;
+    }
+    if (strcmp(verb, "DestroyButton") == 0 ||
+        strcmp(verb, "ChangeButtonBinding") == 0) {
+        ++self->help_nav.buttons_changed;
+        return true;
+    }
+    if (strcmp(verb, "SaveMark") == 0) {
+        const char *name = help_macro_arg(call, 0);
+        if (!help_macro_is_marked(self, name) &&
+            self->help_nav.mark_count < 8)
+            snprintf(
+                self->help_nav.marks[self->help_nav.mark_count++],
+                48, "%s", name);
+        return true;
+    }
+    if (strcmp(verb, "IfThen") == 0 && call->args.size >= 2) {
+        /* Condition forms on disc: Not(IsMark(`name')). */
+        WinHelpMacroCall cond;
+        WinHelpMacroCall_init(&cond);
+        bool value = false, known = false;
+        if (winhelp_macro_parse(help_macro_arg(call, 0), &cond)) {
+            const char *cv = sl_string_cstr(&cond.verb);
+            if (strcmp(cv, "IsMark") == 0) {
+                value = help_macro_is_marked(
+                    self, help_macro_arg(&cond, 0));
+                known = true;
+            } else if (strcmp(cv, "Not") == 0 &&
+                       cond.args.size >= 1) {
+                WinHelpMacroCall inner;
+                WinHelpMacroCall_init(&inner);
+                if (winhelp_macro_parse(help_macro_arg(&cond, 0),
+                                        &inner) &&
+                    strcmp(sl_string_cstr(&inner.verb),
+                           "IsMark") == 0) {
+                    value = !help_macro_is_marked(
+                        self, help_macro_arg(&inner, 0));
+                    known = true;
+                }
+                WinHelpMacroCall_free(&inner);
+            }
+        }
+        WinHelpMacroCall_free(&cond);
+        if (!known) return false;
+        if (value)
+            return help_macro_exec_text(
+                self, help_macro_arg(call, 1));
+        return true;
+    }
+    if (strcmp(verb, "Std20Menus") == 0 ||
+        strcmp(verb, "Std20Buttons") == 0 ||
+        strcmp(verb, "BrowseButtons") == 0 ||
+        strcmp(verb, "DeleteItem") == 0 ||
+        strcmp(verb, "DeleteMenu") == 0 ||
+        strcmp(verb, "InsertSeparator") == 0 ||
+        strcmp(verb, "AddAccelerator") == 0 ||
+        strcmp(verb, "NotebookDisplay") == 0)
+        return true; /* chrome declarations, modelled above */
+    return false;
+}
+static bool help_macro_exec_text(MainLoop *self, const char *text) {
+    if (!text || self->help_nav.macro_depth >= 4) return false;
+    WinHelpMacroList list;
+    WinHelpMacroList_init(&list);
+    if (!winhelp_macro_parse_sequence(text, &list)) {
+        WinHelpMacroList_free(&list);
+        ++self->help_nav.macro_rejected;
+        return false;
+    }
+    bool all = true;
+    ++self->help_nav.macro_depth;
+    for (size_t i = 0; i < list.size; ++i) {
+        if (help_macro_exec_call(self, &list.data[i]))
+            ++self->help_nav.macro_executed;
+        else {
+            ++self->help_nav.macro_rejected;
+            all = false;
+        }
+    }
+    --self->help_nav.macro_depth;
+    WinHelpMacroList_free(&list);
+    return all;
+}
+bool MainLoop_help_exec_macro(MainLoop *self, const char *text) {
+    return self && self->help_loaded &&
+           help_macro_exec_text(self, text);
+}
+/* Entry macros of the open topic (SetFooter/SetTab on disc). */
+static void help_apply_entry_macros(MainLoop *self) {
+    const WinHelpTopic *t = self->help_view.topic;
+    if (!t) return;
+    for (size_t i = 0; i < t->macros.size; ++i)
+        help_macro_exec_text(self,
+                             sl_string_cstr(&t->macros.data[i]));
+}
+
 static void help_nav_push_history(MainLoop *self) {
     if (!self->help_view.topic) return;
     size_t index = 0;
@@ -2631,6 +3405,20 @@ static void help_nav_push_history(MainLoop *self) {
     self->help_nav.history[at].topic_index = index;
     self->help_nav.history[at].scroll_line =
         self->help_view.scroll_line;
+}
+static bool help_jump_to_topic(MainLoop *self,
+                               const WinHelpTopic *topic,
+                               bool push_history) {
+    if (!topic) return false;
+    if (push_history && self->help_view.topic &&
+        self->help_view.topic != topic)
+        help_nav_push_history(self);
+    if (!winhelp_view_open_topic(&self->help_view, &self->help_doc,
+                                 topic, 64))
+        return false;
+    self->help_nav.surface = HELP_SURFACE_TOPIC;
+    help_apply_entry_macros(self);
+    return true;
 }
 static bool help_nav_go_back(MainLoop *self) {
     if (self->help_nav.history_count <= 0) return false;
@@ -2710,6 +3498,79 @@ bool MainLoop_on_help_key(MainLoop *self, int vk) {
         }
         return true;
     }
+    const WinHelpTopic *topic_before = self->help_view.topic;
+    if (self->help_nav.surface == HELP_SURFACE_INDEX) {
+        const size_t count = help_index_keyword_count(self);
+        switch (vk) {
+            case kVkEscape: /* Escape always exits (sweep 3) */
+                MainLoop_close_help(self);
+                break;
+            case 'I':
+                self->help_nav.surface = HELP_SURFACE_TOPIC;
+                break;
+            case kVkUp:
+                if (self->help_nav.index_sel > 0)
+                    --self->help_nav.index_sel;
+                break;
+            case kVkDown:
+                if (self->help_nav.index_sel + 1 < count)
+                    ++self->help_nav.index_sel;
+                break;
+            case 0x21: /* PgUp */
+                self->help_nav.index_sel =
+                    self->help_nav.index_sel > 20
+                        ? self->help_nav.index_sel - 20 : 0;
+                break;
+            case 0x22: /* PgDn */
+                self->help_nav.index_sel += 20;
+                if (count > 0 &&
+                    self->help_nav.index_sel >= count)
+                    self->help_nav.index_sel = count - 1;
+                break;
+            case kVkReturn: {
+                const WinHelpKeyword *kw = help_index_keyword_at(
+                    self, self->help_nav.index_sel);
+                if (kw && kw->topic_refs.size > 0) {
+                    help_nav_push_history(self);
+                    if (winhelp_view_open_ref(
+                            &self->help_view, &self->help_doc,
+                            kw->topic_refs.data[0], 64)) {
+                        self->help_nav.surface =
+                            HELP_SURFACE_TOPIC;
+                        help_apply_entry_macros(self);
+                    }
+                }
+                break;
+            }
+            default:
+                if (vk >= '0' && vk <= '4') {
+                    self->help_nav.index_set = vk - '0';
+                    self->help_nav.index_sel = 0;
+                    self->help_nav.index_scroll = 0;
+                }
+                break;
+        }
+        if (self->help_nav.index_sel < self->help_nav.index_scroll)
+            self->help_nav.index_scroll = self->help_nav.index_sel;
+        if (self->help_nav.index_sel >=
+            self->help_nav.index_scroll + 20)
+            self->help_nav.index_scroll =
+                self->help_nav.index_sel - 19;
+        return true;
+    }
+    if (self->help_nav.surface == HELP_SURFACE_GOTO) {
+        if (vk == kVkEscape) {
+            MainLoop_close_help(self);
+        } else if (vk == 'G') {
+            self->help_nav.surface = HELP_SURFACE_TOPIC;
+        } else if (vk >= '0' && vk <= '9') {
+            const int at = vk - '0';
+            if (at < self->help_nav.goto_count)
+                help_macro_exec_text(
+                    self, self->help_nav.goto_items[at].macro);
+        }
+        return true;
+    }
     switch (vk) {
         case kVkEscape: MainLoop_close_help(self); break;
         case kVkUp: MainLoop_scroll_help(self, -1); break;
@@ -2761,6 +3622,38 @@ bool MainLoop_on_help_key(MainLoop *self, int vk) {
         case 'N': /* next search hit */
             help_nav_search_next(self);
             break;
+        case 'I': /* keyword index (btn_keyindex/DoIndex) */
+            self->help_nav.surface = HELP_SURFACE_INDEX;
+            break;
+        case 'G': /* Goto menu from config macros */
+            if (self->help_nav.goto_count > 0)
+                self->help_nav.surface = HELP_SURFACE_GOTO;
+            break;
+        case 'T': /* TOC / contents */
+            help_nav_push_history(self);
+            MainLoop_open_help_contents(self);
+            break;
+        case 0x70: /* F1: DoHelp accelerator */
+            help_macro_exec_text(self, "DoHelp()");
+            break;
+        case 'B': /* define bookmark */
+            help_macro_exec_text(self, "DefineBookmark()");
+            break;
+        case 'J': /* jump to bookmark */
+            if (self->help_nav.has_bookmark &&
+                self->help_nav.bookmark_topic <
+                    self->help_doc.topics.size &&
+                help_jump_to_topic(
+                    self,
+                    &self->help_doc.topics.data
+                        [self->help_nav.bookmark_topic],
+                    true))
+                self->help_view.scroll_line =
+                    self->help_nav.bookmark_scroll;
+            break;
+        case 'P': /* print topics status */
+            help_macro_exec_text(self, "DoPrint()");
+            break;
         default:
             /* Sweep 3: the help viewer owns the keyboard
              * while open (WinHelp is the focused window);
@@ -2769,6 +3662,9 @@ bool MainLoop_on_help_key(MainLoop *self, int vk) {
              * always exits, so this cannot trap. */
             break;
     }
+    if (self->help_view.topic &&
+        self->help_view.topic != topic_before)
+        help_apply_entry_macros(self);
     return true;
 }
 /* Session 24: resolve readable modal title/body.  User-data
@@ -2797,9 +3693,128 @@ bool MainLoop_on_help_click(MainLoop *self, int x, int y,
     ResolvedFont fallback = embedded_font();
     if (!font || !ResolvedFont_ok(font)) font = &fallback;
     const int line_h = (font->height > 0 ? font->height : 12) + 2;
-    if (y < 56 || x < 50) return true; /* viewer owns click */
+    const int text_top = help_text_top(self);
+    /* MediaView chrome row: tabs left, buttons right.  The
+     * boxes drawn in MainLoop_draw_help_ex use the same
+     * geometry (tab width from the same font metrics). */
+    if (help_has_chrome(self) && y >= HELP_CHROME_Y &&
+        y < HELP_CHROME_Y + HELP_CHROME_H) {
+        int tx = 50;
+        for (size_t i = 0; i < self->help_doc.tabs.size; ++i) {
+            const char *label =
+                sl_string_cstr(&self->help_doc.tabs.data[i].label);
+            const int w =
+                text_width(font, sl_string_view(label)) + 16;
+            if (x >= tx && x < tx + w) {
+                help_macro_exec_text(
+                    self, sl_string_cstr(
+                              &self->help_doc.tabs.data[i].macro));
+                return true;
+            }
+            tx += w + 4;
+        }
+        static const struct { const char *label; int w; }
+            buttons[4] = {{"Contents", 76}, {"Index", 56},
+                          {"Search", 64}, {"Back", 48}};
+        int bx = HELP_PAGE_X + HELP_PAGE_W - 4;
+        for (int i = 3; i >= 0; --i) {
+            bx -= buttons[i].w;
+            if (x >= bx && x < bx + buttons[i].w) {
+                switch (i) {
+                    case 0:
+                        help_nav_push_history(self);
+                        MainLoop_open_help_contents(self);
+                        break;
+                    case 1:
+                        self->help_nav.surface =
+                            HELP_SURFACE_INDEX;
+                        break;
+                    case 2:
+                        self->help_nav.surface =
+                            HELP_SURFACE_TOPIC;
+                        self->help_nav.searching = true;
+                        break;
+                    default:
+                        help_nav_go_back(self);
+                        help_apply_entry_macros(self);
+                        break;
+                }
+                return true;
+            }
+            bx -= 4;
+        }
+        return true;
+    }
+    if (self->help_nav.surface == HELP_SURFACE_GOTO) {
+        const int box_x = 380, box_y = HELP_CHROME_Y +
+                                       HELP_CHROME_H + 2;
+        if (x >= box_x && x < box_x + 210 && y >= box_y) {
+            const int at = (y - box_y) / line_h;
+            if (at >= 0 && at < self->help_nav.goto_count)
+                help_macro_exec_text(
+                    self, self->help_nav.goto_items[at].macro);
+        }
+        return true;
+    }
+    if (self->help_nav.surface == HELP_SURFACE_INDEX) {
+        if (y >= text_top + 4 + line_h && x >= 50) {
+            const size_t ordinal = self->help_nav.index_scroll +
+                (size_t)((y - text_top - 4 - line_h) / line_h);
+            const WinHelpKeyword *kw =
+                help_index_keyword_at(self, ordinal);
+            if (kw) {
+                self->help_nav.index_sel = ordinal;
+                if (kw->topic_refs.size > 0) {
+                    help_nav_push_history(self);
+                    if (winhelp_view_open_ref(
+                            &self->help_view, &self->help_doc,
+                            kw->topic_refs.data[0], 64)) {
+                        self->help_nav.surface =
+                            HELP_SURFACE_TOPIC;
+                        help_apply_entry_macros(self);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if (help_topic_is_toc(self)) {
+        /* TOC object: TTL/catalog entries as clickable lines
+         * (contents entry itself and empty titles skipped). */
+        if (y >= text_top && x >= 50) {
+            size_t want = (size_t)((y - text_top) / line_h);
+            for (size_t i = 1; i < self->help_doc.titles.size;
+                 ++i) {
+                if (self->help_doc.titles.data[i].title.size == 0)
+                    continue;
+                if (want == 0) {
+                    const WinHelpTopic *target =
+                        winhelp_document_title_topic(
+                            &self->help_doc, i);
+                    /* Interior offsets (Font Change) open the
+                     * containing topic scrolled to the record. */
+                    help_nav_push_history(self);
+                    if (winhelp_view_open_ref(
+                            &self->help_view, &self->help_doc,
+                            self->help_doc.titles.data[i].offset,
+                            64)) {
+                        self->help_nav.surface =
+                            HELP_SURFACE_TOPIC;
+                        help_apply_entry_macros(self);
+                    } else if (target) {
+                        help_jump_to_topic(self, target, false);
+                    }
+                    break;
+                }
+                --want;
+            }
+        }
+        return true;
+    }
+    const int body_top = help_body_top(self);
+    if (y < body_top || x < 50) return true; /* viewer owns click */
     const size_t line = self->help_view.scroll_line +
-                        (size_t)((y - 56) / line_h);
+                        (size_t)((y - body_top) / line_h);
     if (line >= winhelp_view_line_count(&self->help_view))
         return true;
     const char *text = winhelp_view_line(&self->help_view, line);
@@ -2820,11 +3835,7 @@ bool MainLoop_on_help_click(MainLoop *self, int x, int y,
             continue;
         const WinHelpTopic *target =
             winhelp_document_follow_hotspot(&self->help_doc, topic, i);
-        if (target) {
-            help_nav_push_history(self);
-            winhelp_view_open_topic(&self->help_view,
-                                    &self->help_doc, target, 64);
-        }
+        if (target) help_jump_to_topic(self, target, true);
         return true;
     }
     return true;
@@ -2853,6 +3864,37 @@ static bool modal_archive_text(DrawContext *ctx, int code,
     sl_string_assign_n(out, (const char *)payload.data, payload.size);
     modal_sanitize(out);
     return out->size > 0;
+}
+
+/* Session 30 item 1/2: WINGALF type-4 string-table entry by
+ * original ptr index (parsed[ptr-1]). */
+static bool modal_table_string(DrawContext *ctx, int table_id,
+                               int ptr_index, SlString *out) {
+    sl_string_clear(out);
+    if (!ctx || !ctx->archive || ptr_index < 1) return false;
+    SlConstByteSpan payload;
+    if (!WingalfArchive_find_payload(ctx->archive, table_id, 4,
+                                     NULL, &payload))
+        return false;
+    DumpStringTable table;
+    DumpStringTable_init(&table);
+    bool ok = false;
+    if (dump_string_table_parse(payload, &table)) {
+        const char *str =
+            dump_string_table_get(&table, (size_t)(ptr_index - 1));
+        if (str && str[0]) {
+            sl_string_assign(out, str);
+            modal_sanitize(out);
+            ok = out->size > 0;
+        }
+    }
+    DumpStringTable_free(&table);
+    return ok;
+}
+static void modal_append_part(SlString *body, const SlString *part) {
+    if (part->size == 0) return;
+    if (body->size > 0) sl_string_append(body, " ");
+    sl_string_append_n(body, part->data, part->size);
 }
 static void modal_split_title(SlString *title, SlString *body) {
     /* "QUIT:  Do you want..." -> title "QUIT", body rest. */
@@ -2954,12 +3996,72 @@ static void modal_resolve_text(MainLoop *self, DrawContext *ctx,
                     self->modal.code == 0x7d7
                         ? "Do you want to save your game before "
                           "quitting?"
+                    : self->modal.code == 0x7d9
+                        ? "Do you want to save your game before "
+                          "building a new world?"
                         : "Do you want to save your game before "
                           "starting a new one?");
             }
             break;
         case MainModal_General:
-            if (modal_archive_text(ctx, self->modal.code, body)) {
+            if (self->modal.pending ==
+                    MainModalPending_BuildInfo ||
+                self->modal.pending ==
+                    MainModalPending_BuildVerify ||
+                self->modal.pending ==
+                    MainModalPending_BuildWipeConfirm) {
+                /* _ShowMessage/_VerifyMessage text is
+                 * _gWorldStringPtrs[48] + [35+things] +
+                 * [49/50]; the wipe confirm is [1].  Fallback
+                 * wording is reconstructed, used only without
+                 * the user's data. */
+                SlString part;
+                sl_string_init(&part);
+                if (self->modal.pending ==
+                    MainModalPending_BuildWipeConfirm) {
+                    if (!modal_table_string(ctx, 1009, 1, body))
+                        sl_string_assign(
+                            body,
+                            "Building a whole new world will "
+                            "wipe out the current population. "
+                            "Continue?");
+                } else {
+                    const int things = self->modal.code;
+                    if (modal_table_string(ctx, 1009, 48, &part))
+                        modal_append_part(body, &part);
+                    if (modal_table_string(ctx, 1009, 35 + things,
+                                           &part))
+                        modal_append_part(body, &part);
+                    if (modal_table_string(
+                            ctx, 1009,
+                            self->modal.pending ==
+                                    MainModalPending_BuildVerify
+                                ? 50
+                                : 49,
+                            &part))
+                        modal_append_part(body, &part);
+                    if (body->size == 0)
+                        sl_string_assign(
+                            body,
+                            self->modal.pending ==
+                                    MainModalPending_BuildVerify
+                                ? "Changing the world size will "
+                                  "rebuild everything and wipe "
+                                  "out the current population. "
+                                  "Continue?"
+                                : "The selected parts of the "
+                                  "world will be rebuilt.");
+                }
+                sl_string_free(&part);
+            } else if (self->modal.text_table > 0 &&
+                       modal_table_string(ctx,
+                                          self->modal.text_table,
+                                          self->modal.text_ptr,
+                                          body)) {
+                /* _ShowGeneralDialog text from the user's
+                 * string table (session 30 item 2). */
+            } else if (modal_archive_text(ctx, self->modal.code,
+                                          body)) {
                 modal_split_title(title, body);
             } else if (self->modal.pending ==
                            MainModalPending_SpeciesLabPictureApply ||
@@ -3073,19 +4175,34 @@ bool MainLoop_load_help(MainLoop *self, SlConstByteSpan hlp_bytes) {
     self->help_doc = doc;
     self->help_loaded = true;
     memset(&self->help_nav, 0, sizeof self->help_nav);
+    self->help_nav.active_tab = -1;
+    /* Config macros run at title open (menus/buttons/tabs
+     * declarations, splash IfThen/SaveMark on the MVB). */
+    for (size_t i = 0; i < self->help_doc.config_macros.size; ++i)
+        help_macro_exec_text(
+            self,
+            sl_string_cstr(&self->help_doc.config_macros.data[i]));
     return true;
 }
 bool MainLoop_open_help_contents(MainLoop *self) {
-    return self->help_loaded &&
-           winhelp_view_open_contents(&self->help_view,
-                                      &self->help_doc, 64);
+    if (!self->help_loaded ||
+        !winhelp_view_open_contents(&self->help_view,
+                                    &self->help_doc, 64))
+        return false;
+    self->help_nav.surface = HELP_SURFACE_TOPIC;
+    help_apply_entry_macros(self);
+    return true;
 }
 bool MainLoop_open_help_context(MainLoop *self,
                                 uint32_t context_id) {
-    return self->help_loaded &&
-           winhelp_view_open_context_id(&self->help_view,
-                                        &self->help_doc,
-                                        context_id, 64);
+    if (!self->help_loaded ||
+        !winhelp_view_open_context_id(&self->help_view,
+                                      &self->help_doc,
+                                      context_id, 64))
+        return false;
+    self->help_nav.surface = HELP_SURFACE_TOPIC;
+    help_apply_entry_macros(self);
+    return true;
 }
 void MainLoop_scroll_help(MainLoop *self, int delta_lines) {
     winhelp_view_scroll(&self->help_view, delta_lines, 26);
@@ -3093,6 +4210,7 @@ void MainLoop_scroll_help(MainLoop *self, int delta_lines) {
 void MainLoop_close_help(MainLoop *self) {
     winhelp_view_close(&self->help_view);
     self->help_nav.searching = false;
+    self->help_nav.surface = HELP_SURFACE_TOPIC;
 }
 bool MainLoop_help_open(const MainLoop *self) {
     return self->help_view.topic != NULL;
@@ -3123,12 +4241,157 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
                           30 + (18 - font_h) / 2, sl_string_view(title),
                           &font, 15, sl_optional_u8_some(1));
     }
+    /* Session 30 item 3 MediaView chrome row: init tabs
+     * (active from SetTab) + Contents/Index/Search/Back
+     * buttons (btn_keyindex/btn_ftsearch bindings).  Same
+     * geometry as MainLoop_on_help_click. */
+    if (help_has_chrome(self)) {
+        Framebuffer_fill_rect(fb, HELP_PAGE_X, HELP_CHROME_Y,
+                              HELP_PAGE_W, HELP_CHROME_H, 7);
+        int tx = 50;
+        for (size_t i = 0; i < self->help_doc.tabs.size; ++i) {
+            const char *label =
+                sl_string_cstr(&self->help_doc.tabs.data[i].label);
+            const int w =
+                text_width(&font, sl_string_view(label)) + 16;
+            const bool active =
+                (int)i == self->help_nav.active_tab;
+            Framebuffer_fill_rect(fb, tx, HELP_CHROME_Y, w,
+                                  HELP_CHROME_H,
+                                  active ? 15 : 7);
+            draw_text_clipped(
+                fb, RectI_make(tx, HELP_CHROME_Y, tx + w,
+                               HELP_CHROME_Y + HELP_CHROME_H - 1),
+                tx + 8,
+                HELP_CHROME_Y + (HELP_CHROME_H - font_h) / 2,
+                sl_string_view(label), &font, active ? 4 : 0,
+                sl_optional_u8_some(active ? 15 : 7));
+            tx += w + 4;
+        }
+        static const struct { const char *label; int w; }
+            buttons[4] = {{"Contents", 76}, {"Index", 56},
+                          {"Search", 64}, {"Back", 48}};
+        int bx = HELP_PAGE_X + HELP_PAGE_W - 4;
+        for (int i = 3; i >= 0; --i) {
+            bx -= buttons[i].w;
+            Framebuffer_fill_rect(fb, bx, HELP_CHROME_Y,
+                                  buttons[i].w, HELP_CHROME_H, 7);
+            draw_text_clipped(
+                fb, RectI_make(bx, HELP_CHROME_Y,
+                               bx + buttons[i].w,
+                               HELP_CHROME_Y + HELP_CHROME_H - 1),
+                bx + 6,
+                HELP_CHROME_Y + (HELP_CHROME_H - font_h) / 2,
+                sl_string_view(buttons[i].label), &font, 0,
+                sl_optional_u8_some(7));
+            bx -= 4;
+        }
+    }
+    const int text_top = help_text_top(self);
+    const int body_top = help_body_top(self);
+    /* BLOCK heading banner (init [BlockStyle1]: red block,
+     * black text) and first LINE rule of the topic. */
+    {
+        const WinHelpTopic *t = self->help_view.topic;
+        for (size_t i = 0; t && i < t->pictures.size; ++i) {
+            const WinHelpPicture *pic = &t->pictures.data[i];
+            if (pic->object_kind == WINHELP_OBJECT_BLOCK) {
+                Framebuffer_fill_rect(fb, 50, text_top, 500, 20,
+                                      1);
+                draw_text_clipped(
+                    fb, RectI_make(50, text_top, 550,
+                                   text_top + 19),
+                    58, text_top + (20 - font_h) / 2,
+                    sl_string_view(
+                        sl_string_cstr(&pic->block_text)),
+                    &font, 15, sl_optional_u8_some(1));
+                break;
+            }
+        }
+        for (size_t i = 0; t && i < t->pictures.size; ++i) {
+            const WinHelpPicture *pic = &t->pictures.data[i];
+            if (pic->object_kind == WINHELP_OBJECT_LINE) {
+                const int thick = pic->line_thickness > 0 &&
+                                          pic->line_thickness < 8
+                                      ? pic->line_thickness
+                                      : 2;
+                const int w = pic->line_percent > 0 &&
+                                      pic->line_percent <= 100
+                                  ? 500 * pic->line_percent / 100
+                                  : 500;
+                /* Game palette: 1 red, 2 green, 4 blue. */
+                const uint8_t color =
+                    pic->line_rgb[0] > 128 ? 1
+                    : pic->line_rgb[1] > 128 ? 2
+                    : pic->line_rgb[2] > 128 ? 4
+                    : (pic->line_rgb[0] || pic->line_rgb[1] ||
+                       pic->line_rgb[2]) ? 8 : 0;
+                Framebuffer_fill_rect(fb, 50, body_top - 4, w,
+                                      thick, color);
+                break;
+            }
+        }
+    }
+    const bool toc_surface = help_topic_is_toc(self) &&
+        self->help_nav.surface == HELP_SURFACE_TOPIC;
+    const bool index_surface =
+        self->help_nav.surface == HELP_SURFACE_INDEX;
+    if (toc_surface) {
+        size_t row = 0;
+        for (size_t i = 1; i < self->help_doc.titles.size; ++i) {
+            const WinHelpTitleEntry *te =
+                &self->help_doc.titles.data[i];
+            if (te->title.size == 0) continue;
+            const int y = text_top + (int)row * line_h;
+            if (y + line_h > 424) break;
+            draw_text_clipped(
+                fb, RectI_make(44, y, 596, y + line_h - 1), 50, y,
+                sl_string_view(sl_string_cstr(&te->title)), &font,
+                1, sl_optional_u8_some(15));
+            Framebuffer_fill_rect(
+                fb, 50, y + line_h - 2,
+                text_width(&font,
+                           sl_string_view(
+                               sl_string_cstr(&te->title))),
+                1, 2);
+            ++row;
+        }
+    } else if (index_surface) {
+        char header[96];
+        snprintf(header, sizeof header, "Index: %s  (0-4 list, "
+                 "Enter jump, I back)",
+                 winhelp_document_keyword_list_name(
+                     &self->help_doc, self->help_nav.index_set));
+        draw_text_clipped(
+            fb, RectI_make(44, text_top, 596, text_top + line_h - 1),
+            50, text_top, sl_string_view(header), &font, 1,
+            sl_optional_u8_some(15));
+        for (size_t row = 0; row < 20; ++row) {
+            const size_t ordinal =
+                self->help_nav.index_scroll + row;
+            const WinHelpKeyword *kw =
+                help_index_keyword_at(self, ordinal);
+            if (!kw) break;
+            const int y = text_top + 4 + (int)(row + 1) * line_h;
+            if (y + line_h > 424) break;
+            const bool selected =
+                ordinal == self->help_nav.index_sel;
+            if (selected)
+                Framebuffer_fill_rect(fb, 46, y, 540, line_h, 1);
+            draw_text_clipped(
+                fb, RectI_make(44, y, 596, y + line_h - 1), 50, y,
+                sl_string_view(sl_string_cstr(&kw->keyword)),
+                &font, selected ? 15 : 0,
+                sl_optional_u8_some(selected ? 1 : 15));
+        }
+    }
     const bool has_picture = self->help_view.topic &&
-                             self->help_view.topic->pictures.size > 0;
+                             self->help_view.topic->pictures.size > 0 &&
+                             !toc_surface && !index_surface;
     const int text_bottom = has_picture ? 284 : 424;
     const size_t total = winhelp_view_line_count(&self->help_view);
-    for (size_t i = 0;; ++i) {
-        const int y = 56 + (int)i * line_h;
+    for (size_t i = 0; !toc_surface && !index_surface; ++i) {
+        const int y = body_top + (int)i * line_h;
         if (y + line_h > text_bottom) break;
         const size_t line = self->help_view.scroll_line + i;
         if (line >= total) break;
@@ -3144,8 +4407,9 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
         for (size_t i = 0; t && i < t->hotspots.size; ++i) {
             const WinHelpHotspot *h = &t->hotspots.data[i];
             if (!h->underlined) continue;
-            for (size_t v = 0;; ++v) {
-                const int y = 56 + (int)v * line_h;
+            for (size_t v = 0; !toc_surface && !index_surface;
+                 ++v) {
+                const int y = body_top + (int)v * line_h;
                 if (y + line_h > text_bottom) break;
                 const size_t line = self->help_view.scroll_line + v;
                 if (line >= total) break;
@@ -3174,15 +4438,36 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
         }
     }
     {
-        char footer[128];
+        char footer[192];
         if (self->help_nav.searching)
             snprintf(footer, sizeof footer,
                      "Search: %s_  Enter: find  Esc: cancel",
                      self->help_nav.query);
+        else if (self->help_nav.status[0])
+            snprintf(footer, sizeof footer, "%s  |  %s",
+                     self->help_nav.footer, self->help_nav.status);
+        else if (help_has_chrome(self))
+            snprintf(footer, sizeof footer,
+                     "%s  |  Esc close  I index  G goto  "
+                     "B bookmark  / search",
+                     self->help_nav.footer);
         else
             snprintf(footer, sizeof footer,
                      "Esc close  Arrows scroll/browse  Back  "
                      "C contents  / search");
+        /* Session 30 item 5: the footer hint overflowed
+         * the page at Gaia metrics and clipped mid-word.
+         * Drop the topic-title prefix, then the goto/
+         * bookmark hints, until it fits the page width. */
+        if (text_width(&font, sl_string_view(footer)) > 540 &&
+            help_has_chrome(self) && !self->help_nav.searching &&
+            !self->help_nav.status[0])
+            snprintf(footer, sizeof footer,
+                     "Esc close  I index  G goto  B bookmark  "
+                     "/ search");
+        if (text_width(&font, sl_string_view(footer)) > 540)
+            snprintf(footer, sizeof footer,
+                     "Esc close  I index  / search");
         draw_text_clipped(fb, RectI_make(44, 430, 596, 449), 50,
                           432, sl_string_view(footer), &font, 0,
                           sl_optional_u8_some(15));
@@ -3195,8 +4480,25 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
      * entry to the nearest framebuffer palette colour.
      * Inline placement in the text flow is not modelled
      * (reconstructed chrome). */
+    if (self->help_nav.surface == HELP_SURFACE_GOTO) {
+        const int box_x = 380;
+        const int box_y = HELP_CHROME_Y + HELP_CHROME_H + 2;
+        const int box_h = self->help_nav.goto_count * line_h + 4;
+        Framebuffer_fill_rect(fb, box_x, box_y, 210, box_h, 15);
+        Framebuffer_fill_rect(fb, box_x, box_y, 210, 1, 0);
+        for (int i = 0; i < self->help_nav.goto_count; ++i) {
+            const int y = box_y + i * line_h;
+            draw_text_clipped(
+                fb, RectI_make(box_x, y, box_x + 210,
+                               y + line_h - 1),
+                box_x + 8, y,
+                sl_string_view(self->help_nav.goto_items[i].label),
+                &font, 0, sl_optional_u8_some(15));
+        }
+    }
     const WinHelpTopic *topic = self->help_view.topic;
-    if (topic && topic->pictures.size > 0 && self->help_loaded) {
+    if (topic && topic->pictures.size > 0 && self->help_loaded &&
+        !toc_surface && !index_surface) {
         WinHelpBitmap bmp;
         WinHelpBitmap_init(&bmp);
         bool decoded = false;
@@ -3465,8 +4767,10 @@ static bool main_loop_dialog_close(MainLoop *self, int lo, int hi,
     if (in_range && self->tutor.state.menu_installed) {
         /* Confirm first; panel closes on dismiss either way
          * (pending handler), bagging only on Yes. */
-        return MainLoop_show_general_dialog(
-            self, 0x3f0, MainModalPending_BagTutorial);
+        /* _gMiscStringPtrs ptr85 (session 30 item 2). */
+        return MainLoop_show_general_dialog_text(
+            self, 1008, 85, 0x3f0,
+            MainModalPending_BagTutorial);
     }
     MainLoop_close_panel(self);
     return true;
@@ -3817,6 +5121,104 @@ static bool main_loop_value_popup_open(MainLoop *self,
     ++self->panel.value_popup_opens;
     return true;
 }
+
+/* --- Session 30 item 1: Build World OK sequence -----------------
+ * _ShowWorldDesignDLOG 5:0x0f40, decompiled + disassembly
+ * checked.  Make It So (0x212): tutor-bag confirm when the
+ * tutor message is in 0x4f3..0x4fa; then _CheckSaveGame
+ * (type-10 0x7d9) when no tutor message (the original also
+ * skips it when the unmodelled startup flag DGROUP 0xbb82
+ * is 1); then the tail confirms with gauges/size still
+ * unwritten:
+ *   - partial things 1..4 (or population 0, or tutor active):
+ *     same size -> _ShowMessage info (style 0x40, OK only),
+ *     size change -> _VerifyMessage Yes/No (style 0x24);
+ *     No cancels the whole build, Yes converts things to 5.
+ *     Text: _gWorldStringPtrs[48] + [35+things] + [49 info /
+ *     50 verify], gMessagesOn forced on for the message.
+ *   - things 5 with population and no tutor:
+ *     _ShowGeneralDialog(_gWorldStringPtrs[1], 0x3f0) wipe
+ *     confirm; No cancels.
+ *   - invalid things: no message, build proceeds (no wipe).
+ * Only then are gauges read to fields, gWorldSize set, the
+ * population wiped (things 5, inside World_build_world) and
+ * _BuildAWorld run (dialog_action 3 hook). */
+static void main_loop_build_do(MainLoop *self) {
+    MainPanelState *p = &self->panel;
+    int16_t *fields[9] = {
+        &self->sim->gTempPct, &self->sim->gRegionalPct,
+        &self->sim->gHumidPct, &self->sim->gWaterPct,
+        &self->sim->gMountainsPct, &self->sim->gToxinsPct,
+        &self->sim->gMutagensPct, &self->sim->gFoodPct,
+        &self->sim->gWallsPct};
+    for (int i = 0; i < 9; ++i)
+        if (p->build_gauges[i] >= 0)
+            *fields[i] = (int16_t)p->build_gauges[i];
+    if (p->world_size_code != self->sim->gWorldSize &&
+        self->sim->gThingsToCreate != 5)
+        self->sim->gThingsToCreate = 5;
+    self->sim->gWorldSize = (int16_t)p->world_size_code;
+    MainLoop_tutor_response(self, 0x4fb, 0x96);
+    main_loop_dialog_action(self, 3, p->world_size_code,
+                            (int)p->world_options);
+    MainLoop_close_panel(self);
+}
+static void main_loop_build_cancel(MainLoop *self) {
+    MainPanelState *p = &self->panel;
+    for (int i = 0; i < 9; ++i) p->build_gauges[i] = -1;
+    p->world_size_code = self->sim->gWorldSize;
+    MainLoop_close_panel(self);
+}
+static void main_loop_build_confirm_stage(MainLoop *self) {
+    const int things = self->sim->gThingsToCreate;
+    const bool partial_branch =
+        self->sim->gWorldPopulation == 0 || things != 5 ||
+        self->tutor.state.curr_msg != 0;
+    if (!partial_branch) {
+        MainLoop_show_general_dialog(
+            self, 0x3f0, MainModalPending_BuildWipeConfirm);
+        return;
+    }
+    if (things < 1 || things > 4) {
+        main_loop_build_do(self);
+        return;
+    }
+    const bool size_changed =
+        self->panel.world_size_code != self->sim->gWorldSize;
+    /* _VerifyMessage/_ShowMessage gate on !iconic &&
+     * (gMessagesOn || win 0x1500 active); the dialog forces
+     * gMessagesOn on, so only iconic suppresses, and a
+     * suppressed verify returns Yes. */
+    if (self->modal.iconic) {
+        if (size_changed) self->sim->gThingsToCreate = 5;
+        main_loop_build_do(self);
+        return;
+    }
+    main_loop_modal_present(
+        self, MainModal_General, things, -1, -1,
+        size_changed ? 0x24 : 0x40,
+        size_changed ? MainModalPending_BuildVerify
+                     : MainModalPending_BuildInfo);
+}
+static void main_loop_build_save_stage(MainLoop *self) {
+    if (self->tutor.state.curr_msg != 0) {
+        main_loop_build_confirm_stage(self);
+        return;
+    }
+    main_loop_modal_present(self, MainModal_SavePrompt, 0x7d9,
+                            -1, -1, 0x23,
+                            MainModalPending_BuildSavePrompt);
+}
+static bool main_loop_build_tutor_bag_gate(MainLoop *self,
+                                           bool cancel) {
+    const int msg = self->tutor.state.curr_msg;
+    if (msg < 0x4f3 || msg > 0x4fa) return false;
+    MainLoop_show_general_dialog_text(
+        self, 1008, 85, 0x3f0,
+        cancel ? MainModalPending_BuildBagTutorialCancel
+               : MainModalPending_BuildBagTutorial);
+    return true;
+}
 static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                                    const UiEvent *ev) {
     const int id = ev->object_id;
@@ -3940,39 +5342,20 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                 case 0x20e: p->world_size_code = 1; return true;
                 case 0x20f: p->world_size_code = 4; return true;
                 case 0x210: p->world_size_code = 0x10; return true;
-                case 0x211: /* Never Mind: discard pending */
-                    for (int i = 0; i < 9; ++i)
-                        p->build_gauges[i] = -1;
-                    p->world_size_code = self->sim->gWorldSize;
-                    return main_loop_dialog_close(self, 0x4f3,
-                                                  0x4fa, -1, -1);
-                case 0x212: { /* Make It So: write gauges to fields */
-                    int16_t *fields[9] = {
-                        &self->sim->gTempPct, &self->sim->gRegionalPct,
-                        &self->sim->gHumidPct, &self->sim->gWaterPct,
-                        &self->sim->gMountainsPct, &self->sim->gToxinsPct,
-                        &self->sim->gMutagensPct, &self->sim->gFoodPct,
-                        &self->sim->gWallsPct};
-                    for (int i = 0; i < 9; ++i)
-                        if (p->build_gauges[i] >= 0)
-                            *fields[i] = (int16_t)p->build_gauges[i];
-                    /* _ShowWorldDesignDLOG: a size change with
-                     * gThingsToCreate 1..4 converts to 5 (all)
-                     * after a confirm dialog; the confirm UI is
-                     * not in the port, so the conversion is
-                     * applied directly (session 29 item 4). */
-                    if (p->world_size_code !=
-                            self->sim->gWorldSize &&
-                        self->sim->gThingsToCreate != 5)
-                        self->sim->gThingsToCreate = 5;
-                    self->sim->gWorldSize = (int16_t)p->world_size_code;
-                    MainLoop_tutor_response(self, 0x4fb, 0x96);
-                    main_loop_dialog_action(self, 3,
-                                            p->world_size_code,
-                                            (int)p->world_options);
-                    return main_loop_dialog_close(self, 0x4f3,
-                                                  0x4fa, -1, -1);
-                }
+                case 0x211: /* Never Mind: discard pending;
+                             * tutor-bag confirm first, No
+                             * stays in the dialog. */
+                    if (main_loop_build_tutor_bag_gate(self, true))
+                        return true;
+                    main_loop_build_cancel(self);
+                    return true;
+                case 0x212: /* Make It So: confirm sequence
+                             * (bag/save/info/verify/wipe),
+                             * then gauges+size+build. */
+                    if (main_loop_build_tutor_bag_gate(self, false))
+                        return true;
+                    main_loop_build_save_stage(self);
+                    return true;
                 case 0x225: main_loop_help_text(self, 2000); return true;
                 default:
                     if (id >= 0x21c && id <= 0x224) {
@@ -4006,6 +5389,47 @@ static bool main_loop_dialog_click(MainLoop *self, MainPanel panel,
                     }
                     if (id == 0x227) { main_loop_help_text(self, 0x469); return true; }
                     if (id == 0x228) { main_loop_help_text(self, 0x46e); return true; }
+                    return false;
+            }
+        case MainPanel_WorldOptions:
+            /* _DoWorldBuildingOptionDLOG 5:0xbfaa (disassembly
+             * checked): pending locals only until Make It So.
+             * 0x2002 toggles gShowWorldSteps (0 -> -1, nonzero
+             * -> 0); 0x2003 toggles gMakeLakes (1 -> 0, else
+             * 1) and falls through into things = 5 (verified
+             * in the raw disassembly at 5:0xc150..0xc1a0, an
+             * original quirk, preserved); 0x2004..0x2008 set
+             * things 1..5; 0x2009/fa0d commit, 0x200a/fa1b
+             * discard.  Session 29's note had 0x2009/0x200a
+             * swapped; the commit path writes the locals. */
+            switch (id) {
+                case 0x2002:
+                    p->opt_show_steps =
+                        p->opt_show_steps == 0 ? -1 : 0;
+                    return true;
+                case 0x2003:
+                    p->opt_make_lakes =
+                        p->opt_make_lakes == 1 ? 0 : 1;
+                    p->opt_things = 5; /* fallthrough quirk */
+                    return true;
+                case 0x2004: case 0x2005: case 0x2006:
+                case 0x2007: case 0x2008:
+                    p->opt_things = id - 0x2003;
+                    return true;
+                case 0x2009: case 0xfa0d: /* Make It So */
+                    self->sim->gShowWorldSteps =
+                        (int16_t)p->opt_show_steps;
+                    self->sim->gMakeLakes =
+                        (int16_t)p->opt_make_lakes;
+                    self->sim->gThingsToCreate =
+                        (int16_t)p->opt_things;
+                    ++p->dialog_actions;
+                    MainLoop_close_panel(self);
+                    return true;
+                case 0x200a: case 0xfa1b: /* Never Mind */
+                    MainLoop_close_panel(self);
+                    return true;
+                default:
                     return false;
             }
         case MainPanel_Physics: {
@@ -4638,8 +6062,10 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                     sel >= 0 && sel < 32 &&
                     self->panel.bio.species_present[sel];
                 if (ev->object_id == 0xc0a && !valid) {
-                    changed = MainLoop_show_general_dialog(
-                        self, 0x3ec, MainModalPending_None);
+                    changed = MainLoop_show_general_dialog_text(
+                        self, 1007,
+                        self->panel.bio.plant_mode ? 9 : 8, 0x3ec,
+                        MainModalPending_None);
                 } else if (count >= 32) {
                     changed = MainLoop_show_general_dialog(
                         self, 0x3ec, MainModalPending_None);
@@ -4703,12 +6129,20 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 if ((action == MainBioLab_SaveOne ||
                      action == MainBioLab_DeleteOne) &&
                     !valid) {
-                    changed = MainLoop_show_general_dialog(
-                        self, 0x3ec, MainModalPending_None);
+                    changed =
+                        action == MainBioLab_SaveOne
+                            ? MainLoop_show_general_dialog_text(
+                                  self, 1008, 16, 0x3ec,
+                                  MainModalPending_None)
+                            : MainLoop_show_general_dialog(
+                                  self, 0x3ec,
+                                  MainModalPending_None);
                 } else if (action == MainBioLab_SaveSet &&
                            count == 0) {
-                    changed = MainLoop_show_general_dialog(
-                        self, 0x3ec, MainModalPending_None);
+                    changed = MainLoop_show_general_dialog_text(
+                        self, 1007,
+                        self->panel.bio.plant_mode ? 36 : 35,
+                        0x3ec, MainModalPending_None);
                 } else if (!self->panel.lab_hooks.biolab_action) {
                     ++self->panel.biolab_ignored_clicks;
                 } else if (self->sim->gMessagesOn != 0 &&
@@ -4716,8 +6150,13 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                             action == MainBioLab_DeleteAll ||
                             (action == MainBioLab_LoadSet &&
                              count > 0))) {
-                    changed = MainLoop_show_general_dialog(
-                        self, 0x3f0,
+                    changed = MainLoop_show_general_dialog_text(
+                        self, 1007,
+                        action == MainBioLab_DeleteOne ? 18
+                        : action == MainBioLab_DeleteAll
+                            ? 46
+                            : 40,
+                        0x3f0,
                         action == MainBioLab_DeleteOne
                             ? MainModalPending_BioLabDeleteOne
                         : action == MainBioLab_DeleteAll
@@ -4775,8 +6214,9 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                     changed = MainLoop_open_panel(
                         self, MainPanel_SpeciesLab);
                 else
-                    changed = MainLoop_show_general_dialog(
-                        self, 0x3ec, MainModalPending_None);
+                    changed = MainLoop_show_general_dialog_text(
+                        self, 1008, 16, 0x3ec,
+                        MainModalPending_None);
             }
             break;
         case MainPanel_SpeciesLab: {
@@ -4820,8 +6260,8 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                  * was dirty).  Tutor producer 0x4ea runs at
                  * 8:0x2e4e after the apply/decline path. */
                 if (self->sim->gMessagesOn != 0) {
-                    changed = MainLoop_show_general_dialog(
-                        self, 0x3f0,
+                    changed = MainLoop_show_general_dialog_text(
+                        self, 1007, 32, 0x3f0,
                         MainModalPending_SpeciesLabPictureApply);
                     if (changed)
                         action = PanelAction_PictureApplied;
@@ -5145,6 +6585,7 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
         }
         case MainPanel_Populate:
         case MainPanel_WorldDesign:
+        case MainPanel_WorldOptions:
         case MainPanel_Physics:
         case MainPanel_AnimalGenome:
         case MainPanel_PlantGenome:
@@ -5205,8 +6646,7 @@ static void main_loop_on_menu_event(MainLoop *self, const MenuEvent *ev) {
             if (ev->do_command_id >= 0) {
                 MainLoop_do_command(self, ev->do_command_id);
             } else {
-                /* -1: no _DoCommand route; -2: world-building
-                 * dialog (unlifted). */
+                /* -1: no _DoCommand route. */
                 ++self->stats.do_commands_unrouted;
                 if (self->hooks.do_command_unrouted.fn)
                     self->hooks.do_command_unrouted.fn(

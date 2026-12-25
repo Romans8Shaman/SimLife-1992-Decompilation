@@ -130,8 +130,9 @@ static UiObject *input_find_object_preferred(GameInputHandler *self,
     }
     for (size_t i = self->objects.size; i > 0; --i) {
         UiObject *o = &self->objects.data[i - 1];
-        if (o->kind >= UiWindowKind_Edit &&
-            o->kind <= UiWindowKind_CensusHistory &&
+        if (((o->kind >= UiWindowKind_Edit &&
+              o->kind <= UiWindowKind_CensusHistory) ||
+             o->kind == UiWindowKind_WorldBuildingOptions) &&
             o->kind != UiWindowKind_Edit &&
             o->kind != UiWindowKind_Map &&
             o->kind != UiWindowKind_MapRibbon &&
@@ -657,7 +658,11 @@ static Win16_Long input_on_menu_command(GameInputHandler *self, int command) {
             break;
         default: {
             int id = menu_do_command_id(ev.menu_byte, ev.submenu);
-            if (ev.menu_byte == 0x24 && ev.submenu == 4) id = -2;
+            /* Session 30 item 1: World Building Options menu
+             * item routes to _DoCommand 0x8ab
+             * (_DoWorldBuildingOptionDLOG), not the old -2
+             * unrouted marker. */
+            if (ev.menu_byte == 0x24 && ev.submenu == 4) id = 0x8ab;
             if (id == -1) return 1; /* flush-events only */
             ev.action = MenuAction_DoCommand;
             ev.do_command_id = id;
