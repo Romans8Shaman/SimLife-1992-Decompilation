@@ -63,6 +63,52 @@ void default_palette(Palette *out) {
                               ? entries.data[i]
                               : rgb[(i - entries.size) % 16];
     }
+    /* Session 33 readable-map palette (port addition).  The
+     * original map uses indices 0..15 only and _InitPalette's
+     * EGA block is 16..31; entries 32..63 were padding cycling
+     * _rgb, used by nothing.  They now hold the muted,
+     * terrain-first colours of the readable map style
+     * (lifemap.h kReadable*): land/water/wall bases, artifact
+     * markers, and a desaturated variant of each species
+     * colour 0..15 at 48..63.  Classic style never emits
+     * these indices, so its output is unchanged. */
+    {
+        static const Rgb readable[32] = {
+            {134, 179, 100}, /* 32 land low (grass) */
+            {168, 175, 102}, /* 33 land dry */
+            {154, 138, 95},  /* 34 hill */
+            {141, 133, 120}, /* 35 rock */
+            {207, 200, 187}, /* 36 peak */
+            {58, 110, 165},  /* 37 water */
+            {44, 79, 124},   /* 38 water deep */
+            {111, 168, 200}, /* 39 water shallow */
+            {107, 98, 89},   /* 40 walls */
+            {176, 137, 104}, /* 41 house */
+            {227, 200, 120}, /* 42 food */
+            {155, 89, 182},  /* 43 toxins */
+            {212, 160, 23},  /* 44 mutagens */
+            {232, 224, 204}, /* 45 bones */
+            {226, 88, 34},   /* 46 fire */
+            {201, 79, 124},  /* 47 plague */
+            {40, 40, 40},    /* 48 species 0 black */
+            {165, 70, 60},   /* 49 species 1 maroon */
+            {70, 140, 80},   /* 50 species 2 green */
+            {170, 150, 70},  /* 51 species 3 olive */
+            {70, 90, 160},   /* 52 species 4 navy */
+            {150, 90, 150},  /* 53 species 5 purple */
+            {80, 150, 150},  /* 54 species 6 teal */
+            {150, 150, 150}, /* 55 species 7 grey */
+            {190, 190, 190}, /* 56 species 8 silver */
+            {215, 80, 70},   /* 57 species 9 red */
+            {90, 190, 90},   /* 58 species 10 bright green */
+            {225, 205, 90},  /* 59 species 11 yellow */
+            {90, 120, 215},  /* 60 species 12 blue */
+            {205, 110, 195}, /* 61 species 13 magenta */
+            {110, 200, 205}, /* 62 species 14 cyan */
+            {245, 245, 240}  /* 63 species 15 white */
+        };
+        memcpy(&out->entries[32], readable, sizeof readable);
+    }
     RgbVec_free(&entries);
 }
 

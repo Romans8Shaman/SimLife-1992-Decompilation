@@ -699,8 +699,8 @@ void encode_animal_member_record(
     MemberRecord *out) {
     const bool bug = emulate_windows_pollen_bug && !fathers_or_null &&
                      pollen_or_null;
-    const size_t size = 88 + (fathers_or_null ? 34 : 0) +
-                             (pollen_or_null ? 10 : 0);
+    const size_t size = (size_t)(88 + (fathers_or_null ? 34 : 0) +
+                                 (pollen_or_null ? 10 : 0));
     SlBytes raw;
     sl_bytes_init(&raw);
     bytes_assign_fill(&raw, size, 0);

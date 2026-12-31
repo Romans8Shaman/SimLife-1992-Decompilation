@@ -13,6 +13,7 @@
 #include "menu_ui.h"
 #include "render.h"
 #include "ui_draw.h"
+#include "ui_panels.h"
 
 static int checks = 0, failures = 0;
 #define CHECK(cond, ...) do { ++checks; if (!(cond)) { ++failures; \
@@ -73,6 +74,18 @@ static void test_palette_and_cell_bounds(void) {
           "land palette teal");
     CHECK(rgb[4].r == 0 && rgb[4].g == 0 && rgb[4].b == 128,
           "water palette navy");
+    /* Edit-viewport rectangle is red (oracle), palette index 9;
+     * index 12 is bright blue (2026-12-27 screenshot defect). */
+    CHECK(rgb[9].r == 255 && rgb[9].g == 0 && rgb[9].b == 0,
+          "viewport palette red");
+    Framebuffer vfb;
+    Framebuffer_init(&vfb, 200, 160, 8);
+    draw_edit_viewport_rect(&vfb, RectI_make(10, 10, 185, 153));
+    CHECK(count_color(&vfb, 0, 0, 199, 159, 9) > 1000,
+          "viewport rectangle drawn red");
+    CHECK(count_color(&vfb, 0, 0, 199, 159, 12) == 0,
+          "viewport rectangle not blue");
+    Framebuffer_free(&vfb);
     /* One zoom-8 cell paints exactly its 8x8 square. */
     uint8_t pixels[64 * 64];
     memset(pixels, 8, sizeof pixels);

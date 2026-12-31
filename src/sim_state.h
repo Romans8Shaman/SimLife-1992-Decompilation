@@ -158,6 +158,7 @@ typedef struct SimState {
     int16_t gMortAllDeathsUp;
     int16_t gMortAllDown;
     int16_t gMortAnimalDown;
+    int16_t gMortSelectedSpecies; /* session 43: was IO-only */
     int16_t gMountainsPct;
     int16_t gMusicOn;
     int16_t gMutagenEditOnBool;

@@ -128,6 +128,7 @@ uint8_t *tile_set_tile_bytes_mut(TileSet *self, int tile_id) {
 
 void tile_image_unpack(const uint8_t src[TILE_SET_TILE_BYTES],
                        TileImage *out) {
+    if (!src || !out) return;
     for (int i = 0; i < TILE_SET_TILE_BYTES; ++i) {
         out->pixels[2 * i] = (uint8_t)(src[i] >> 4);
         out->pixels[2 * i + 1] = (uint8_t)(src[i] & 0x0f);
@@ -135,6 +136,7 @@ void tile_image_unpack(const uint8_t src[TILE_SET_TILE_BYTES],
 }
 void tile_image_pack(const TileImage *image,
                      uint8_t dst[TILE_SET_TILE_BYTES]) {
+    if (!image || !dst) return;
     for (int i = 0; i < TILE_SET_TILE_BYTES; ++i) {
         dst[i] = (uint8_t)(((image->pixels[2 * i] & 0x0f) << 4) |
                            (image->pixels[2 * i + 1] & 0x0f));
@@ -242,7 +244,7 @@ void tile_icon_mono_to_color(const uint8_t mono[32],
     for (int i = 0; i < TILE_SET_TILE_BYTES; ++i) {
         const uint8_t bits = mono[i / 4];
         uint8_t b = 0;
-        if (bits & (0x80 >> (2 * (i % 4)))) b = (uint8_t)(b | 0xf0);
+        if (bits & (0x80 >> (2 * (i % 4)))) b = 0xf0;
         if (bits & (0x40 >> (2 * (i % 4)))) b = (uint8_t)(b | 0x0f);
         color[i] = b;
     }

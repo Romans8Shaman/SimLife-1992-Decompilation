@@ -169,6 +169,7 @@ typedef struct {
     SlString title;
     int width;  /* SIMINIT gMapPixelsH default */
     int height; /* SIMINIT gMapPixelsV default */
+    bool fullscreen; /* session 32: open borderless fullscreen */
 } PlatformWindowConfig;
 /* Former defaults: title "SimLife (native port)", 512x256. */
 void PlatformWindowConfig_init(PlatformWindowConfig *self);
@@ -208,6 +209,22 @@ typedef struct {
      * (NE RT_GROUP_ICON decode in the shim).  May be NULL. */
     bool (*set_window_icon)(Platform *self,
                             const uint8_t rgba[32 * 32 * 4]);
+    /* Session 32: borderless fullscreen toggle (F11 /
+     * Alt+Enter in main.c; remembered in player settings).
+     * Either may be NULL; dispatchers no-op / report false.
+     * Present letterbox + mouse mapping already follow the
+     * Resize events fullscreen entry/exit generate. */
+    bool (*set_fullscreen)(Platform *self, bool fullscreen);
+    bool (*is_fullscreen)(Platform *self);
+    /* Session 38: resize the windowed window to an exact
+     * client size (Settings window-scale row).  Backends clamp
+     * to the usable display like create_window does and
+     * report false in fullscreen (the caller defers the size
+     * until fullscreen is left) or with no window.  May be
+     * NULL; dispatcher reports false.  A Resize event follows
+     * through the normal path, so letterbox/mouse mapping and
+     * the remembered size stay in step. */
+    bool (*set_window_size)(Platform *self, int width, int height);
 } PlatformVTable;
 struct Platform {
     const PlatformVTable *vtable;
@@ -230,6 +247,11 @@ bool Platform_set_cursor_image(Platform *self, int hot_x, int hot_y,
 bool Platform_set_system_cursor(Platform *self, int which);
 bool Platform_set_window_icon(Platform *self,
                               const uint8_t rgba[32 * 32 * 4]);
+bool Platform_set_fullscreen(Platform *self, bool fullscreen);
+bool Platform_is_fullscreen(Platform *self);
+/* Exact windowed client size; see vtable note.  Sizes outside
+ * 320x240..7680x4320 are refused without touching the window. */
+bool Platform_set_window_size(Platform *self, int width, int height);
 
 /* Deterministic, display-free backend.  Time only moves when
  * advance_time() is called; timer firings become queued Timer events.
@@ -247,6 +269,7 @@ typedef struct {
     int cursor_system_; /* s28: -1 image, 0 arrow, 1 wait */
     uint64_t cursor_checksum_; /* s28: FNV over AND+XOR */
     uint64_t icon_checksum_;   /* s28 item4: FNV over RGBA */
+    bool fullscreen_;          /* s32: recorded toggle state */
 } HeadlessPlatform;
 void HeadlessPlatform_init(HeadlessPlatform *self);
 void HeadlessPlatform_free(HeadlessPlatform *self);
@@ -279,6 +302,7 @@ void HeadlessPlatform_cursor_state(const HeadlessPlatform *self,
                                    int *hot_y, uint64_t *checksum);
 const PlatformWindowConfig *HeadlessPlatform_config(
     const HeadlessPlatform *self);
+bool HeadlessPlatform_is_fullscreen(const HeadlessPlatform *self);
 
 typedef enum {
     PlatformBackend_Headless,

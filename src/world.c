@@ -1713,7 +1713,7 @@ static void owner_delete_species(void *ctx, bool is_animal, int16_t index) {
         if (orphan_slots > 0 && (size_t)index + 1 < protos->size) {
             uint8_t *successor = protos->data[index + 1].bytes;
             put_dword(successor, 0,
-                      (uint32_t)(le32(successor) + orphan_slots));
+                      (uint32_t)(le32(successor) + (uint32_t)orphan_slots));
         }
     }
     SL_VEC_ERASE(*protos, (size_t)index);
@@ -3965,7 +3965,7 @@ int World_populate_species(World *self, bool is_animal, int species,
             if (y >= rows) y = rows - 1;
             cell = y * cols + x;
         } else {
-            cell = (int)(SimRng_random(&self->rng) %
+            cell = (int)((uint32_t)SimRng_random(&self->rng) %
                          (uint32_t)World_num_cells(self));
         }
         const bool water = (lo[cell] & 0x40) != 0;
@@ -4359,10 +4359,10 @@ static void build_draw_ridge(BuildCtx *c, int32_t *x, int32_t *y,
             }
             if (axis) end_y = end; else end_x = end;
             if (++guard > 100000) { /* safety, unreachable */
-                int32_t end = axis ? end_y : end_x;
-                if (end < 11) end = 11;
-                if (end > bound - 11) end = bound - 11;
-                if (axis) end_y = end; else end_x = end;
+                int32_t clamped = axis ? end_y : end_x;
+                if (clamped < 11) clamped = 11;
+                if (clamped > bound - 11) clamped = bound - 11;
+                if (axis) end_y = clamped; else end_x = clamped;
                 break;
             }
         }
@@ -5018,7 +5018,7 @@ void World_build_world(World *self, int size_code) {
     self->loop_state.cols_p1 = self->cols + 1;
     self->loop_state.rows_m1 = self->rows - 1;
     self->loop_state.num_cells = World_num_cells(self);
-    self->loop_state.cols_exp = cols_exp;
+    self->loop_state.cols_exp = (uint8_t)cols_exp;
     s->gNumCells = World_num_cells(self);
     s->gRovingFoodSources = 0;
     s->gYearRainFactor = 0;
@@ -5930,17 +5930,17 @@ bool World_genepool_alleles(World *self, bool is_animal,
      * inner at zoo_proto_inner).  Multi-allele genes (season
      * bits, diet bits, pred/prey tags) can mark several. */
     {
-        const uint8_t *m = protos->data[index].bytes;
+        /* Session 41 correction: _DrawAlleleGraph receives
+         * proto+0x28 (the orgot genome base, caller
+         * 10:0xa5f0 di = proto+0x28) and reads head bytes at
+         * +0x22/+0x23/+0x24 from there; the port previously
+         * read them from the proto base (always zero). */
+        const uint8_t *m = protos->data[index].bytes + 0x28;
         const uint8_t *in =
             is_animal && self->zoo_proto_inner.size >=
                              (size_t)(index + 1) * 58
                 ? self->zoo_proto_inner.data + (size_t)index * 58
                 : NULL;
-        /* Proto member-genome bytes live at the same offsets
-         * the pool reads on members for the head genes; the
-         * proto head copy is at +0x44.. (build_proto).  The
-         * original passes the proto as param_1 and reads
-         * +0x22/+0x23/+0x24 directly, so do the same. */
         if (!is_animal) {
             switch (dgene_sel) {
                 case 1: present[(m[0x22] & 0xc0) >> 6] = true;
@@ -5965,8 +5965,7 @@ bool World_genepool_alleles(World *self, bool is_animal,
         } else if (in) {
             switch (dgene_sel) {
                 case 1: {
-                    const int g = get_gender_gene_val(
-                        (uint8_t *)in);
+                    const int g = get_gender_gene_val(in);
                     if (g >= 0 && g < 6) present[g] = true;
                     if (g == 0 || g == 1)
                         present[0] = present[1] = true;
@@ -6009,6 +6008,171 @@ bool World_genepool_alleles(World *self, bool is_animal,
                 default: break;
             }
         }
+    }
+    return true;
+}
+
+/* Session 41: prototypical gene byte for the 10:0xc0ac marker
+ * line.  head is proto+0x28 (member-head offsets), inner the
+ * animal proto inner (NULL for plants).  Byte sources match
+ * the daily continuous-pool bucketing; scaled forms are the
+ * marker helper's own (animal nibble genes +0xf, plant genes
+ * 1/2/3 shifted then +3/+0x1f, all in a byte).  False when
+ * sel is outside the original switch or inner is missing. */
+static bool genepool_marker_byte(bool is_animal, int sel,
+                                 const uint8_t *head,
+                                 const uint8_t *inner,
+                                 uint8_t *out) {
+    uint8_t v;
+    if (!is_animal) {
+        switch (sel) {
+            case 1:
+                v = (uint8_t)(head[0x23] << 2);
+                if (v != 0) v = (uint8_t)(v + 3);
+                break;
+            case 2:
+                v = (uint8_t)(head[0x24] << 5);
+                if (v != 0) v = (uint8_t)(v + 0x1f);
+                break;
+            case 3:
+                v = (uint8_t)((head[0x24] & 0xf8) << 2);
+                if (v != 0) v = (uint8_t)(v + 0x1f);
+                break;
+            case 4: v = head[0x1c]; break;
+            case 5: v = head[0x1d]; break;
+            case 6: v = head[0x1e]; break;
+            case 7: v = head[0x20]; break;
+            case 8: v = head[0x1f]; break;
+            case 9: v = head[0x21]; break;
+            default: return false;
+        }
+        *out = v;
+        return true;
+    }
+    if (!inner) return false;
+    switch (sel) {
+        case 1: v = head[0x1f]; break;
+        case 2: v = head[0x22]; break;
+        case 3: v = inner[0x2a]; break;
+        case 4: v = inner[0x1f]; break;
+        case 5: v = head[0x1c]; break;
+        case 6: v = inner[0x20]; break;
+        case 7: v = inner[0x23]; break;
+        case 8: v = head[0x1d]; break;
+        case 9: v = inner[0x21]; break;
+        case 10: v = inner[0x24]; break;
+        case 11: v = head[0x1e]; break;
+        case 12: v = inner[0x22]; break;
+        case 13: v = inner[0x25]; break;
+        case 14: v = head[0x21]; break;
+        case 15: v = inner[0x29]; break;
+        case 16: v = inner[0x27]; break;
+        case 17: v = inner[0x26]; break;
+        case 18: v = (uint8_t)(head[0x23] & 0xf0); goto nibble;
+        case 19: v = head[0x20]; break;
+        case 20: v = (uint8_t)(inner[0x1e] << 4); goto nibble;
+        case 21: v = (uint8_t)(inner[0x1e] & 0xf0); goto nibble;
+        case 22: v = inner[0x2c]; break;
+        case 23: v = (uint8_t)(head[0x24] & 0xf0); goto nibble;
+        default: return false;
+    }
+    *out = v;
+    return true;
+nibble:
+    if (v != 0) v = (uint8_t)(v + 0xf);
+    *out = v;
+    return true;
+}
+
+bool World_genepool_panel(World *self, bool is_animal,
+                          bool all_down, int species_num,
+                          const uint8_t sel[9], int dgene_sel,
+                          uint16_t bins[9][32], uint32_t *total,
+                          uint8_t marker[9], bool *marker_valid,
+                          uint32_t allele_counts[6],
+                          uint32_t *allele_total,
+                          bool allele_present[6]) {
+    if (bins) memset(bins, 0, 9 * 32 * sizeof bins[0][0]);
+    if (total) *total = 0;
+    if (marker) memset(marker, 0, 9);
+    if (marker_valid) *marker_valid = false;
+    if (allele_counts)
+        memset(allele_counts, 0, 6 * sizeof allele_counts[0]);
+    if (allele_total) *allele_total = 0;
+    if (allele_present)
+        memset(allele_present, 0, 6 * sizeof allele_present[0]);
+    if (!self || !sel || !bins || !total || !marker ||
+        !marker_valid || !allele_counts || !allele_total ||
+        !allele_present)
+        return false;
+    Proto1012Vec *protos =
+        is_animal ? &self->zoo_protos : &self->leaf_protos;
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    uint32_t discrete_sum = 0;
+    const size_t count = protos->size < 32 ? protos->size : 32;
+    for (size_t i = 0; i < count; ++i) {
+        if (!all_down && (int)i != species_num) continue;
+        uint8_t *proto = protos->data[i].bytes;
+        /* Recompute helper 10:0x98ac skips species whose
+         * proto+4 and proto+8 counters are equal. */
+        if (le32(proto + 4) == le32(proto + 8)) continue;
+        *total += le32(proto + 4) - le32(proto + 8);
+        for (int row = 0; row < 9; ++row) {
+            uint16_t pool[64];
+            daily_continue_gene_pool(&owner.io, proto,
+                                     is_animal ? 0 : 1,
+                                     (int16_t)sel[row], pool);
+            for (int b = 0; b < 32; ++b) {
+                const uint32_t v =
+                    (uint32_t)bins[row][b] + pool[b];
+                bins[row][b] =
+                    (uint16_t)(v > 0xffff ? 0xffff : v);
+            }
+        }
+        if (dgene_sel >= 1 &&
+            dgene_sel <= (is_animal ? 9 : 6)) {
+            uint16_t pool[64];
+            daily_discrete_gene_pool(&owner.io, proto,
+                                     is_animal ? 0 : 1,
+                                     (int16_t)dgene_sel, pool);
+            for (int b = 0; b < 64; ++b) discrete_sum += pool[b];
+            for (int b = 0; b < 6; ++b)
+                allele_counts[b] += pool[b];
+        }
+    }
+    DailyIoOwner_free(&owner);
+    /* _DrawAlleleGraph denominator: population total, except
+     * animal discrete genes 6/7 (pred/prey tags) use the
+     * pred/prey-bin sum. */
+    *allele_total =
+        is_animal && (dgene_sel == 6 || dgene_sel == 7)
+            ? discrete_sum
+            : *total;
+    if (!all_down && species_num >= 0 &&
+        (size_t)species_num < protos->size) {
+        const uint8_t *head =
+            protos->data[species_num].bytes + 0x28;
+        const uint8_t *inner =
+            is_animal && self->zoo_proto_inner.size >=
+                             (size_t)(species_num + 1) * 58
+                ? self->zoo_proto_inner.data +
+                      (size_t)species_num * 58
+                : NULL;
+        /* Out-of-switch sel leaves the marker byte 0 and the
+         * line is still drawn (10:0xc0ac default path). */
+        for (int row = 0; row < 9; ++row)
+            (void)genepool_marker_byte(is_animal, sel[row], head,
+                                       inner, &marker[row]);
+        *marker_valid = true;
+        /* Present alleles from the single shown proto. */
+        uint32_t counts[6], tot;
+        bool present[6];
+        if (World_genepool_alleles(self, is_animal,
+                                   (int16_t)species_num,
+                                   dgene_sel, counts, &tot,
+                                   present))
+            memcpy(allele_present, present, sizeof present);
     }
     return true;
 }

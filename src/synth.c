@@ -781,7 +781,7 @@ SynthResult synth_render_smf(const Smf *smf, const SynthOptions *options) {
                                     ((uint32_t)e->bytes.data[1] << 8) |
                                     e->bytes.data[2];
                     if (usec > 0) {
-                        TempoEntry entry;
+                        TempoEntry entry = {0};
                         entry.tick = e->tick;
                         entry.usec = usec;
                         entry.seq = tempos.size;
@@ -849,8 +849,8 @@ SynthResult synth_render_smf(const Smf *smf, const SynthOptions *options) {
     }
 
     total_frames = frame_add_sat(
-        duration_frames, (uint64_t)options->tail_ms *
-                             (uint64_t)options->sample_rate / 1000u);
+        duration_frames, (unsigned long long)options->tail_ms *
+                             (unsigned long long)options->sample_rate / 1000u);
     if (options->max_seconds > 0.0) {
         cap_frames = options->max_seconds > 1e12
                          ? SYNTH_FRAME_SAT
@@ -1090,7 +1090,7 @@ SynthResult synth_render_smf(const Smf *smf, const SynthOptions *options) {
                                         synth_note_frequency_millihz(
                                             d1) *
                                     4294967296ull /
-                                    ((uint64_t)options->sample_rate *
+                                    ((unsigned long long)options->sample_rate *
                                      1000ull));
                                 if (family == SynthFamily_Percussion) {
                                     /* Drum tone pitch: kick/tom/snare
@@ -1166,7 +1166,14 @@ SynthResult synth_render_smf(const Smf *smf, const SynthOptions *options) {
                                         1ull << (ch->program - 64);
                                 break;
                             }
-                            /* velocity 0 = note off, fall through */
+                            /* velocity 0 = note off, fall through.
+                             * Session 47: kept as a comment --
+                             * [[fallthrough]] is C23, this tree
+                             * is C17/-Wpedantic and MSVC is not
+                             * available here to verify its
+                             * spelling; gcc recognises this form,
+                             * clang -Wimplicit-fallthrough does
+                             * not (accepted, documented). */
                             /* fallthrough */
                         case MidiEventKind_NoteOff: {
                             Voice *oldest = NULL;
@@ -1225,7 +1232,7 @@ SynthResult synth_render_smf(const Smf *smf, const SynthOptions *options) {
                               (32768 * 127));
                     ch->lfo_phase += (uint32_t)(
                         5ull * 4294967296ull /
-                        (uint64_t)options->sample_rate);
+                        (unsigned long long)options->sample_rate);
                 }
             }
 
@@ -1314,14 +1321,14 @@ SynthResult synth_render_smf(const Smf *smf, const SynthOptions *options) {
                     ProgParams pp = program_params(v->program,
                                                    v->family);
                     uint64_t age = frame - v->start_frame;
-                    uint64_t delay = (uint64_t)options->sample_rate *
+                    uint64_t delay = (unsigned long long)options->sample_rate *
                                      3 / 10;
                     if (pp.vib > 0 && age > delay &&
                         v->family != SynthFamily_Percussion) {
                         uint64_t ramp = age - delay;
                         int depth = pp.vib;
                         int32_t lfo;
-                        if (ramp < (uint64_t)options->sample_rate / 2)
+                        if (ramp < (unsigned long long)options->sample_rate / 2)
                             depth = (int)((int64_t)depth * (int64_t)ramp /
                                           (options->sample_rate / 2));
                         lfo = wave_triangle(v->lfo_phase);
@@ -1330,7 +1337,7 @@ SynthResult synth_render_smf(const Smf *smf, const SynthOptions *options) {
                                               (32768LL * 256 * 48));
                         v->lfo_phase += (uint32_t)(
                             55ull * 4294967296ull /
-                            (10ull * (uint64_t)options->sample_rate));
+                            (10ull * (unsigned long long)options->sample_rate));
                     }
                     v->mod_phase += (uint32_t)(
                         (uint64_t)step * (uint32_t)pp.fm_ratio_q8 /

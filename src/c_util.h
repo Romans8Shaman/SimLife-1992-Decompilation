@@ -30,6 +30,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +61,19 @@ static inline void sl_oom(void) {
     fprintf(stderr, "simlife_port: out of memory\n");
     abort();
 }
+/* Session 47 (static analysis item 1): checked size arithmetic.
+ * Container growth used unchecked doubling/multiplication, so a
+ * size near SIZE_MAX could wrap to a small allocation and then
+ * overflow it.  Overflow aborts via sl_oom(), the same policy as
+ * allocation failure (the original had no recovery path either). */
+static inline size_t sl_size_add(size_t a, size_t b) {
+    if (b > SIZE_MAX - a) sl_oom();
+    return a + b;
+}
+static inline size_t sl_size_mul(size_t a, size_t b) {
+    if (a != 0 && b > SIZE_MAX / a) sl_oom();
+    return a * b;
+}
 static inline void *sl_malloc(size_t n) {
     void *p = malloc(n ? n : 1);
     if (!p) sl_oom();
@@ -75,8 +89,22 @@ static inline void *sl_realloc(void *p, size_t n) {
     if (!q) sl_oom();
     return q;
 }
+/* Session 47 (static analysis item 2): atoi() overflow is UB, and
+ * its inputs here include crafted WinHelp .cnt values and help
+ * macro arguments.  Same parse as atoi (leading space/sign, stop
+ * at first non-digit, 0 if none) but clamped to int range. */
+static inline int sl_atoi_clamped(const char *s) {
+    if (!s) return 0;
+    char *end = NULL;
+    errno = 0;
+    const long v = strtol(s, &end, 10);
+    if (end == s) return 0;
+    if (v > INT_MAX) return INT_MAX;
+    if (v < INT_MIN) return INT_MIN;
+    return (int)v;
+}
 static inline char *sl_strdup(const char *s) {
-    size_t n = strlen(s) + 1;
+    size_t n = sl_size_add(strlen(s), 1);
     char *p = (char *)sl_malloc(n);
     memcpy(p, s, n);
     return p;
@@ -87,31 +115,39 @@ static inline char *sl_strdup(const char *s) {
 #define SL_VEC_FREE(vec) do { free((vec).data); SL_VEC_INIT(vec); } while (0)
 #define SL_VEC_CLEAR(vec) do { (vec).size = 0; } while (0)
 #define SL_VEC_RESERVE(vec, want) do { \
-    if ((want) > (vec).cap) { \
+    if ((size_t)(want) > (vec).cap) { \
+        size_t sl_want_ = (size_t)(want); \
         size_t sl_nc_ = (vec).cap ? (vec).cap : 8; \
-        while (sl_nc_ < (size_t)(want)) sl_nc_ *= 2; \
-        (vec).data = sl_realloc((vec).data, sl_nc_ * sizeof *(vec).data); \
+        /* Reject element counts whose byte size would wrap. */ \
+        (void)sl_size_mul(sl_want_, sizeof (*(vec).data)); \
+        while (sl_nc_ < sl_want_) \
+            sl_nc_ = sl_nc_ > SIZE_MAX / 2 ? sl_want_ : sl_nc_ * 2; \
+        (vec).data = sl_realloc((vec).data, \
+                                sl_size_mul(sl_nc_, sizeof (*(vec).data))); \
         (vec).cap = sl_nc_; \
     } } while (0)
 #define SL_VEC_PUSH(vec, item) do { \
-    SL_VEC_RESERVE(vec, (vec).size + 1); \
+    SL_VEC_RESERVE(vec, sl_size_add((vec).size, 1)); \
     (vec).data[(vec).size++] = (item); } while (0)
 #define SL_VEC_RESIZE(vec, n) do { \
     SL_VEC_RESERVE(vec, (n)); \
     if ((size_t)(n) > (vec).size) \
         memset((vec).data + (vec).size, 0, \
-               ((size_t)(n) - (vec).size) * sizeof *(vec).data); \
+               sl_size_mul((size_t)(n) - (vec).size, \
+                           sizeof (*(vec).data))); \
     (vec).size = (size_t)(n); } while (0)
 #define SL_VEC_ERASE(vec, idx) do { \
     size_t sl_i_ = (size_t)(idx); \
     if (sl_i_ + 1 < (vec).size) \
         memmove((vec).data + sl_i_, (vec).data + sl_i_ + 1, \
-                ((vec).size - sl_i_ - 1) * sizeof *(vec).data); \
+                sl_size_mul((vec).size - sl_i_ - 1, \
+                            sizeof (*(vec).data))); \
     (vec).size--; } while (0)
 #define SL_VEC_ASSIGN(dst, src) do { \
     SL_VEC_CLEAR(dst); SL_VEC_RESERVE(dst, (src).size); \
     if ((src).size) memcpy((dst).data, (src).data, \
-                           (src).size * sizeof *(dst).data); \
+                           sl_size_mul((src).size, \
+                                       sizeof (*(dst).data))); \
     (dst).size = (src).size; } while (0)
 
 /* Byte buffer (was std::vector<uint8_t> / Bytes). */
@@ -124,7 +160,7 @@ static inline void sl_bytes_free(SlBytes *b) { SL_VEC_FREE(*b); }
 static inline void sl_bytes_clear(SlBytes *b) { SL_VEC_CLEAR(*b); }
 static inline void sl_bytes_push(SlBytes *b, uint8_t v) { SL_VEC_PUSH(*b, v); }
 static inline void sl_bytes_append(SlBytes *b, const void *p, size_t n) {
-    SL_VEC_RESERVE(*b, b->size + n);
+    SL_VEC_RESERVE(*b, sl_size_add(b->size, n));
     if (n) memcpy(b->data + b->size, p, n);
     b->size += n;
 }
@@ -145,9 +181,11 @@ static inline const char *sl_string_cstr(const SlString *s) {
 }
 static inline bool sl_string_empty(const SlString *s) { return s->size == 0; }
 static inline void sl_string_reserve(SlString *s, size_t want) {
-    if (want + 1 > s->cap) {
+    const size_t need = sl_size_add(want, 1); /* + NUL */
+    if (need > s->cap) {
         size_t nc = s->cap ? s->cap : 16;
-        while (nc < want + 1) nc *= 2;
+        while (nc < need)
+            nc = nc > SIZE_MAX / 2 ? need : nc * 2;
         s->data = (char *)sl_realloc(s->data, nc);
         s->cap = nc;
     }
@@ -162,7 +200,7 @@ static inline void sl_string_assign(SlString *s, const char *p) {
     sl_string_assign_n(s, p, strlen(p));
 }
 static inline void sl_string_append_n(SlString *s, const char *p, size_t n) {
-    sl_string_reserve(s, s->size + n);
+    sl_string_reserve(s, sl_size_add(s->size, n));
     if (n) memcpy(s->data + s->size, p, n);
     s->size += n;
     s->data[s->size] = '\0';
@@ -195,7 +233,7 @@ static inline bool sl_string_eq(const SlString *a, const char *b) {
 #ifdef _WIN32
 static inline wchar_t *sl_utf8_to_wide(const char *s) {
     size_t cap = strlen(s) + 1, n = 0;
-    wchar_t *out = (wchar_t *)sl_malloc(cap * sizeof *out);
+    wchar_t *out = (wchar_t *)sl_malloc(sl_size_mul(cap, sizeof *out));
     const unsigned char *p = (const unsigned char *)s;
     while (*p) {
         uint32_t cp;
@@ -718,11 +756,11 @@ static inline void sl_entry_vec_cb(const char *name, bool is_dir,
                                    void *ctx_) {
     SlEntryVec *v = (SlEntryVec *)ctx_;
     if (v->size == v->cap) {
-        v->cap = v->cap ? v->cap * 2 : 16;
+        v->cap = v->cap ? sl_size_mul(v->cap, 2) : 16;
         v->names = (SlString *)sl_realloc(
-            v->names, v->cap * sizeof *v->names);
-        v->is_dirs =
-            (bool *)sl_realloc(v->is_dirs, v->cap * sizeof *v->is_dirs);
+            v->names, sl_size_mul(v->cap, sizeof *v->names));
+        v->is_dirs = (bool *)sl_realloc(
+            v->is_dirs, sl_size_mul(v->cap, sizeof *v->is_dirs));
     }
     sl_string_init(&v->names[v->size]);
     sl_string_assign(&v->names[v->size], name);
@@ -759,10 +797,11 @@ static inline bool sl_find_game_root(const char *start,
 #define SL_ROOT_PUSH(p, d)                                              \
     do {                                                                \
         if (qsize == qcap) {                                            \
-            qcap = qcap ? qcap * 2 : 32;                                \
-            queue = (SlString *)sl_realloc(queue,                       \
-                                           qcap * sizeof *queue);       \
-            depths = (int *)sl_realloc(depths, qcap * sizeof *depths);  \
+            qcap = qcap ? sl_size_mul(qcap, 2) : 32;                    \
+            queue = (SlString *)sl_realloc(                             \
+                queue, sl_size_mul(qcap, sizeof *queue));               \
+            depths = (int *)sl_realloc(                                 \
+                depths, sl_size_mul(qcap, sizeof *depths));             \
         }                                                               \
         sl_string_init(&queue[qsize]);                                  \
         sl_string_assign(&queue[qsize], (p));                           \

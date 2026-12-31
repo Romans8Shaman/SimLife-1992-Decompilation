@@ -9,9 +9,12 @@
 enum { kVkEnd = 0x23, kVkHome = 0x24, kVkF10 = 0x79 };
 
 /* Palette indices (port framebuffer): reconstructed Win3.1
- * menu colours. */
+ * menu colours.  Highlight is navy (index 4, the Win16 _rgb
+ * table); session 36 render audit found index 1 here, which
+ * is maroon -- legible, but not the navy this module's header
+ * documents and not a Win3.1 menu highlight. */
 enum {
-    kColText = 0, kColHighlight = 1, kColDisabled = 8,
+    kColText = 0, kColHighlight = 4, kColDisabled = 8,
     kColMenuBg = 15, kColHighlightText = 15
 };
 
@@ -240,6 +243,20 @@ static int title_mnemonic_match(const MenuBar *bar, int vk) {
                 sl_string_cstr(&bar->menus.data[m].title)) == vk)
             return (int)m;
     return -1;
+}
+
+bool MenuUi_open_dropdown(MenuUi *self, const MenuBar *bar,
+                          const MenuState *state,
+                          MenuUiPopupHook popups, int menu, int item) {
+    if (!menu_at(bar, menu)) return false;
+    open_dropdown(self, bar, state, menu, false);
+    if (item >= 0 && item_at(bar, menu, item)) {
+        self->item = item;
+        const MenuItem *it = item_at(bar, menu, item);
+        if (it->submenu_popup_id >= 0)
+            open_flyout(self, bar, popups, false);
+    }
+    return true;
 }
 
 /* ---- keyboard ------------------------------------------------------ */
@@ -555,8 +572,6 @@ bool MenuUi_on_mouse(MenuUi *self, const MenuBar *bar,
             if (t >= 0) {
                 if (self->open_menu >= 0 && t != self->open_menu)
                     open_dropdown(self, bar, state, t, false);
-                else if (self->open_menu >= 0)
-                    self->title = t;
                 else
                     self->title = t; /* hover highlight only:
                                         engaging here swallowed

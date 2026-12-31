@@ -119,6 +119,7 @@ void DrawOptions_init(DrawOptions *self) {
     SL_VEC_INIT(self->text_overrides);
     SL_VEC_INIT(self->gauge_values);
     SL_VEC_INIT(self->selected_overrides);
+    SL_VEC_INIT(self->visible_overrides);
     SL_VEC_INIT(self->bitmap_overrides);
     SL_VEC_INIT(self->text_color_overrides);
     self->custom_draw.fn = NULL;
@@ -133,6 +134,7 @@ void DrawOptions_free(DrawOptions *self) {
     SL_VEC_FREE(self->text_overrides);
     SL_VEC_FREE(self->gauge_values);
     SL_VEC_FREE(self->selected_overrides);
+    SL_VEC_FREE(self->visible_overrides);
     SL_VEC_FREE(self->bitmap_overrides);
     SL_VEC_FREE(self->text_color_overrides);
     DrawOptions_init(self);
@@ -143,6 +145,7 @@ void DrawOptions_clear_overrides(DrawOptions *self) {
     self->text_overrides.size = 0;
     self->gauge_values.size = 0;
     self->selected_overrides.size = 0;
+    self->visible_overrides.size = 0;
     self->bitmap_overrides.size = 0;
     self->text_color_overrides.size = 0;
 }
@@ -215,6 +218,38 @@ void DrawOptions_set_selected_override(DrawOptions *self, int object_id,
     self->selected_overrides.data[lo].value = selected;
 }
 
+void DrawOptions_set_visible_override(DrawOptions *self, int object_id,
+                                       bool visible) {
+    size_t lo = 0;
+    while (lo < self->visible_overrides.size &&
+           self->visible_overrides.data[lo].key < object_id)
+        ++lo;
+    if (lo < self->visible_overrides.size &&
+        self->visible_overrides.data[lo].key == object_id) {
+        self->visible_overrides.data[lo].value = visible;
+        return;
+    }
+    SL_VEC_RESERVE(self->visible_overrides,
+                   self->visible_overrides.size + 1);
+    if (lo < self->visible_overrides.size) {
+        memmove(self->visible_overrides.data + lo + 1,
+                self->visible_overrides.data + lo,
+                (self->visible_overrides.size - lo) *
+                    sizeof *self->visible_overrides.data);
+    }
+    self->visible_overrides.size++;
+    self->visible_overrides.data[lo].key = object_id;
+    self->visible_overrides.data[lo].value = visible;
+}
+
+int DrawOptions_visible_override(const DrawOptions *self,
+                                 int object_id) {
+    if (!self) return -1;
+    for (size_t i = 0; i < self->visible_overrides.size; ++i)
+        if (self->visible_overrides.data[i].key == object_id)
+            return self->visible_overrides.data[i].value ? 1 : 0;
+    return -1;
+}
 void DrawOptions_set_bitmap_override(DrawOptions *self, int object_id,
                                      int picture_id) {
     size_t lo = 0;
@@ -314,6 +349,18 @@ static bool draw_options_selected_override(const DrawOptions *self,
             return true;
         }
         if (self->selected_overrides.data[i].key > object_id) break;
+    }
+    return false;
+}
+
+static bool draw_options_visible_override(const DrawOptions *self,
+                                           int object_id, bool *out) {
+    for (size_t i = 0; i < self->visible_overrides.size; ++i) {
+        if (self->visible_overrides.data[i].key == object_id) {
+            *out = self->visible_overrides.data[i].value;
+            return true;
+        }
+        if (self->visible_overrides.data[i].key > object_id) break;
     }
     return false;
 }
@@ -1151,10 +1198,10 @@ bool draw_object(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
             if (overridden && pic_id < 0) break;
             const Picture *pic = DrawContext_picture(ctx, pic_id);
             if (pic) {
-                SlOptionalU8 transparent = sl_optional_u8_none();
                 /* Session 26: magenta (13) is the WINGALF
                  * transparency key (genome/ribbon art). */
-                transparent = sl_optional_u8_some(13);
+                const SlOptionalU8 transparent =
+                    sl_optional_u8_some(13);
                 blit_picture(fb, pic, rect.left, rect.top, clip,
                              transparent);
                 if (stats) ++stats->bitmaps_drawn;
@@ -1361,15 +1408,38 @@ void draw_window(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
         const ObjectDef *frame = &window->objects.data[0];
         const ColorEntry c =
             WinColors_get(&ctx->colors, object_color_index(frame, false));
-        const RectI bg = RectI_make(
-            origin_x, origin_y, origin_x + (window->rect[2] - window->rect[0]),
-            origin_y + (window->rect[3] - window->rect[1]));
+        /* Session 39: the fill must land on the frame object
+         * itself.  Real WINGALF frames sit at client (-2,-18)
+         * (title strip above the client origin), so filling
+         * from the origin shifted every panel background
+         * (+2,+18): a grey strip below/right of each panel,
+         * erasing the map legend under the Attractor.  Fall
+         * back to the window rect only when the frame rect
+         * never resolved. */
+        const RectI bg =
+            frame->rect_resolved &&
+                    frame->client_rect[2] >= frame->client_rect[0] &&
+                    frame->client_rect[3] >= frame->client_rect[1]
+                ? RectI_make(origin_x + frame->client_rect[0],
+                             origin_y + frame->client_rect[1],
+                             origin_x + frame->client_rect[2],
+                             origin_y + frame->client_rect[3])
+                : RectI_make(origin_x, origin_y,
+                             origin_x +
+                                 (window->rect[2] - window->rect[0]),
+                             origin_y +
+                                 (window->rect[3] - window->rect[1]));
         ui_draw_fill_inclusive(fb, bg, c.bg);
     }
     for (size_t i = 0; i < window->objects.size; ++i) {
         const ObjectDef *obj = &window->objects.data[i];
         if (stats) ++stats->objects_seen;
-        const bool visible = (obj->flags24 & kFlagVisible) != 0;
+        bool visible = (obj->flags24 & kFlagVisible) != 0;
+        bool visible_override = false;
+        if (draw_options_visible_override(
+                &ctx->options, (window->index << 8) | obj->index,
+                &visible_override))
+            visible = visible_override;
         if (!visible) {
             if (stats) ++stats->objects_skipped_invisible;
             continue;
@@ -1404,6 +1474,50 @@ void draw_window(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
             SL_VEC_PUSH(*hits, h);
             if (stats) ++stats->hit_rects;
         }
+    }
+    /* Session 48: gauge expansion (ui_draw_screen_rect) grows
+     * a horizontal gauge 6px up over the label authored just
+     * above it (Plant Genome right column: Health/Food/Water/
+     * Mutation Rate/Maximum Size/Old Age labels sit 4px above
+     * their gauges), and gauges draw after labels, so the bar
+     * painted over the bottom half of those words.  Redraw
+     * visible plain-text labels that intersect a visible
+     * gauge's expanded rect, as session 44 redrew census
+     * group-5 labels over chart bars.  Labels elsewhere are
+     * untouched, so other surfaces' pixels do not change. */
+    for (size_t i = 0; i < window->objects.size; ++i) {
+        const ObjectDef *label = &window->objects.data[i];
+        if (label->type != 9) continue;
+        bool visible = (label->flags24 & kFlagVisible) != 0;
+        bool visible_override = false;
+        if (draw_options_visible_override(
+                &ctx->options, (window->index << 8) | label->index,
+                &visible_override))
+            visible = visible_override;
+        if (!visible) continue;
+        const RectI lr =
+            ui_draw_screen_rect(label, origin_x, origin_y);
+        bool over_gauge = false;
+        for (size_t j = 0; j < window->objects.size && !over_gauge;
+             ++j) {
+            const ObjectDef *gauge = &window->objects.data[j];
+            if (gauge->type != 0x17 && gauge->type != 0x18)
+                continue;
+            bool gvisible = (gauge->flags24 & kFlagVisible) != 0;
+            bool goverride = false;
+            if (draw_options_visible_override(
+                    &ctx->options,
+                    (window->index << 8) | gauge->index,
+                    &goverride))
+                gvisible = goverride;
+            if (!gvisible) continue;
+            const RectI gr =
+                ui_draw_screen_rect(gauge, origin_x, origin_y);
+            over_gauge = lr.left <= gr.right && gr.left <= lr.right &&
+                         lr.top <= gr.bottom && gr.top <= lr.bottom;
+        }
+        if (over_gauge)
+            draw_object(fb, ctx, window, label, lr, NULL);
     }
 }
 

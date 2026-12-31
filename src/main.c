@@ -30,6 +30,9 @@
 #include "audio_sdl.h"
 #include "main_loop.h"
 #include "platform.h"
+#include "player_settings.h"
+#include "settings_panel.h"
+#include "first_run.h"
 #include "render.h"
 #include "rng.h"
 #include "sim_init.h"
@@ -82,6 +85,28 @@ typedef struct {
     long help_topic;          /* --help-topic ID; -1 contents, -2 none */
     int title_song;           /* -1 auto (music flag), 0 off, 1 force */
     int music_timbre;         /* --music-timbre gm|fm|all (session 20) */
+    bool music_timbre_chosen;
+    /* Session 32 player settings (presentation only). */
+    SlString settings_path;   /* --settings PATH (explicit file) */
+    bool no_settings;         /* --no-settings: never read/write */
+    int fullscreen;           /* -1 auto (settings), 0, 1 */
+    int window_scale;         /* 0 auto, 1..4 (--scale) */
+    int volume_percent;       /* -1 auto (settings), 0..100 */
+    int map_style;            /* -1 auto, 0 readable, 1 classic */
+    bool settings_panel;      /* --settings-panel: open at start */
+    /* Session 36 graphical-rotation hooks. */
+    SlString menu_open;       /* --menu INDEX|NAME: dropdown open */
+    long menu_item;           /* --menu-item N: highlight/flyout */
+    bool edit_window;         /* --edit-window: edit view at start */
+    /* Session 44: --click X,Y / --double-click X,Y (repeatable,
+     * headless only): injected through the real platform-event
+     * path, one per frame after the first drawn frame, so panel
+     * origins/hit rects exist and popups can be picked by a
+     * following click.  Coordinates are framebuffer pixels. */
+    struct { int x, y, kind; } *clicks_data; /* 0 click 1 dbl 2 press 3 release 4 move */
+    size_t clicks_size, clicks_cap;
+    bool no_options;          /* argc == 1: bare double-click
+                                 launch (session 35) */
     PlatformBackend backend;
     bool backend_chosen;
     SlString exe_dir; /* for no---data search beside the exe */
@@ -97,14 +122,22 @@ static void CliOptions_init(CliOptions *self) {
     sl_string_init(&self->save_path);
     self->save_after_ticks = 0;
     SL_VEC_INIT(self->menu_commands);
+    self->clicks_data = NULL;
+    self->clicks_size = 0;
+    self->clicks_cap = 0;
     sl_string_init(&self->audio_wav_path);
     sl_string_init(&self->song_path);
     sl_string_init(&self->data_log_path);
     sl_string_init(&self->profile_path);
     sl_string_init(&self->help_file_path);
+    sl_string_init(&self->settings_path);
+    sl_string_init(&self->menu_open);
+    self->menu_item = -1;
     sl_string_init(&self->exe_dir);
     self->help_topic = -2;
     self->title_song = -1;
+    self->fullscreen = -1;
+    self->volume_percent = -1;
     self->backend = default_backend();
     self->panel = MainPanel_None;
 }
@@ -114,11 +147,14 @@ static void CliOptions_free(CliOptions *self) {
     sl_string_free(&self->data_path);
     sl_string_free(&self->save_path);
     SL_VEC_FREE(self->menu_commands);
+    free(self->clicks_data);
     sl_string_free(&self->audio_wav_path);
     sl_string_free(&self->song_path);
     sl_string_free(&self->data_log_path);
     sl_string_free(&self->profile_path);
     sl_string_free(&self->help_file_path);
+    sl_string_free(&self->settings_path);
+    sl_string_free(&self->menu_open);
     sl_string_free(&self->exe_dir);
 }
 
@@ -158,6 +194,9 @@ static void print_help(const char *argv0) {
         "  --menu-command ID   dispatch a WM_COMMAND menu id\n"
         "                      (e.g. 0xfd31 pause, 0xfd35 speed 3;\n"
         "                      repeatable, before frames run)\n"
+        "",
+        argv0);
+    printf(
         "  --tutor             start the tutorial (_SetupTutorial,\n"
         "                      menu bar 1, tutor engine per frame)\n"
         "  --splash            show the title splash (also headless)\n"
@@ -167,6 +206,21 @@ static void print_help(const char *argv0) {
         "                      attractor | mortality | population |\n"
         "                      foodweb | history (needs --data\n"
         "                      WINGALF window definitions)\n"
+        "  --menu INDEX|NAME   open that menu dropdown at start\n"
+        "                      (0-based index or title, e.g. 0 or\n"
+        "                      File; needs game data for menus)\n"
+        "  --menu-item N       with --menu: highlight item N\n"
+        "                      (opens its submenu flyout)\n"
+        "  --edit-window       open the Edit Window at start\n"
+        "  --click X,Y         inject a left click at framebuffer\n"
+        "                      X,Y (headless; repeatable, one per\n"
+        "                      frame after the first; needs\n"
+        "                      --frames > clicks + 1)\n"
+        "  --double-click X,Y  inject a double click instead\n"
+        "  --press X,Y         inject mouse-down only (hold; for\n"
+        "                      press-hold-release popups)\n"
+        "  --release X,Y       inject mouse-up only\n"
+        "  --move X,Y          inject mouse-move (hover/drag)\n"
         "  --dialog NAME       open a dialog: datalog | saveas |\n"
         "                      species (session 28)\n"
         "  --help-file PATH    load WinHelp/MediaView file\n"
@@ -198,10 +252,41 @@ static void print_help(const char *argv0) {
         "  --music-timbre MODE gm (wavetable, Extended channels,\n"
         "                      default) | fm (OPL-style, Base\n"
         "                      channels) | all (legacy doubled)\n"
+        "");
+    printf(
+        "  --fullscreen        open fullscreen (F11 / Alt+Enter\n"
+        "                      toggles in game)\n"
+        "  --windowed          open windowed (overrides settings)\n"
+        "  --scale N           initial window scale 1-4 of the\n"
+        "                      640x498 surface (default: remembered\n"
+        "                      size, else 2x, clamped to display)\n"
+        "  --volume N          master volume 0-100 (Ctrl+Plus /\n"
+        "                      Ctrl+Minus adjusts in game)\n"
+        "  --settings PATH     player settings file (window size,\n"
+        "                      fullscreen, volume, timbre).\n"
+        "                      Windowed runs default to a\n"
+        "                      per-user settings.ini and remember\n"
+        "                      changes; headless runs ignore it\n"
+        "                      unless PATH is given here\n"
+        "  --no-settings       do not read or write player settings\n"
+        "  --map-style STYLE   readable (default: terrain-first\n"
+        "                      map with legend) | classic\n"
+        "                      (original 16-colour dither).\n"
+        "                      Ctrl+M toggles in game; the\n"
+        "                      choice is remembered\n"
         "\n"
-        "With no options, prints the lifted SIMINIT defaults only.\n"
+        "In game: F9 opens Settings, F11 or Alt+Enter\n"
+        "toggles fullscreen,\n"
+        "Ctrl+Plus/Ctrl+Minus adjusts master volume, Ctrl+M\n"
+        "toggles readable/classic map style.  Window\n"
+        "size, fullscreen, volume and music timbre are\n"
+        "remembered between windowed runs.\n"
+        "\n");
+    printf(
+        "With no options, opens the game window: data beside\n"
+        "the program is found automatically, and without\n"
+        "data a welcome panel explains what to add.\n"
         "Backends compiled in: headless%s%s.  Default backend: %s.\n",
-        argv0,
         backend_available(PlatformBackend_Sdl) ? ", sdl" : "",
         backend_available(PlatformBackend_Win32) ? ", win32" : "",
         backend_name(default_backend()));
@@ -227,6 +312,7 @@ static const char *need_value(int argc, char **argv, int *i,
 
 /* Returns false on a command-line error (message already printed). */
 static bool parse_options(int argc, char **argv, CliOptions *options) {
+    options->no_options = argc <= 1;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) {
@@ -253,6 +339,26 @@ static bool parse_options(int argc, char **argv, CliOptions *options) {
             options->tutor = true;
         } else if (strcmp(arg, "--splash") == 0) {
             options->splash = true;
+        } else if (strcmp(arg, "--settings-panel") == 0) {
+            options->settings_panel = true;
+        } else if (strcmp(arg, "--menu") == 0) {
+            const char *value = need_value(argc, argv, &i, "--menu");
+            if (value == NULL) return false;
+            sl_string_assign(&options->menu_open, value);
+        } else if (strcmp(arg, "--menu-item") == 0) {
+            const char *value =
+                need_value(argc, argv, &i, "--menu-item");
+            long parsed = 0;
+            if (value == NULL || !parse_long(value, &parsed) ||
+                parsed < 0) {
+                fprintf(stderr,
+                        "simlife_port: --menu-item needs a "
+                        "non-negative integer\n");
+                return false;
+            }
+            options->menu_item = parsed;
+        } else if (strcmp(arg, "--edit-window") == 0) {
+            options->edit_window = true;
         } else if (strcmp(arg, "--panel") == 0) {
             const char *value = need_value(argc, argv, &i, "--panel");
             if (value == NULL) return false;
@@ -333,6 +439,50 @@ static bool parse_options(int argc, char **argv, CliOptions *options) {
                 return false;
             }
             SL_VEC_PUSH(options->menu_commands, parsed);
+        } else if (strcmp(arg, "--click") == 0 ||
+                   strcmp(arg, "--double-click") == 0 ||
+                   strcmp(arg, "--press") == 0 ||
+                   strcmp(arg, "--release") == 0 ||
+                   strcmp(arg, "--move") == 0) {
+            const int click_kind = arg[2] == 'd' ? 1
+                                   : arg[2] == 'p' ? 2
+                                   : arg[2] == 'r' ? 3
+                                   : arg[2] == 'm' ? 4 : 0;
+            const char *value = need_value(argc, argv, &i, arg);
+            if (value == NULL) return false;
+            char *end = NULL;
+            const long cx = strtol(value, &end, 10);
+            long cy = 0;
+            bool ok = end != value && end && *end == ',';
+            if (ok) {
+                const char *rest = end + 1;
+                cy = strtol(rest, &end, 10);
+                ok = end != rest && end && *end == '\0' &&
+                     cx >= -10000 && cx <= 10000 &&
+                     cy >= -10000 && cy <= 10000;
+            }
+            if (!ok) {
+                fprintf(stderr,
+                        "simlife_port: %s needs X,Y framebuffer "
+                        "coordinates (e.g. --click 320,200)\n",
+                        arg);
+                return false;
+            }
+            if (options->clicks_size == options->clicks_cap) {
+                const size_t cap =
+                    options->clicks_cap ? options->clicks_cap * 2 : 8;
+                void *grown = realloc(
+                    options->clicks_data,
+                    cap * sizeof *options->clicks_data);
+                if (!grown) return false;
+                options->clicks_data = grown;
+                options->clicks_cap = cap;
+            }
+            options->clicks_data[options->clicks_size].x = (int)cx;
+            options->clicks_data[options->clicks_size].y = (int)cy;
+            options->clicks_data[options->clicks_size].kind =
+                click_kind;
+            ++options->clicks_size;
         } else if (strcmp(arg, "--audio-wav") == 0) {
             const char *value = need_value(argc, argv, &i, "--audio-wav");
             if (value == NULL) return false;
@@ -386,6 +536,57 @@ static bool parse_options(int argc, char **argv, CliOptions *options) {
                         "simlife_port: --music-timbre needs "
                         "gm, fm or all\n");
                 return false;
+            }
+            options->music_timbre_chosen = true;
+        } else if (strcmp(arg, "--fullscreen") == 0) {
+            options->fullscreen = 1;
+            options->window = true;
+        } else if (strcmp(arg, "--windowed") == 0) {
+            options->fullscreen = 0;
+            options->window = true;
+        } else if (strcmp(arg, "--map-style") == 0) {
+            const char *value = need_value(argc, argv, &i, arg);
+            if (value == NULL) return false;
+            if (strcmp(value, "readable") == 0) {
+                options->map_style = 0;
+            } else if (strcmp(value, "classic") == 0) {
+                options->map_style = 1;
+            } else {
+                fprintf(stderr,
+                        "simlife_port: --map-style needs "
+                        "readable or classic\n");
+                return false;
+            }
+        } else if (strcmp(arg, "--no-settings") == 0) {
+            options->no_settings = true;
+        } else if (strcmp(arg, "--settings") == 0) {
+            const char *value = need_value(argc, argv, &i,
+                                           "--settings");
+            if (value == NULL) return false;
+            sl_string_assign(&options->settings_path, value);
+        } else if (strcmp(arg, "--scale") == 0 ||
+                   strcmp(arg, "--volume") == 0) {
+            const char *value = need_value(argc, argv, &i, arg);
+            long parsed = 0;
+            if (value == NULL || !parse_long(value, &parsed)) {
+                fprintf(stderr,
+                        "simlife_port: %s needs an integer\n", arg);
+                return false;
+            }
+            if (strcmp(arg, "--scale") == 0) {
+                if (parsed < 1 || parsed > 4) {
+                    fprintf(stderr,
+                            "simlife_port: --scale needs 1-4\n");
+                    return false;
+                }
+                options->window_scale = (int)parsed;
+            } else {
+                if (parsed < 0 || parsed > 100) {
+                    fprintf(stderr,
+                            "simlife_port: --volume needs 0-100\n");
+                    return false;
+                }
+                options->volume_percent = (int)parsed;
             }
         } else if (strcmp(arg, "--save-original-windows") == 0) {
             options->save_original_windows = true;
@@ -1561,7 +1762,7 @@ static bool picker_collect_dir(const char *dir) {
     snprintf(g_picker_dir, sizeof g_picker_dir, "%s", dir);
     sl_list_dir(dir, picker_collect_cb, NULL);
     /* Shipped ORGOTS keeps species in subfolders
-     * (ANIMALS/FANCIFUL/*.ANL); descend one level. */
+     * (ANIMALS and FANCIFUL, .ANL files); descend one level. */
     g_picker_subdir_count = 0;
     sl_list_dir(dir, picker_subdir_cb, NULL);
     for (int i = 0; i < g_picker_subdir_count; ++i) {
@@ -1829,7 +2030,10 @@ static void picker_species_ok(MainRunContext *run_ctx) {
         snprintf(path, sizeof path, "%s", g_species_name);
         for (int i = 0; i < g_picker_count; ++i)
             if (strcmp(g_picker_names[i], g_species_name) == 0)
-                snprintf(path, sizeof path, "%s",
+                /* %.1023s: source row is char[1024], so this
+                 * never truncates; precision stated to keep
+                 * -Wformat-truncation quiet (session 47). */
+                snprintf(path, sizeof path, "%.1023s",
                          g_picker_paths[i]);
         SlBytes data;
         sl_bytes_init(&data);
@@ -2136,9 +2340,14 @@ static char *picker_edit_buffer(void) {
 static bool picker_char(MainRunContext *run_ctx, int ch) {
     char *buf = picker_edit_buffer();
     if (!buf) return false;
-    const size_t cap = g_picker_mode == 6
-                           ? sizeof g_datalog_dlg.filename
-                           : 128;
+    /* All three edit buffers are 128; assert it so a resize
+     * of any one is caught here instead of silently capping
+     * another (session 47, duplicated-branch cleanup). */
+    _Static_assert(sizeof g_saveas_name == sizeof g_species_name &&
+                       sizeof g_saveas_name ==
+                           sizeof g_datalog_dlg.filename,
+                   "picker edit buffers must stay the same size");
+    const size_t cap = sizeof g_saveas_name;
     size_t n = strlen(buf);
     if (ch == '\r' || ch == '\n') {
         if (g_picker_mode == 2) picker_saveas_ok(run_ctx);
@@ -2576,6 +2785,60 @@ static const char *main_history_species(void *ctx,
     return "";
 }
 
+/* Attractor X/Y resolution (session 42): the original state
+ * is census_state attract_x_* (ds:0x72e2/e4, x-is-plant +
+ * species) and attract_y_species (ds:0x72e6), set by the
+ * food-web Ctrl path and the X/Y popups.  When never chosen
+ * (-1, e.g. the port's --panel attractor entry, which has no
+ * original equivalent) default X/Y to the two most populous
+ * animal species by proto population (else first plant /
+ * first animal) so the panel shows a real interaction
+ * instead of a blank graph -- BREMSBIZ species 1 is extinct,
+ * so index defaults would draw a flat zero line.
+ * Reconstructed default; state itself is not written. */
+static void main_attractor_args(const MainLoop *loop,
+                                const World *world, bool *x_plant,
+                                int *x_species, int *y_species) {
+    *x_plant = loop->panel.census_state.attract_x_animal;
+    *x_species = loop->panel.census_state.attract_x_species;
+    *y_species = loop->panel.census_state.attract_y_species;
+    if (*x_species < 0 || *y_species < 0) {
+        int best = -1, second = -1;
+        uint32_t best_pop = 0, second_pop = 0;
+        for (size_t i = 0; i < world->zoo_protos.size && i < 32;
+             ++i) {
+            const uint8_t *proto =
+                world->zoo_protos.data[i].bytes;
+            const uint32_t pop =
+                (uint32_t)proto[4] | ((uint32_t)proto[5] << 8) |
+                ((uint32_t)proto[6] << 16) |
+                ((uint32_t)proto[7] << 24);
+            if (best < 0 || pop > best_pop) {
+                second = best;
+                second_pop = best_pop;
+                best = (int)i;
+                best_pop = pop;
+            } else if (second < 0 || pop > second_pop) {
+                second = (int)i;
+                second_pop = pop;
+            }
+        }
+        if (*x_species < 0) {
+            if (best >= 0) {
+                *x_plant = false;
+                *x_species = best;
+            } else if (world->plant_records.size > 0) {
+                *x_plant = true;
+                *x_species = 0;
+            }
+        }
+        if (*y_species < 0 && best >= 0)
+            *y_species = second >= 0 && *x_species == best
+                             ? second
+                             : best;
+    }
+}
+
 static void sync_panel_data(MainLoop *loop, World *world) {
     bool present[32];
     /* Session 15: keep the lab's plant/animal mode (the
@@ -2683,8 +2946,14 @@ static void sync_panel_data(MainLoop *loop, World *world) {
                           world->state.gWebSpecies);
         }
     }
-    census_live_population_grid(&live, true, selected,
-                                &overlay.species_grid);
+    /* Population/mortality follow their own census state
+     * (session 43), not the BioLab selection. */
+    census_live_population_grid(
+        &live, world->state.gCensusPopAnimalsDown != 0,
+        world->state.gPopSelectedSpecies, &overlay.species_grid);
+    census_live_mortality(&live, &overlay.mortality_grid);
+    loop->panel.census_state.mort_selected_species =
+        world->state.gMortSelectedSpecies;
     /* Session 15: diet-button select tail (10:0x8fca) flags. */
     overlay.foodweb_diet_valid = true;
     overlay.foodweb_diet_all_down = world->state.gWebDietAllDown != 0;
@@ -2718,51 +2987,60 @@ static void sync_panel_data(MainLoop *loop, World *world) {
             (uint32_t)world->plant_records.size;
         overlay.eco_label_values[4] = overlay.evaluation.score;
         overlay.eco_label_values[5] = (uint32_t)world->state.gYear;
-        /* Gene pool (session 28 item 2): real discrete
-         * allele counts/present from the lifted pool. */
-        overlay.genepool_tile_id =
-            biolab_icon_tile_id(plant_mode,
-                                selected >= 0 ? selected : 0, true);
-        overlay.allele_total = 0;
-        for (int i = 0; i < 6; ++i) {
-            overlay.allele_counts[i] = 0;
-            overlay.allele_present[i] = false;
-        }
-        if (selected >= 0) {
-            const bool animal = !plant_mode;
-            const int dgene = animal
-                                  ? world->state.gDgeneSelAnimal
-                                  : world->state.gDgeneSelPlant;
-            World_genepool_alleles(
-                world, animal, (int16_t)selected,
-                dgene >= 1 ? dgene : 1, overlay.allele_counts,
+        /* Gene pool (session 41): slices, allele bars and
+         * species tile follow the original gGene* selection
+         * (recompute 10:0x98ac, draw 10:0xa5f0), not the
+         * BioLab selection.  Tile: all-down 0xf animal /
+         * 0xe plant, single species its tile, none empty. */
+        {
+            const SimState *st = &world->state;
+            const bool animal = st->gGeneAnimalDown != 0;
+            const bool all = st->gGeneAllDown != 0;
+            const int species_num = st->gGeneSpeciesNum;
+            const uint8_t *sel = animal ? st->gCGeneSelAnimal
+                                        : st->gCGeneSelPlant;
+            const int dgene = animal ? st->gDgeneSelAnimal
+                                     : st->gDgeneSelPlant;
+            CensusGenePoolSlices *slices =
+                &overlay.genepool_slices;
+            CensusGenePoolSlices_init(slices);
+            slices->color = st->gColorButtonUp == 0;
+            World_genepool_panel(
+                world, animal, all, species_num, sel,
+                dgene >= 1 ? dgene : 1, slices->bins,
+                &slices->total, slices->marker_value,
+                &slices->marker_valid, overlay.allele_counts,
                 &overlay.allele_total, overlay.allele_present);
+            slices->data_valid =
+                slices->total != 0 &&
+                (all || (species_num >= 0 &&
+                         species_num <
+                             (int)(animal
+                                       ? world->animal_records
+                                             .size
+                                       : world->plant_records
+                                             .size)));
+            overlay.genepool_slices_valid = true;
+            overlay.genepool_tile_id =
+                all ? (animal ? 0xf : 0xe)
+                : species_num >= 0
+                    ? census_species_tile_id(animal, species_num)
+                    : census_empty_tile_id(animal);
         }
-        /* Attractor: species population scatter (normalised). */
-        static CensusAttractorPoint points[32];
-        size_t np = 0;
-        uint32_t maxc = 1;
-        for (int i = 0; i < 32; ++i)
-            if (counts[i] > maxc) maxc = counts[i];
-        for (size_t i = 0; i < world->animal_records.size &&
-                           np < 32;
-             ++i) {
-            points[np].x = world->animal_records.size > 1
-                               ? (float)i /
-                                     (float)(world->animal_records
-                                                 .size -
-                                             1)
-                               : 0.5f;
-            points[np].y = (float)counts[i] / (float)maxc;
-            points[np].color = (int)i == selected
-                                   ? 12
-                                   : (uint8_t)(9 + (i % 6));
-            ++np;
+        /* Attractor (session 42): 50-point population-ring
+         * polyline for the chosen X/Y species (fill/scale/
+         * draw helpers 10:0xc590/c3e8/cd56), not a scatter
+         * of current counts. */
+        {
+            bool x_plant;
+            int x_species, y_species;
+            main_attractor_args(loop, world, &x_plant, &x_species,
+                                &y_species);
+            census_live_attractor(&live, x_plant, x_species,
+                                  y_species, &overlay.attractor,
+                                  &overlay.attractor_tile_x,
+                                  &overlay.attractor_tile_y);
         }
-        overlay.attractor_points = points;
-        overlay.attractor_point_count = np;
-        overlay.attractor_tile_x = overlay.genepool_tile_id;
-        overlay.attractor_tile_y = overlay.genepool_tile_id;
         /* Diversity counts follow lab kind. */
         static uint32_t div_counts[64];
         for (int i = 0; i < 64; ++i)
@@ -2775,9 +3053,6 @@ static void sync_panel_data(MainLoop *loop, World *world) {
         overlay.history_strings.ctx = NULL;
         overlay.history_species.fn = main_history_species;
         overlay.history_species.ctx = world;
-        /* Population/mortality grid follows kind too. */
-        census_live_population_grid(&live, !plant_mode, selected,
-                                    &overlay.species_grid);
     }
     MainLoop_set_census_overlay_data(loop, &overlay);
 }
@@ -3034,6 +3309,36 @@ static const char *main_phys_label(DrawContext *ctx, int ptr_index,
     const char *s = main_table_string(ctx, 1003, ptr_index);
     return s && s[0] ? s : fallback;
 }
+/* Session 48: display text for a genome discrete field.
+ * Sources are the proven string-table entries the original
+ * _UpdateAnimalGenome/_UpdatePlantGenome feed these format
+ * objects (notes/session26_panel_map_draft.md), indexed by
+ * the field's popup selection; the readable fallback list
+ * covers a run with no WINGALF.  Pre-fix these format
+ * objects were never fed and drew blank dropdowns.
+ * tables/ptrs are per-selection (table 0 = fallback only,
+ * e.g. Number Of Children, whose original DGROUP literals
+ * are 1-char strings at stride 2). */
+static void main_feed_genome_field(DrawContext *ctx, MainLoop *loop,
+                                   MainPanel panel, int arrow_id,
+                                   int display_id,
+                                   const int *tables,
+                                   const int *ptrs,
+                                   const char *const *fallbacks,
+                                   int count) {
+    const int sel =
+        MainLoop_value_popup_sel(loop, panel, arrow_id, NULL);
+    if (sel < 1) return;
+    int idx = sel - 1;
+    if (idx >= count) idx = count - 1;
+    const char *text = fallbacks[idx];
+    if (tables[idx] > 0) {
+        const char *s =
+            main_table_string(ctx, tables[idx], ptrs[idx]);
+        if (s && s[0]) text = s;
+    }
+    DrawOptions_set_text_override(&ctx->options, display_id, text);
+}
 static void main_feed_panel_overrides(DrawContext *ctx,
                                       MainLoop *loop,
                                       const World *world,
@@ -3288,14 +3593,236 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                     o, 0x1426 + i,
                     main_table_or(ctx, 1012, 9 + i, kPct[i]));
         }
-        /* Mortality species box: _FillInSpeciesBox feeds
-         * table 1016 ptr13/14 (All Animals/All Plants) to
-         * object 0x1805 by kind. */
-        DrawOptions_set_text_override(
-            o, 0x1805,
-            plant_mode
-                ? main_table_or(ctx, 1016, 14, "All Plants")
-                : main_table_or(ctx, 1016, 13, "All Animals"));
+        /* Mortality (win 24, session 43): species box 0x1805
+         * from gMort* state (_FillInSpeciesBox as called from
+         * _Open/_UpdateCensusMortality: all-down -> table 1016
+         * ptr13/14, else species name, else table 1008 ptr15);
+         * All Deaths 0x1802 selected when gMortAllDeathsUp == 0,
+         * Who's Eating Me 0x1803 when != 0, group-5 labels
+         * 0x180d..0x1820 visible only in All Deaths mode
+         * (_OpenCensusMortality); latest-group cause counts
+         * feed format objects 0x181b..0x1820 (cause 5..0).
+         * Population (win 25): All Plants 0x1902 / All Animals
+         * 0x1903 selected from gCensusPopAnimalsDown
+         * (_OpenCensusPopulation); label 0x1904 is the selected
+         * species' population or the kind total. */
+        {
+            const bool mort_animal = st->gMortAnimalDown != 0;
+            const SpeciesRecordVec *mort_records =
+                mort_animal ? &world->animal_records
+                            : &world->plant_records;
+            const int mort_species = st->gMortSelectedSpecies;
+            DrawOptions_set_text_override(
+                o, 0x1805,
+                st->gMortAllDown != 0
+                    ? main_table_or(ctx, 1016, mort_animal ? 13 : 14,
+                                    mort_animal ? "All Animals"
+                                                : "All Plants")
+                : mort_species >= 0 &&
+                          mort_species < (int)mort_records->size
+                    ? sl_string_cstr(
+                          &mort_records->data[mort_species].name)
+                    : main_table_or(ctx, 1008, 15, "No Selection"));
+            const bool chart = st->gMortAllDeathsUp == 0;
+            DrawOptions_set_selected_override(o, 0x1802, chart);
+            DrawOptions_set_selected_override(o, 0x1803, !chart);
+            for (int obj = 0x180d; obj <= 0x1820; ++obj)
+                DrawOptions_set_visible_override(o, obj, chart);
+            CensusLiveInput live;
+            CensusLiveInput_init(&live);
+            live.state = (SimState *)st;
+            for (int i = 0; i < 32; ++i) {
+                live.zoo[i] =
+                    (size_t)i < world->zoo_protos.size
+                        ? ((World *)world)->zoo_protos.data[i].bytes
+                        : NULL;
+                live.leaf[i] =
+                    (size_t)i < world->leaf_protos.size
+                        ? ((World *)world)->leaf_protos.data[i].bytes
+                        : NULL;
+            }
+            CensusSpeciesGridData mort;
+            census_live_mortality(&live, &mort);
+            for (int j = 0; j < 6; ++j) {
+                snprintf(buf, sizeof buf, "%lu",
+                         (unsigned long)mort.cause[4][5 - j]);
+                DrawOptions_set_text_override(o, 0x181b + j, buf);
+            }
+            const bool pop_animal = st->gCensusPopAnimalsDown != 0;
+            DrawOptions_set_selected_override(o, 0x1902, !pop_animal);
+            DrawOptions_set_selected_override(o, 0x1903, pop_animal);
+            snprintf(buf, sizeof buf, "%lu",
+                     (unsigned long)census_live_population_label(
+                         &live, pop_animal, st->gPopSelectedSpecies));
+            DrawOptions_set_text_override(o, 0x1904, buf);
+        }
+        /* Attractor (win 23, session 42): axis labels 0x170d
+         * (X) / 0x170e (Y) are the scale helper's label values
+         * (_UpdateCensusAttractor feeds ds:0x72d6/da); Days
+         * 0x1706 / Years 0x1707 selected follows
+         * _gAttractDaysDown (_OpenCensusAttractor).  Recomputed
+         * here because the feed runs before sync_panel_data. */
+        {
+            CensusLiveInput live;
+            CensusLiveInput_init(&live);
+            live.state = (SimState *)st;
+            for (int i = 0; i < 32; ++i) {
+                live.zoo[i] =
+                    (size_t)i < world->zoo_protos.size
+                        ? ((World *)world)->zoo_protos.data[i].bytes
+                        : NULL;
+                live.leaf[i] =
+                    (size_t)i < world->leaf_protos.size
+                        ? ((World *)world)->leaf_protos.data[i].bytes
+                        : NULL;
+            }
+            bool x_plant;
+            int x_species, y_species;
+            main_attractor_args(loop, world, &x_plant, &x_species,
+                                &y_species);
+            CensusAttractorData attr;
+            census_live_attractor(&live, x_plant, x_species,
+                                  y_species, &attr, NULL, NULL);
+            snprintf(buf, sizeof buf, "%lu",
+                     (unsigned long)attr.x_label);
+            DrawOptions_set_text_override(o, 0x170d, buf);
+            snprintf(buf, sizeof buf, "%lu",
+                     (unsigned long)attr.y_label);
+            DrawOptions_set_text_override(o, 0x170e, buf);
+            DrawOptions_set_selected_override(
+                o, 0x1706, st->gAttractDaysDown != 0);
+            DrawOptions_set_selected_override(
+                o, 0x1707, st->gAttractDaysDown == 0);
+        }
+        /* Gene Pool (win 22) text (session 40): continuous-gene
+         * row labels, discrete-gene header + allele labels,
+         * species box and colour button, all from the lifted
+         * _DrawAllGeneStrings/_DrawAlleleStrings/
+         * _FillInSpeciesBox/_OpenCensusGenePool sources (see
+         * census_graph.h).  Kind/selection are the original
+         * gGene* state, not the BioLab selection.  Fallbacks
+         * are reconstructed generic labels for absent data;
+         * the panel itself needs WINGALF to open. */
+        {
+            const bool gene_animal = st->gGeneAnimalDown != 0;
+            for (int gene = 0; gene < 9; ++gene) {
+                const int obj = gene == 0 ? 0x160e : 0x1610 + gene;
+                const int sel = gene_animal
+                                    ? st->gCGeneSelAnimal[gene]
+                                    : st->gCGeneSelPlant[gene];
+                CensusGeneString gs;
+                char fallback[16];
+                snprintf(fallback, sizeof fallback, "Gene %d",
+                         gene + 1);
+                DrawOptions_set_text_override(
+                    o, obj,
+                    census_genepool_continuous_string(gene_animal,
+                                                      sel, &gs)
+                        ? main_table_or(ctx, gs.table, gs.ptr,
+                                        fallback)
+                        : fallback);
+            }
+            CensusGeneString allele[7];
+            const int dsel = gene_animal ? st->gDgeneSelAnimal
+                                         : st->gDgeneSelPlant;
+            if (census_genepool_allele_strings(gene_animal, dsel,
+                                               allele)) {
+                for (int i = 0; i < 7; ++i) {
+                    const int obj = i == 0 ? 0x162a : 0x162c + i;
+                    DrawOptions_set_text_override(
+                        o, obj,
+                        allele[i].table
+                            ? main_table_or(ctx, allele[i].table,
+                                            allele[i].ptr,
+                                            i == 0 ? "Alleles" : "")
+                            : allele[i].literal);
+                }
+            }
+            /* Species box 0x1609 (_FillInSpeciesBox 5:0x7af4
+             * as called from _OpenCensusGenePool): all-down ->
+             * table 1016 ptr13/14, else the species proto name,
+             * else table 1008 ptr15. */
+            const SpeciesRecordVec *gene_records =
+                gene_animal ? &world->animal_records
+                            : &world->plant_records;
+            const int gene_species = st->gGeneSpeciesNum;
+            DrawOptions_set_text_override(
+                o, 0x1609,
+                st->gGeneAllDown != 0
+                    ? main_table_or(ctx, 1016,
+                                    gene_animal ? 13 : 14,
+                                    gene_animal ? "All Animals"
+                                                : "All Plants")
+                : gene_species >= 0 &&
+                          gene_species < (int)gene_records->size
+                    ? sl_string_cstr(
+                          &gene_records->data[gene_species].name)
+                    : main_table_or(ctx, 1008, 15, "No Selection"));
+            /* Colour button 0x1607 (_OpenCensusGenePool
+             * 10:0xb5ca): gColorButtonUp -> table 1008 ptr37,
+             * unselected, explanation picture 0x1603 visible;
+             * else ptr36, selected, picture 0x1602 visible.
+             * Fallback words corrected session 41: ptr36 is
+             * the colour-mode ("Yes") text. */
+            DrawOptions_set_text_override(
+                o, 0x1607,
+                main_table_or(ctx, 1008,
+                              st->gColorButtonUp != 0 ? 37 : 36,
+                              st->gColorButtonUp != 0 ? "No"
+                                                      : "Yes"));
+            DrawOptions_set_selected_override(
+                o, 0x1607, st->gColorButtonUp == 0);
+            DrawOptions_set_visible_override(
+                o, 0x1602, st->gColorButtonUp == 0);
+            DrawOptions_set_visible_override(
+                o, 0x1603, st->gColorButtonUp != 0);
+            /* Title 0x1604 (_UpdateCensusGenePool 10:0xb7b6):
+             * the object's own format fed the population
+             * total ds:0x713a.  Reconstructed format fallback
+             * only (panel needs WINGALF to open).  Computed
+             * here when the panel is active because the feed
+             * runs before sync_panel_data in the frame.
+             * Allele percent signs 0x1642..0x1647
+             * (_DrawAlleleGraph 10:0xa06e tail): table 1013
+             * ptr18 in colour 0xd when the allele is present
+             * in the shown proto and its bucket is non-zero,
+             * cleared otherwise. */
+            {
+                uint16_t bins[9][32];
+                uint32_t total = 0, allele_total = 0;
+                uint8_t marker[9];
+                bool marker_valid = false;
+                uint32_t counts[6] = {0};
+                bool present[6] = {false};
+                if (MainLoop_active_panel(loop) ==
+                    MainPanel_CensusGenePool) {
+                    const int dgene = gene_animal
+                                          ? st->gDgeneSelAnimal
+                                          : st->gDgeneSelPlant;
+                    World_genepool_panel(
+                        (World *)world, gene_animal,
+                        st->gGeneAllDown != 0, gene_species,
+                        gene_animal ? st->gCGeneSelAnimal
+                                    : st->gCGeneSelPlant,
+                        dgene >= 1 ? dgene : 1, bins, &total,
+                        marker, &marker_valid, counts,
+                        &allele_total, present);
+                }
+                char title[64];
+                snprintf(title, sizeof title, "Population %lu",
+                         (unsigned long)total);
+                DrawOptions_set_text_override(o, 0x1604, title);
+                for (int i = 0; i < 6; ++i) {
+                    DrawOptions_set_text_override(
+                        o, 0x1642 + i,
+                        present[i] && counts[i] > 0
+                            ? main_table_or(ctx, 1013, 18, "%")
+                            : "");
+                    DrawOptions_set_text_color_override(
+                        o, 0x1642 + i, 0xd);
+                }
+            }
+        }
         /* Evaluation (win 21) table-1020 text (session 30
          * item 2): labels ptr22-24, rating title ptr1-21 by
          * score/change bands, hint ptr65 (no life) / ptr44
@@ -3474,6 +4001,45 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                     DrawOptions_set_text_override(
                         o, 0xe0c, s ? s : "Gender");
                 }
+                /* Session 48: Turn Type / Turn Angle / Die-Off /
+                 * Number Of Children display fields (were blank). */
+                {
+                    static const int kAnGene3[3] = {1011, 1011,
+                                                    1011};
+                    static const int kTurnTypePtr[3] = {0x2e, 0x2f,
+                                                        0x30};
+                    static const char *const kTurnType[] = {
+                        "Looping", "Random", "Zig-Zag"};
+                    static const int kPhys4[4] = {1003, 1003, 1003,
+                                                  1003};
+                    static const int kTurnAnglePtr[4] = {0xd, 0x2a,
+                                                         0x2b, 0xe};
+                    static const char *const kTurnAngle[] = {
+                        "Low", "Medium-Low", "Medium-High",
+                        "High"};
+                    static const int kDieOffPtr[3] = {0x1f, 0x20,
+                                                      0x21};
+                    static const char *const kDieOff[] = {
+                        "Immortal", "Old Age", "Medium Age"};
+                    static const int kNoTable[4] = {0, 0, 0, 0};
+                    static const int kNoPtr[4] = {0, 0, 0, 0};
+                    static const char *const kChildren[] = {
+                        "1", "2", "4", "8"};
+                    main_feed_genome_field(
+                        ctx, loop, MainPanel_AnimalGenome, 0xe06,
+                        0xe05, kAnGene3, kTurnTypePtr, kTurnType,
+                        3);
+                    main_feed_genome_field(
+                        ctx, loop, MainPanel_AnimalGenome, 0xe47,
+                        0xe45, kPhys4, kTurnAnglePtr, kTurnAngle,
+                        4);
+                    main_feed_genome_field(
+                        ctx, loop, MainPanel_AnimalGenome, 0xe2e,
+                        0xe2c, kAnGene3, kDieOffPtr, kDieOff, 3);
+                    main_feed_genome_field(
+                        ctx, loop, MainPanel_AnimalGenome, 0xe55,
+                        0xe53, kNoTable, kNoPtr, kChildren, 4);
+                }
             }
             if (loop->panel.genome_scratch_valid && plant_g) {
                 const bool nectar = (sp[0x4a] & 2) != 0;
@@ -3507,6 +4073,36 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                         main_table_or(ctx, 1015, 11 + ((q + 2) & 3),
                                       kSeas[(q + 2) & 3]));
                 }
+                /* Session 48: Gender / Structure / Seeds display
+                 * fields (were blank). */
+                {
+                    static const int kGenderTable[4] = {1011, 1011,
+                                                        1011, 1015};
+                    static const int kGenderPtr[4] = {0x1c, 0x1a,
+                                                      0x1b, 2};
+                    static const char *const kGender[] = {
+                        "Asexual", "Male", "Female", "Both"};
+                    static const int kPlGene4[4] = {1015, 1015,
+                                                    1015, 1015};
+                    static const int kStructurePtr[4] = {3, 4, 5,
+                                                         6};
+                    static const char *const kStructure[] = {
+                        "Floating", "Grass", "Shrub", "Tree"};
+                    static const int kSeedsPtr[4] = {7, 0xa, 8, 9};
+                    static const char *const kSeeds[] = {
+                        "Sticky", "Dropping", "Drifting", "Fruit"};
+                    main_feed_genome_field(
+                        ctx, loop, MainPanel_PlantGenome, 0xf17,
+                        0xf10, kGenderTable, kGenderPtr, kGender,
+                        4);
+                    main_feed_genome_field(
+                        ctx, loop, MainPanel_PlantGenome, 0xf18,
+                        0xf0f, kPlGene4, kStructurePtr, kStructure,
+                        4);
+                    main_feed_genome_field(
+                        ctx, loop, MainPanel_PlantGenome, 0xf19,
+                        0xf0e, kPlGene4, kSeedsPtr, kSeeds, 4);
+                }
             }
         }
         /* Census Graphs (win 20): series names + axis maxima. */
@@ -3539,6 +4135,289 @@ static void main_feed_panel_overrides(DrawContext *ctx,
 static bool main_tile_draw(void *ctx, Framebuffer *fb, int tile_id,
                            int x, int y) {
     return tile_set_panel_hook(ctx, tile_id, fb, x, y);
+}
+
+/* Session 33 map legend: the original shipped no legend, which
+ * is half of why the map read as gibberish.  Drawn in the grey
+ * workspace below the Map of World window (map ends y=424,
+ * status line y=474), so it covers no original surface.
+ * Swatches use the readable palette in readable style and the
+ * classic indices in classic style. */
+static void main_draw_map_legend(Framebuffer *fb, DrawContext *ctx,
+                                 bool classic) {
+    static const struct { const char *label; uint8_t readable;
+                          uint8_t classic; } items[] = {
+        {"Land", kReadableLand, 6},   {"Water", kReadableWater, 4},
+        {"Plants", kReadableSpeciesBase + 2, 2},
+        {"Animals", kReadableSpeciesBase + 9, 9},
+        {"Food", kReadableFood, 5},   {"Walls", kReadableWall, 7},
+    };
+    const int y = kMapY + kMapH + 12;
+    Framebuffer_fill_rect(fb, kMapX - 2, y - 4, kMapW + 4, 34, 8);
+    int x = kMapX;
+    for (size_t i = 0; i < sizeof items / sizeof items[0]; ++i) {
+        Framebuffer_fill_rect(fb, x, y, 12, 12,
+                              classic ? items[i].classic
+                                      : items[i].readable);
+        panel_outline_rect(fb, RectI_make(x, y, x + 11, y + 11), 0, 1);
+        main_draw_text(fb, ctx, x + 15, y, items[i].label, 0, 8);
+        x += 15 + (int)strlen(items[i].label) * 7 + 14;
+    }
+    main_draw_text(fb, ctx, kMapX, y + 16,
+                   classic ? "Classic map (original colours) - "
+                             "Ctrl+M: readable   F9: Settings"
+                           : "Readable map - Ctrl+M: classic "
+                             "original colours   F9: Settings",
+                   0, 8);
+}
+
+/* Session 35: first-run / no-data welcome panel.  Drawn
+ * instead of the synthetic noise grid when no world is
+ * loaded, so a new player sees what is missing and what to
+ * do next, in the window.  Text/geometry: first_run.h. */
+static void main_draw_first_run_panel(Framebuffer *fb,
+                                      DrawContext *ctx) {
+    const int h = first_run_panel_height();
+    Framebuffer_fill_rect(fb, kFirstRunPanelX, kFirstRunPanelY,
+                          kFirstRunPanelW, h, 7);
+    panel_outline_rect(
+        fb,
+        RectI_make(kFirstRunPanelX, kFirstRunPanelY,
+                   kFirstRunPanelX + kFirstRunPanelW - 1,
+                   kFirstRunPanelY + h - 1),
+        0, 2);
+    main_draw_caption(fb, ctx, kFirstRunPanelX, kFirstRunPanelY,
+                      kFirstRunPanelW, first_run_title());
+    for (int i = 0; i < first_run_line_count(); ++i) {
+        const char *line = first_run_line(i);
+        if (!line[0]) continue;
+        main_draw_text(fb, ctx, kFirstRunPanelX + 16,
+                       kFirstRunPanelY + kFirstRunCaptionH + 6 +
+                           i * kFirstRunLineH,
+                       line, 0, 7);
+    }
+}
+
+/* Session 37: partial-data (.LIF-only) notice.  Drawn when a
+ * world is loaded but WINGALF is not: grey fallback menus, no
+ * labs/help/art, and edit mode showing the whole map.  Banner
+ * sits in the empty workspace above the map title, covering
+ * no play area.  Text/geometry: first_run.h. */
+static void main_draw_partial_notice(Framebuffer *fb,
+                                     DrawContext *ctx,
+                                     bool edit_mode) {
+    Framebuffer_fill_rect(fb, kPartialNoticeX, kPartialNoticeY,
+                          kPartialNoticeW, kPartialNoticeH, 15);
+    panel_outline_rect(
+        fb,
+        RectI_make(kPartialNoticeX, kPartialNoticeY,
+                   kPartialNoticeX + kPartialNoticeW - 1,
+                   kPartialNoticeY + kPartialNoticeH - 1),
+        0, 2);
+    main_draw_text(fb, ctx, kPartialNoticeX + 12,
+                   kPartialNoticeY + 5, partial_data_title(), 0, 15);
+    for (int i = 0; i < 2; ++i)
+        main_draw_text(fb, ctx, kPartialNoticeX + 12,
+                       kPartialNoticeY + 5 +
+                           (i + 1) * kPartialNoticeLineH,
+                       partial_data_line(edit_mode, i), 0, 15);
+}
+
+/* Session 37: edit-window title + legend (port chrome, labelled
+ * as such in the title).  Before: a blank grey title strip, a
+ * blank yellow strip below the tiles, and unexplained white
+ * orgot dots / artifact outlines.  Title goes on the existing
+ * strip above the tiles; the legend repaints the blank strip
+ * below them.  Both align to the tile rect actually drawn
+ * (edit_window_tile_rect) and are skipped when a pressing's
+ * window def leaves no room, rather than covering tiles. */
+static void main_draw_edit_chrome(Framebuffer *fb, DrawContext *ctx,
+                                  const WindowDef *edit_win) {
+    RectI tiles;
+    if (!edit_window_tile_rect(edit_win, edit_win->rect[0],
+                               edit_win->rect[1] + kMenuH, &tiles))
+        return;
+    const int w = RectI_width(tiles);
+    if (w < 300) return;
+    if (tiles.top >= 16)
+        main_draw_text(fb, ctx, tiles.left + 8, tiles.top - 14,
+                       edit_window_title(), 0, 7);
+    const int ly = tiles.bottom + 1;
+    if (ly + 18 > kStatusY) return;
+    Framebuffer_fill_rect(fb, tiles.left, ly, w, 18, 8);
+    panel_outline_rect(fb, RectI_make(tiles.left, ly,
+                                      tiles.right, ly + 17),
+                       0, 1);
+    int x = tiles.left + 8;
+    for (int i = 0; i < edit_legend_count(); ++i) {
+        const EditLegendItem *item = edit_legend_item(i);
+        const int sy = ly + 4;
+        if (item->kind == EditLegend_Fill) {
+            Framebuffer_fill_rect(fb, x, sy, 12, 10, item->color);
+        } else {
+            Framebuffer_fill_rect(fb, x, sy, 12, 10, 2);
+            if (item->kind == EditLegend_Living)
+                Framebuffer_fill_rect(fb, x + 4, sy + 3, 4, 4,
+                                      item->color);
+            else
+                panel_outline_rect(
+                    fb, RectI_make(x + 1, sy + 1, x + 10, sy + 8),
+                    item->color, 1);
+        }
+        panel_outline_rect(fb, RectI_make(x, sy, x + 11, sy + 9),
+                           0, 1);
+        main_draw_text(fb, ctx, x + 15, ly + 3, item->label, 0, 8);
+        x += 15 + (int)strlen(item->label) * 7 + 14;
+    }
+}
+
+/* Session 34: in-game Settings panel (F9).  Port surface, drawn
+ * in the picker's bevelled chrome style on the geometry in
+ * settings_panel.h, so drawn rows are the hit rows.  Values
+ * come from settings_panel_row_value: displayed == underlying. */
+static void main_draw_settings_panel(Framebuffer *fb,
+                                     DrawContext *ctx,
+                                     const SettingsPanel *panel,
+                                     const PlayerSettings *settings) {
+    if (!panel->open) return;
+    Framebuffer_fill_rect(fb, kSettingsPanelX, kSettingsPanelY,
+                          kSettingsPanelW, kSettingsPanelH, 7);
+    panel_outline_rect(
+        fb,
+        RectI_make(kSettingsPanelX, kSettingsPanelY,
+                   kSettingsPanelX + kSettingsPanelW - 1,
+                   kSettingsPanelY + kSettingsPanelH - 1),
+        0, 2);
+    main_draw_caption(fb, ctx, kSettingsPanelX, kSettingsPanelY,
+                      kSettingsPanelW, "Settings");
+    for (int row = 0; row < kSettingsRowCount; ++row) {
+        int rx, ry, rw, rh;
+        settings_panel_row_rect(row, &rx, &ry, &rw, &rh);
+        const bool sel = row == panel->selected;
+        if (sel)
+            Framebuffer_fill_rect(fb, rx, ry + 2, rw, rh - 4, 4);
+        const uint8_t fg = sel ? 15 : 0;
+        const uint8_t bg = sel ? 4 : 7;
+        main_draw_text(fb, ctx, rx + 10, ry + 8,
+                       settings_panel_row_label(row), fg, bg);
+        char buf[16];
+        const char *value =
+            settings_panel_row_value(row, settings, buf, sizeof buf);
+        const int vx = kSettingsPanelX + kSettingsValueX;
+        if (row == SettingsRow_Volume) {
+            /* Bar plus percent: bar fill is the value. */
+            Framebuffer_fill_rect(fb, vx, ry + 9,
+                                  kSettingsVolumeBarW, 10, 15);
+            Framebuffer_fill_rect(
+                fb, vx, ry + 9,
+                kSettingsVolumeBarW * settings->volume_percent / 100,
+                10, 2);
+            panel_outline_rect(
+                fb,
+                RectI_make(vx, ry + 9, vx + kSettingsVolumeBarW - 1,
+                           ry + 18),
+                0, 1);
+            main_draw_text(fb, ctx, vx + kSettingsVolumeBarW + 8,
+                           ry + 8, value, fg, bg);
+        } else if (row == SettingsRow_Close) {
+            main_draw_text(fb, ctx, vx, ry + 8, value, fg, bg);
+        } else {
+            main_draw_text(fb, ctx, vx, ry + 8, "< ", fg, bg);
+            main_draw_text(fb, ctx, vx + 16, ry + 8, value, fg, bg);
+            main_draw_text(fb, ctx, vx + 140, ry + 8, ">", fg, bg);
+        }
+    }
+    main_draw_text(fb, ctx, kSettingsPanelX + 10,
+                   kSettingsPanelY + kSettingsPanelH -
+                       kSettingsFooterH + 3,
+                   "Arrows: choose/change   Esc: close",
+                   0, 7);
+}
+
+/* Session 38: apply the persisted window scale to the live
+ * windowed window.  In fullscreen the size is deferred: the
+ * remembered windowed size is updated now and this runs again
+ * when fullscreen is left (backends restore the pre-fullscreen
+ * rect, which would otherwise silently drop the new scale).
+ * A backend clamp to a small display arrives as a Resize with
+ * the granted size; the resize handler then clears the scale
+ * to Auto so the panel never claims a size the window is not. */
+static void main_apply_window_scale(Platform *platform,
+                                    PlayerSettings *settings,
+                                    int *last_window_w,
+                                    int *last_window_h) {
+    if (settings->window_scale < 1 || settings->window_scale > 4)
+        return;
+    const int w = kSurfaceW * settings->window_scale;
+    const int h = kSurfaceH * settings->window_scale;
+    settings->window_width = w;
+    settings->window_height = h;
+    *last_window_w = w;
+    *last_window_h = h;
+    if (Platform_is_fullscreen(platform)) {
+        printf("simlife_port: window scale %dx (Settings; "
+               "applies when fullscreen is left)\n",
+               settings->window_scale);
+    } else if (Platform_set_window_size(platform, w, h)) {
+        printf("simlife_port: window scale %dx (%dx%d, "
+               "Settings)\n",
+               settings->window_scale, w, h);
+    } else {
+        printf("simlife_port: window scale %dx remembered "
+               "(Settings; window resize unavailable)\n",
+               settings->window_scale);
+    }
+}
+
+/* Apply a Settings panel change through the same paths as the
+ * session-32/33 hotkeys.  Fullscreen failure reverts the
+ * setting so the panel never displays a state the window is
+ * not in.  Timbre takes effect from the next song (the synth
+ * reads it at song start). */
+static void main_apply_settings_action(Platform *platform,
+                                       MainLoop *loop,
+                                       PlayerSettings *settings,
+                                       SettingsAction action,
+                                       int *last_window_w,
+                                       int *last_window_h) {
+    switch (action) {
+    case SettingsAction_Fullscreen:
+        if (Platform_set_fullscreen(platform,
+                                    settings->fullscreen)) {
+            printf("simlife_port: fullscreen %s (Settings)\n",
+                   settings->fullscreen ? "on" : "off");
+            if (!settings->fullscreen)
+                main_apply_window_scale(platform, settings,
+                                        last_window_w,
+                                        last_window_h);
+        } else {
+            settings->fullscreen = Platform_is_fullscreen(platform);
+        }
+        break;
+    case SettingsAction_WindowScale:
+        main_apply_window_scale(platform, settings, last_window_w,
+                                last_window_h);
+        break;
+    case SettingsAction_Volume:
+        MainLoop_sound_set_master_gain_q8(
+            loop, player_settings_volume_gain_q8(
+                      settings->volume_percent));
+        printf("simlife_port: volume %d%% (Settings)\n",
+               settings->volume_percent);
+        break;
+    case SettingsAction_MapStyle:
+        printf("simlife_port: map style %s (Settings)\n",
+               settings->map_style == 1 ? "classic" : "readable");
+        break;
+    case SettingsAction_Timbre:
+        loop->sound.config.timbre_mode = settings->music_timbre;
+        printf("simlife_port: music timbre %d (Settings, "
+               "next song)\n",
+               settings->music_timbre);
+        break;
+    default:
+        break;
+    }
 }
 
 static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
@@ -3679,10 +4558,11 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
                            ? "Plant"
                            : "Animal",
                        5, 8);
-        main_draw_text(fb, ctx, 430, kMenuH + 8,
-                       "Populate   Build World   HELP", 0, 8);
-        main_draw_text(fb, ctx, 180, kMenuH + 44,
-                       "Low -------- High", 0, 8);
+        /* Session 38: no inert Populate / Build World / HELP /
+         * Low-High labels here.  Without WINGALF those controls
+         * do not exist; drawing their names promised buttons
+         * that cannot be clicked (the partial-data notice and
+         * welcome panel explain the state instead). */
         Framebuffer_fill_rect(fb, kMapX - 2, kMapY - 20, kMapW + 4,
                               18, 7);
         main_draw_text(fb, ctx, kMapX + 200, kMapY - 17,
@@ -3712,19 +4592,35 @@ static void main_draw_chrome(Framebuffer *fb, DrawContext *ctx,
                 tool_name = tool_buf;
             }
         }
-        snprintf(status, sizeof status,
-                 "%s   Year %d   Day %d   Tick %d   Animals %zu   "
-                 "Plants %zu   Species %zu/%zu%s",
-                 edit_mode ? "Edit" : "Map",
-                 (int)world->state.gYear, (int)world->state.gDay,
-                 (int)world->state.gTimeOfDay,
-                 World_animal_alive(world),
-                 World_plant_alive(world),
-                 world->animal_records.size,
-                 world->plant_records.size, tool_name);
+        if (edit_mode) {
+            /* Session 36: the full status plus the tool name
+             * overflowed the 640px surface ("No Tool" clipped
+             * to "No"); drop the species counts in edit mode
+             * so the tool name -- the edit-relevant part --
+             * always fits. */
+            snprintf(status, sizeof status,
+                     "Edit   Year %d   Day %d   Tick %d   "
+                     "Animals %zu   Plants %zu%s",
+                     (int)world->state.gYear,
+                     (int)world->state.gDay,
+                     (int)world->state.gTimeOfDay,
+                     World_animal_alive(world),
+                     World_plant_alive(world), tool_name);
+        } else {
+            snprintf(status, sizeof status,
+                     "Map   Year %d   Day %d   Tick %d   "
+                     "Animals %zu   Plants %zu   Species %zu/%zu",
+                     (int)world->state.gYear,
+                     (int)world->state.gDay,
+                     (int)world->state.gTimeOfDay,
+                     World_animal_alive(world),
+                     World_plant_alive(world),
+                     world->animal_records.size,
+                     world->plant_records.size);
+        }
     } else {
-        snprintf(status, sizeof status,
-                 "SimLife - no world loaded (use --data)");
+        snprintf(status, sizeof status, "%s",
+                 first_run_status());
     }
     main_draw_text(fb, ctx, 10, kStatusY + 5, status, 0, 8);
 }
@@ -3837,6 +4733,14 @@ static int run(CliOptions *options) {
     bool tiles_early = false;
     bool cfg_found = false;
     int profile_keys = 0;
+    /* Session 32 player settings (presentation only). */
+    PlayerSettings settings;
+    SlString settings_file;
+    bool settings_active = false;
+    PlayerSettings_init(&settings);
+    sl_string_init(&settings_file);
+    bool windowed_backend = false;
+    int last_window_w = 0, last_window_h = 0;
 
     SimState_init(&state);
     SimRng_init(&rng);
@@ -4067,15 +4971,26 @@ static int run(CliOptions *options) {
         apply_sound_config(&sound_config, &state);
     }
 
-    const bool want_run = have_world || options->headless_smoke ||
+    /* Session 35: a bare launch (double-click) always opens
+     * the window -- with data auto-found it plays, without it
+     * the welcome panel explains what to add.  Before, the
+     * no-data bare launch printed to an invisible console and
+     * exited, which reads as "the game does not start". */
+    const bool want_run = options->no_options || have_world ||
+                          options->headless_smoke ||
                           options->window || options->panel_chosen ||
+                          options->edit_window ||
+                          !sl_string_empty(&options->menu_open) ||
                           !sl_string_empty(&options->dump_ppm_path) ||
                           options->frames >= 0 ||
                           options->title_song == 1 ||
                           options->backend_chosen ||
                           options->help_topic != -2;
     if (!want_run) {
-        printf("simlife_port: try --headless-smoke or --help\n");
+        printf("simlife_port: no SimLife data found. Put your "
+               "disc image or installed game folder beside "
+               "this program, drag it onto the program, or "
+               "use --data PATH (see --help).\n");
         result = 0;
         goto cleanup;
     }
@@ -4095,8 +5010,55 @@ static int run(CliOptions *options) {
         result = 1;
         goto cleanup;
     }
-    config.width = kSurfaceW;
-    config.height = kSurfaceH;
+    /* Session 32: player settings.  Windowed runs remember
+     * window size/fullscreen/volume/timbre in a per-user file;
+     * headless runs never touch it (deterministic tests and
+     * checksums) unless --settings names a file explicitly.
+     * CLI flags override the file for this run and are what
+     * gets remembered at exit. */
+    if (!options->no_settings &&
+        (!sl_string_empty(&options->settings_path) ||
+         backend != PlatformBackend_Headless)) {
+        settings_active = true;
+        if (!sl_string_empty(&options->settings_path)) {
+            sl_string_assign(&settings_file,
+                             sl_string_cstr(&options->settings_path));
+        } else {
+            SlString dir = user_data_dir();
+            sl_join_entry(sl_string_cstr(&dir), "settings.ini",
+                          &settings_file);
+            sl_string_free(&dir);
+        }
+        if (player_settings_load(&settings,
+                                 sl_string_cstr(&settings_file)))
+            printf("simlife_port: player settings from %s "
+                   "(window %dx%d fullscreen=%d volume=%d "
+                   "timbre=%d)\n",
+                   sl_string_cstr(&settings_file),
+                   settings.window_width, settings.window_height,
+                   settings.fullscreen ? 1 : 0,
+                   settings.volume_percent, settings.music_timbre);
+    }
+    if (options->fullscreen >= 0)
+        settings.fullscreen = options->fullscreen != 0;
+    if (options->volume_percent >= 0)
+        settings.volume_percent = options->volume_percent;
+    if (options->music_timbre_chosen)
+        settings.music_timbre = options->music_timbre;
+    if (options->map_style >= 0)
+        settings.map_style = options->map_style;
+    if (options->window_scale >= 1 && options->window_scale <= 4)
+        settings.window_scale = options->window_scale;
+    player_settings_initial_window_size(
+        &settings, options->window_scale, kSurfaceW, kSurfaceH,
+        &config.width, &config.height);
+    config.fullscreen =
+        settings.fullscreen && backend != PlatformBackend_Headless;
+    windowed_backend = backend != PlatformBackend_Headless;
+    if (windowed_backend && !config.fullscreen) {
+        last_window_w = config.width;
+        last_window_h = config.height;
+    }
     if (!Platform_create_window(platform, &config)) {
         fprintf(stderr,
                 "simlife_port: failed to create window "
@@ -4117,8 +5079,6 @@ static int run(CliOptions *options) {
     /* Real grid when a world is loaded, else synthetic 8px cells. */
     const int cols = have_world ? world.cols : width / 8;
     const int rows = have_world ? world.rows : height / 8;
-    const int cell_w = cols > 0 ? width / cols : 8;
-    const int cell_h = rows > 0 ? height / rows : 8;
     Framebuffer_init(&framebuffer, kSurfaceW, kSurfaceH, 8);
     default_palette(&palette);
 
@@ -4194,7 +5154,10 @@ static int run(CliOptions *options) {
     loop_hooks.beep.ctx = &run_ctx;
     SimState *sim_state = have_world ? &world.state : &fallback_state;
     MainLoop_init(&main_loop, sim_state, audio_sink, &loop_hooks);
-    main_loop.sound.config.timbre_mode = options->music_timbre;
+    main_loop.sound.config.timbre_mode = settings.music_timbre;
+    MainLoop_sound_set_master_gain_q8(
+        &main_loop,
+        player_settings_volume_gain_q8(settings.volume_percent));
     {
         CensusProcHooks census_hooks;
         CensusProcHooks_init(&census_hooks);
@@ -4251,8 +5214,11 @@ static int run(CliOptions *options) {
                 sl_const_byte_span(hlp.data, hlp.size))) {
             sl_bytes_free(&hlp);
             if (options->help_topic != -2) {
-                fprintf(stderr, "simlife_port: help file not loaded "
-                                "(use --help-file SL31.HLP)\n");
+                fprintf(stderr,
+                        "simlife_port: the help file was not "
+                        "found. It (SL31.HLP) is part of your "
+                        "SimLife data; point --data at that "
+                        "data, or --help-file at the file.\n");
                 result = 1;
                 goto cleanup;
             }
@@ -4299,6 +5265,13 @@ static int run(CliOptions *options) {
     input_hooks.edit_scroll.fn = hook_edit_scroll;
     input_hooks.edit_scroll.ctx = &run_ctx;
     GameInputHandler_init(&input_handler, sim_state, &input_hooks);
+    /* Session 36: remembered game speed (settings.ini).  Only
+     * when settings are active, so headless determinism and
+     * the default Medium check mark are unchanged otherwise.
+     * Menu check marks refresh when the bar installs below. */
+    if (settings_active)
+        GameInputHandler_set_speed(&input_handler,
+                                   settings.game_speed);
     input_handler_ready = true;
     MainLoop_bind_input(&main_loop, &input_handler);
     run_ctx.input = &input_handler;
@@ -4493,6 +5466,70 @@ static int run(CliOptions *options) {
         main_consume_presentation(&run_ctx);
         if (input_quit) break;
     }
+    /* Session 36 hooks, applied last so the requested surface
+     * is the one rendered: --edit-window goes through the real
+     * Windows-menu command 0xfd45 (_OpenEditWindow), --menu
+     * opens the real
+     * MenuUi dropdown state.  Without game data there is no
+     * menu bar to open (labels live in the user's WINGALF);
+     * say so plainly and leave the welcome panel up. */
+    if (options->edit_window) {
+        MainLoop_dispatch_command(&main_loop, 0xfd45);
+        printf("simlife_port: edit window %s\n",
+               !have_world ? "requested (no game data yet)"
+               : have_wingalf_ui
+                   ? "opened"
+                   : "whole map only (incomplete game data, "
+                     "see notice in window)");
+    }
+    if (!sl_string_empty(&options->menu_open)) {
+        const char *want = sl_string_cstr(&options->menu_open);
+        const MenuBar *bar = MainLoop_menu_bar(&main_loop);
+        int menu_index = -1;
+        long as_index = 0;
+        if (parse_long(want, &as_index) && as_index >= 0)
+            menu_index = (int)as_index;
+        else if (bar) {
+            for (size_t m = 0; m < bar->menus.size; ++m) {
+                SlString text, hint;
+                sl_string_init(&text);
+                sl_string_init(&hint);
+                menu_label_display(
+                    sl_string_cstr(&bar->menus.data[m].title),
+                    &text, &hint, NULL);
+                const bool match =
+                    sl_ascii_ieq(sl_string_cstr(&text), want);
+                sl_string_free(&text);
+                sl_string_free(&hint);
+                if (match) { menu_index = (int)m; break; }
+            }
+        }
+        if (menu_index >= 0 &&
+            MainLoop_open_menu_dropdown(
+                &main_loop, menu_index, (int)options->menu_item)) {
+            SlString text, hint;
+            sl_string_init(&text);
+            sl_string_init(&hint);
+            menu_label_display(
+                sl_string_cstr(&bar->menus.data[menu_index].title),
+                &text, &hint, NULL);
+            printf("simlife_port: menu %d (%s) open, item %ld\n",
+                   menu_index, sl_string_cstr(&text),
+                   options->menu_item);
+            sl_string_free(&text);
+            sl_string_free(&hint);
+        } else if (!bar) {
+            printf("simlife_port: --menu %s: no menus %s\n", want,
+                   have_world ? "with incomplete game data "
+                                "(see notice in window)"
+                              : "without game data "
+                                "(see welcome panel)");
+        } else {
+            printf("simlife_port: --menu %s: no such menu "
+                   "(%zu menus, 0-based)\n",
+                   want, bar->menus.size);
+        }
+    }
     if (!sl_string_empty(&options->song_path)) {
         SlBytes song_bytes;
         bool song_ok;
@@ -4526,12 +5563,19 @@ static int run(CliOptions *options) {
     long frames_done = 0;
     bool quit = false;
     bool splash_open =
-        (!headless || options->splash) && have_wingalf_ui;
+        ((!headless && !options->edit_window &&
+          sl_string_empty(&options->menu_open)) ||
+         options->splash) &&
+        have_wingalf_ui;
+    /* Session 34: in-game Settings panel (F9). */
+    SettingsPanel settings_panel;
+    SettingsPanel_init(&settings_panel);
+    if (options->settings_panel) SettingsPanel_open(&settings_panel);
     bool mouse_left_down = false;
     /* Hunt 4 + item 6: present letterboxes the framebuffer into
      * the window (aspect preserved), so mouse coords map back
      * through the same letterbox rect after a resize. */
-    int window_w = framebuffer.width, window_h = framebuffer.height;
+    int window_w = config.width, window_h = config.height;
     /* Item 6 input-draw state: windowed until-quit mode draws
      * immediately after input (throttled to one input-only draw
      * per 8 ms) instead of waiting up to a full 34 ms timer
@@ -4539,13 +5583,92 @@ static int run(CliOptions *options) {
      * frames still own ticking/tutor/audio/hold-repeat. */
     bool pending_input_draw = false;
     uint64_t last_input_draw_ms = 0;
+    size_t clicks_injected = 0; /* session 44 --click queue */
     while (!quit && (frame_limit == 0 || frames_done < frame_limit)) {
         if (headless) {
             /* Deterministic manual clock: one timer interval/frame. */
             HeadlessPlatform *headless_platform =
                 HeadlessPlatform_from_platform(platform);
-            if (headless_platform != NULL)
+            if (headless_platform != NULL) {
                 HeadlessPlatform_advance_time(headless_platform, 34);
+                /* Session 44: one queued --click per frame, only
+                 * after the first drawn frame so the panel origin
+                 * and hit rects the click must land on exist.
+                 * MouseDown+MouseUp (or one MouseDoubleClick)
+                 * through the same event path a real press takes. */
+                if (frames_done >= 1 &&
+                    clicks_injected < options->clicks_size) {
+                    const int cx =
+                        options->clicks_data[clicks_injected].x;
+                    const int cy =
+                        options->clicks_data[clicks_injected].y;
+                    const int click_kind =
+                        options->clicks_data[clicks_injected].kind;
+                    ++clicks_injected;
+                    PlatformEvent click;
+                    PlatformEvent_init(&click);
+                    /* --click is framebuffer coords; the event
+                     * path letterbox-maps window coords back, so
+                     * unmap through the same box (a 2x window
+                     * otherwise halves the click). */
+                    if (window_w > 0 && window_h > 0 &&
+                        framebuffer.width > 0 &&
+                        framebuffer.height > 0 &&
+                        (window_w != framebuffer.width ||
+                         window_h != framebuffer.height)) {
+                        const PlatformLetterbox box =
+                            platform_letterbox(
+                                window_w, window_h,
+                                framebuffer.width,
+                                framebuffer.height);
+                        click.x = platform_letterbox_unmap_coord(
+                            cx, box.x, box.w, framebuffer.width);
+                        click.y = platform_letterbox_unmap_coord(
+                            cy, box.y, box.h, framebuffer.height);
+                    } else {
+                        click.x = cx;
+                        click.y = cy;
+                    }
+                    click.button = 1;
+                    if (click_kind == 1) {
+                        click.type =
+                            PlatformEventType_MouseDoubleClick;
+                        click.buttons = kButtonHeldLeft;
+                        HeadlessPlatform_inject_event(
+                            headless_platform, &click);
+                    } else if (click_kind == 2) {
+                        click.type = PlatformEventType_MouseDown;
+                        click.buttons = kButtonHeldLeft;
+                        HeadlessPlatform_inject_event(
+                            headless_platform, &click);
+                    } else if (click_kind == 3) {
+                        click.type = PlatformEventType_MouseUp;
+                        click.buttons = 0;
+                        HeadlessPlatform_inject_event(
+                            headless_platform, &click);
+                    } else if (click_kind == 4) {
+                        click.type = PlatformEventType_MouseMove;
+                        click.buttons = kButtonHeldLeft;
+                        HeadlessPlatform_inject_event(
+                            headless_platform, &click);
+                    } else {
+                        click.type = PlatformEventType_MouseDown;
+                        click.buttons = kButtonHeldLeft;
+                        HeadlessPlatform_inject_event(
+                            headless_platform, &click);
+                        click.type = PlatformEventType_MouseUp;
+                        click.buttons = 0;
+                        HeadlessPlatform_inject_event(
+                            headless_platform, &click);
+                    }
+                    printf("simlife_port: injected %s %d,%d\n",
+                           click_kind == 1 ? "double-click"
+                           : click_kind == 2 ? "press"
+                           : click_kind == 3 ? "release"
+                           : click_kind == 4 ? "move" : "click",
+                           cx, cy);
+                }
+            }
         }
         PlatformEvent event;
         bool saw_timer = false;
@@ -4569,6 +5692,100 @@ static int run(CliOptions *options) {
                 event.width > 0 && event.height > 0) {
                 window_w = event.width;
                 window_h = event.height;
+                /* Remember the windowed size only: a fullscreen
+                 * Resize carries the monitor size, which must
+                 * not become next run's window size. */
+                if (windowed_backend &&
+                    !Platform_is_fullscreen(platform) &&
+                    player_settings_window_size_usable(
+                        event.width, event.height)) {
+                    last_window_w = event.width;
+                    last_window_h = event.height;
+                    /* Session 38: a size that is not the exact
+                     * scale multiple (manual drag, or a backend
+                     * display clamp) means the scale row must
+                     * read Auto, not a size the window is not. */
+                    if (settings.window_scale >= 1 &&
+                        settings.window_scale <= 4 &&
+                        (event.width !=
+                             kSurfaceW * settings.window_scale ||
+                         event.height !=
+                             kSurfaceH * settings.window_scale))
+                        settings.window_scale = 0;
+                }
+            }
+            /* Session 32 window-level keys, before picker /
+             * splash / modal routing: F11 or Alt+Enter toggles
+             * fullscreen, Ctrl+Plus/Ctrl+Minus adjusts master
+             * volume.  These are port controls, not original
+             * game keys (F11 and Ctrl+OEM-plus/minus are unused
+             * by the original accelerator table); they work on
+             * the splash and over modals because they only
+             * touch presentation, never game state. */
+            if (event.type == PlatformEventType_KeyDown) {
+                const int vk = translate_event(&event,
+                                               options->backend)
+                                   .vk;
+                const bool alt =
+                    (event.modifiers & kModAlt) != 0;
+                const bool ctrl =
+                    (event.modifiers & kModControl) != 0;
+                if (!event.repeat &&
+                    (vk == 0x7a /* VK_F11 */ ||
+                     (alt && vk == 0x0d /* VK_RETURN */))) {
+                    const bool want =
+                        !Platform_is_fullscreen(platform);
+                    if (Platform_set_fullscreen(platform, want)) {
+                        settings.fullscreen = want;
+                        printf("simlife_port: fullscreen %s "
+                               "(F11 / Alt+Enter toggles)\n",
+                               want ? "on" : "off");
+                        if (!want)
+                            main_apply_window_scale(
+                                platform, &settings,
+                                &last_window_w, &last_window_h);
+                    }
+                    continue;
+                }
+                if (!event.repeat && vk == 0x78 /* VK_F9 */ &&
+                    !MainLoop_modal_open(&main_loop) &&
+                    !MainLoop_rename_active(&main_loop) &&
+                    !MainLoop_help_open(&main_loop) &&
+                    !g_picker_mode && !splash_open) {
+                    /* Session 34: Settings panel.  F9 is unused
+                     * by the original accelerator table. */
+                    if (settings_panel.open)
+                        SettingsPanel_close(&settings_panel);
+                    else
+                        SettingsPanel_open(&settings_panel);
+                    continue;
+                }
+                if (!event.repeat && ctrl &&
+                    vk == 0x4d /* VK_M: readable/classic map */) {
+                    settings.map_style =
+                        settings.map_style == 1 ? 0 : 1;
+                    printf("simlife_port: map style %s "
+                           "(Ctrl+M toggles)\n",
+                           settings.map_style == 1 ? "classic"
+                                                   : "readable");
+                    continue;
+                }
+                if (ctrl && (vk == 0xbb /* VK_OEM_PLUS */ ||
+                             vk == 0x6b /* VK_ADD */ ||
+                             vk == 0xbd /* VK_OEM_MINUS */ ||
+                             vk == 0x6d /* VK_SUBTRACT */)) {
+                    const int step =
+                        (vk == 0xbb || vk == 0x6b) ? 10 : -10;
+                    int vol = settings.volume_percent + step;
+                    if (vol < 0) vol = 0;
+                    if (vol > 100) vol = 100;
+                    settings.volume_percent = vol;
+                    MainLoop_sound_set_master_gain_q8(
+                        &main_loop,
+                        player_settings_volume_gain_q8(vol));
+                    printf("simlife_port: volume %d%%\n", vol);
+                    continue;
+                }
             }
             if ((event.type == PlatformEventType_MouseMove ||
                  event.type == PlatformEventType_MouseDown ||
@@ -4842,6 +6059,46 @@ static int run(CliOptions *options) {
                         &main_loop, event.x, event.y,
                         ResolvedFont_ok(&menu_font) ? &menu_font
                                                     : NULL);
+            } else if (settings_panel.open &&
+                       event.type == PlatformEventType_KeyDown) {
+                /* Session 34: Settings owns the keyboard while
+                 * open (modal/rename/help branches above keep
+                 * precedence if one is raised over it). */
+                const PlatformTranslatedInput tr =
+                    translate_event(&event, options->backend);
+                main_apply_settings_action(
+                    platform, &main_loop, &settings,
+                    settings_panel_key(
+                        &settings_panel, &settings, tr.vk,
+                        (event.modifiers & kModShift) != 0),
+                    &last_window_w, &last_window_h);
+            } else if (settings_panel.open &&
+                       event.type == PlatformEventType_MouseDown &&
+                       event.button == 1) {
+                main_apply_settings_action(
+                    platform, &main_loop, &settings,
+                    settings_panel_click(&settings_panel, &settings,
+                                         event.x, event.y),
+                    &last_window_w, &last_window_h);
+            } else if (settings_panel.open &&
+                       event.type != PlatformEventType_Timer &&
+                       event.type != PlatformEventType_Resize &&
+                       event.type != PlatformEventType_Quit &&
+                       event.type != PlatformEventType_Minimized &&
+                       event.type != PlatformEventType_Restored &&
+                       event.type != PlatformEventType_FocusLost &&
+                       event.type != PlatformEventType_FocusGained) {
+                /* Settings owns Char/move/up/right-button and
+                 * KeyUp too: nothing reaches the game behind
+                 * it.  (Session 47: the KeyUp exclusion that
+                 * used to be in the condition above made the
+                 * clear below dead code and dispatched KeyUp
+                 * to the game; clearing here also unsticks a
+                 * key pressed before Settings opened.) */
+                if (event.type == PlatformEventType_KeyUp)
+                    shim_set_key_state(
+                        translate_event(&event, options->backend).vk,
+                        false);
             } else if (event.type == PlatformEventType_MouseDown &&
                        event.button == 2 &&
                        MainLoop_menu_engaged(&main_loop)) {
@@ -4877,6 +6134,18 @@ static int run(CliOptions *options) {
             } else if (event.type == PlatformEventType_Char &&
                        MainLoop_menu_engaged(&main_loop)) {
                 /* Menu loop swallows character input. */
+            } else if ((event.type ==
+                            PlatformEventType_MouseDown ||
+                        event.type ==
+                            PlatformEventType_MouseDoubleClick) &&
+                       event.button == 1 &&
+                       MainLoop_on_value_popup_click(
+                           &main_loop, event.x, event.y)) {
+                /* Session 45: an open value popup owns the
+                 * press wherever it lands (pick or cancel);
+                 * routing only through panel-object hit-tests
+                 * let picks over non-object areas fall through
+                 * to the map tool and left the popup stuck. */
             } else if ((event.type == PlatformEventType_MouseMove ||
                         event.type == PlatformEventType_MouseDown ||
                         event.type == PlatformEventType_MouseUp ||
@@ -5150,22 +6419,50 @@ static int run(CliOptions *options) {
                     view.plague_cells_size = cells;
                 }
             }
-            draw_the_map(&view, &modes, world.cols, world.rows, zoom,
-                         Framebuffer_pixels_mutable(&framebuffer) +
-                             kMapY * framebuffer.width + kMapX,
-                         kMapW, kMapH, framebuffer.width, NULL);
+            if (settings.map_style == 1) {
+                draw_the_map(&view, &modes, world.cols, world.rows,
+                             zoom,
+                             Framebuffer_pixels_mutable(&framebuffer) +
+                                 kMapY * framebuffer.width + kMapX,
+                             kMapW, kMapH, framebuffer.width, NULL);
+            } else {
+                /* Session 33 readable default (lifemap.h). */
+                draw_the_map_readable(
+                    &view, &modes, world.cols, world.rows, zoom,
+                    Framebuffer_pixels_mutable(&framebuffer) +
+                        kMapY * framebuffer.width + kMapX,
+                    kMapW, kMapH, framebuffer.width);
+            }
+            /* Session 45: tall panels (Species Lab, Physics,
+             * Genome) cover the legend row; drawing it anyway
+             * left text fragments ("Settings", "gs") showing
+             * beside the panel.  Suppress the legend when the
+             * active panel's authored bottom (surface coords,
+             * +menu height) reaches the legend row. */
+            bool legend_covered = false;
+            if (MainLoop_active_panel(&main_loop) !=
+                MainPanel_None) {
+                const WindowDef *panel_window =
+                    WingalfWindows_find(
+                        &wingalf_windows,
+                        (int)MainPanel_window_kind(
+                            MainLoop_active_panel(&main_loop)));
+                if (panel_window &&
+                    panel_window->rect[3] + kMenuH >
+                        kMapY + kMapH + 8)
+                    legend_covered = true;
+            }
+            if (!main_loop.edit_mode && !legend_covered)
+                main_draw_map_legend(&framebuffer, &draw_ctx,
+                                     settings.map_style == 1);
         } else {
-            GridView grid;
-            GridView_init(&grid);
-            grid.cols = cols;
-            grid.rows = rows;
-            grid.cells = synthetic.data;
-            grid.cell_count = synthetic.size;
-            grid.cell_w = cell_w > 0 ? cell_w : 1;
-            grid.cell_h = cell_h > 0 ? cell_h : 1;
-            grid.origin_x = kMapX;
-            grid.origin_y = kMapY;
-            draw_grid(&framebuffer, &grid);
+            /* Session 35: no world -> welcome panel over a
+             * blank map window, not the synthetic noise grid
+             * (that read as a broken game to a new player).
+             * The synthetic grid remains for render tests. */
+            Framebuffer_fill_rect(&framebuffer, kMapX, kMapY,
+                                  kMapW, kMapH, 8);
+            main_draw_first_run_panel(&framebuffer, &draw_ctx);
         }
         if (MainLoop_active_panel(&main_loop) != MainPanel_None) {
             /* Session 10: panel overlay.  Only reachable when a
@@ -5197,17 +6494,6 @@ static int run(CliOptions *options) {
         /* Session 15: modal dialog/news over map+panel.  Only
          * when a modal was raised, so the default framebuffer
          * checksum is unchanged. */
-        /* Session 25: menu bar always visible over chrome. */
-        if (!MainLoop_draw_menu(&main_loop, &framebuffer, &draw_ctx)) {
-            Framebuffer_fill_rect(&framebuffer, 0, 0, kSurfaceW,
-                                  kMenuH, 15);
-            Framebuffer_fill_rect(&framebuffer, 0, kMenuH - 1,
-                                  kSurfaceW, 1, 0);
-            main_draw_text(&framebuffer, &draw_ctx, 8, 2,
-                           "File  Edit  Simulation  Speed  Windows  "
-                           "Disasters",
-                           0, 15);
-        }
         if (main_loop.edit_mode && have_world &&
             MainLoop_active_panel(&main_loop) == MainPanel_None) {
             /* Session 26: edit window with real edit tiles. */
@@ -5244,6 +6530,8 @@ static int run(CliOptions *options) {
                                  input_handler.edit_view.view_cell_x,
                                  input_handler.edit_view.view_cell_y,
                                  &layers, NULL, &ds, &ps, NULL);
+                main_draw_edit_chrome(&framebuffer, &draw_ctx,
+                                      edit_win);
                 DrawStats_free(&ds);
             }
         } else if (have_world &&
@@ -5261,26 +6549,31 @@ static int run(CliOptions *options) {
                 ? input_handler.edit_view.view_cell_y * kMapH /
                       world.rows
                 : 0);
-            panel_outline_rect(
+            draw_edit_viewport_rect(
                 &framebuffer,
-                RectI_make(vx, vy, vx + vw, vy + vh),
-                12, 2);
+                RectI_make(vx, vy, vx + vw, vy + vh));
         }
+        /* Session 37: partial data gets its explanation in the
+         * window (before menu/settings/splash, which draw over
+         * it; it covers no play area). */
+        if (have_world && !have_wingalf_ui)
+            main_draw_partial_notice(&framebuffer, &draw_ctx,
+                                     main_loop.edit_mode);
         if (main_loop.species_popup_open && have_world) {
             const bool plant_mode = main_loop.panel.bio.plant_mode;
             const SpeciesRecordVec *records =
                 plant_mode ? &world.plant_records
                            : &world.animal_records;
-            const int rows = records->size > 16 ? 16
+            const int pop_rows = records->size > 16 ? 16
                                                 : (int)records->size;
             const int pop_scroll =
                 main_loop.panel.strip_scroll[plant_mode ? 1 : 0];
             Framebuffer_fill_rect(&framebuffer, 375, 62, 180,
-                                  rows * 16 + 4, 15);
+                                  pop_rows * 16 + 4, 15);
             panel_outline_rect(
                 &framebuffer,
-                RectI_make(375, 62, 554, 62 + rows * 16 + 3), 0, 1);
-            for (int i = 0; i < rows; ++i) {
+                RectI_make(375, 62, 554, 62 + pop_rows * 16 + 3), 0, 1);
+            for (int i = 0; i < pop_rows; ++i) {
                 if (pop_scroll + i >= (int)records->size) break;
                 if (pop_scroll + i ==
                     main_loop.panel.bio.species_index)
@@ -5318,53 +6611,76 @@ static int run(CliOptions *options) {
                 have_text = tline[0] != '\0';
             }
             if (!have_text)
-                snprintf(tline, sizeof tline,
-                         "Tutorial message 0x%x",
-                         (unsigned)main_loop.tutor.state.curr_msg);
-            Framebuffer_fill_rect(&framebuffer, 60, 414, 520, 52,
-                                  15);
-            panel_outline_rect(
-                &framebuffer, RectI_make(60, 414, 579, 465), 0, 2);
-            /* Session 28 item 4: tutor bitmap (help_id_a,
-             * _win_DrawHelpWindow) at the box left; text
-             * shifts right when present. */
+                snprintf(tline, sizeof tline, "%s",
+                         first_run_tutor_fallback());
+            /* Session 35: wrap first, then size the box to
+             * the wrapped text (bottom fixed at 466, grows
+             * upward).  The old fixed 3-line box silently
+             * cut longer messages mid-sentence.  Wrap width
+             * leaves margin for the proportional disc font;
+             * the bitmap (when present) narrows it below. */
             int tutor_text_x = 72;
+            const Picture *tutor_bitmap = NULL;
             if (main_loop.tutor.state.help_id_a > 0) {
-                const Picture *tutor_bitmap = DrawContext_picture(
+                tutor_bitmap = DrawContext_picture(
                     &draw_ctx, main_loop.tutor.state.help_id_a);
-                if (tutor_bitmap) {
-                    blit_picture(
-                        &framebuffer, tutor_bitmap, 66, 418,
-                        sl_optional_recti_some(
-                            RectI_make(66, 418, 66 + 44, 418 + 44)),
-                        tutor_bitmap->byte3 == 13
-                            ? sl_optional_u8_some(13)
-                            : sl_optional_u8_none());
-                    tutor_text_x = 118;
-                }
+                if (tutor_bitmap) tutor_text_x = 118;
             }
-            /* Wrap at ~64 chars, up to 3 lines. */
-            {
-                const char *p = tline;
-                for (int line = 0; line < 3 && *p; ++line) {
-                    char buf[80];
-                    size_t n = strlen(p);
-                    if (n > 64) {
-                        n = 64;
-                        while (n > 0 && p[n] != ' ' && p[n] != '\n')
-                            --n;
-                        if (n == 0) n = 64;
-                    }
-                    const char *nl = strchr(p, '\n');
-                    if (nl && (size_t)(nl - p) < n) n = (size_t)(nl - p);
-                    memcpy(buf, p, n);
-                    buf[n] = '\0';
-                    main_draw_text(&framebuffer, &draw_ctx, tutor_text_x,
-                                   420 + line * 15, buf, 0, 15);
-                    p += n;
-                    while (*p == ' ' || *p == '\n') ++p;
-                }
+            const int tutor_max_chars = (567 - tutor_text_x) / 8;
+            char tutor_lines[10][80];
+            const int tutor_line_count = first_run_wrap(
+                tline, tutor_max_chars, &tutor_lines[0][0], 10,
+                (int)sizeof tutor_lines[0]);
+            const int tutor_box_h =
+                tutor_line_count * 15 + 14 > 52
+                    ? tutor_line_count * 15 + 14
+                    : 52;
+            const int tutor_box_y = 466 - tutor_box_h;
+            Framebuffer_fill_rect(&framebuffer, 60, tutor_box_y,
+                                  520, tutor_box_h, 15);
+            panel_outline_rect(
+                &framebuffer,
+                RectI_make(60, tutor_box_y, 579, 465), 0, 2);
+            /* Session 28 item 4: tutor bitmap (help_id_a,
+             * _win_DrawHelpWindow) at the box left. */
+            if (tutor_bitmap) {
+                blit_picture(
+                    &framebuffer, tutor_bitmap, 66,
+                    tutor_box_y + 4,
+                    sl_optional_recti_some(RectI_make(
+                        66, tutor_box_y + 4, 66 + 44,
+                        tutor_box_y + 4 + 44)),
+                    tutor_bitmap->byte3 == 13
+                        ? sl_optional_u8_some(13)
+                        : sl_optional_u8_none());
             }
+            for (int line = 0; line < tutor_line_count; ++line)
+                main_draw_text(&framebuffer, &draw_ctx,
+                               tutor_text_x,
+                               tutor_box_y + 6 + line * 15,
+                               tutor_lines[line], 0, 15);
+        }
+        /* Session 25: menu bar always visible over chrome.
+         * Session 36: drawn after the edit window, viewport
+         * rectangle, species popup and tutor box -- the menu
+         * modal loop is topmost of those, and drawing it
+         * before them let edit tiles cover the Disasters
+         * dropdown's bottom rows and the red viewport
+         * rectangle strike through the Layers flyout's last
+         * row.  Picker/modal/help/settings/splash still draw
+         * after (they block menu input). */
+        if (!MainLoop_draw_menu(&main_loop, &framebuffer, &draw_ctx)) {
+            Framebuffer_fill_rect(&framebuffer, 0, 0, kSurfaceW,
+                                  kMenuH, 15);
+            Framebuffer_fill_rect(&framebuffer, 0, kMenuH - 1,
+                                  kSurfaceW, 1, 0);
+            /* Session 36: no menu bar without game data
+             * (labels live in WINGALF); grey the titles so
+             * they do not promise menus that cannot open. */
+            main_draw_text(&framebuffer, &draw_ctx, 8, 2,
+                           "File  Edit  Simulation  Speed  Windows  "
+                           "Disasters",
+                           8, 15);
         }
         if (g_picker_mode == 2 || g_picker_mode == 6 ||
             g_picker_mode == 7) {
@@ -5437,23 +6753,23 @@ static int run(CliOptions *options) {
                         "Please specify filename or Never Mind",
                         0, 7);
             } else {
-                const int rows = g_picker_mode == 2 ? 6 : 9;
+                const int picker_rows = g_picker_mode == 2 ? 6 : 9;
                 /* Listbox frame on the hit rows (y190, 16px
                  * pitch in picker_click); the row matching
                  * the filename editor is highlighted. */
                 Framebuffer_fill_rect(&framebuffer, kPickerListX,
                                       kPickerListY, kPickerListW,
-                                      rows * kPickerRowH + 4, 15);
+                                      picker_rows * kPickerRowH + 4, 15);
                 panel_outline_rect(
                     &framebuffer,
                     RectI_make(kPickerListX, kPickerListY,
                                kPickerListX + kPickerListW - 1,
-                               kPickerListY + rows * kPickerRowH + 3),
+                               kPickerListY + picker_rows * kPickerRowH + 3),
                     0, 1);
                 if (g_picker_count == 0)
                     main_draw_text(&framebuffer, &draw_ctx, 154,
                                    196, "(no files listed)", 0, 15);
-                for (int i = 0; i < rows &&
+                for (int i = 0; i < picker_rows &&
                                 g_picker_scroll + i < g_picker_count;
                      ++i) {
                     const char *name =
@@ -5589,6 +6905,8 @@ static int run(CliOptions *options) {
         MainLoop_draw_modal_ex(&main_loop, &framebuffer, &draw_ctx);
         MainLoop_draw_help_ex(&main_loop, &framebuffer, &draw_ctx);
         MainLoop_draw_help_text(&main_loop, &framebuffer, &draw_ctx);
+        main_draw_settings_panel(&framebuffer, &draw_ctx,
+                                 &settings_panel, &settings);
         if (splash_open) {
             /* Session 26: original splash (oracle shot_startup):
              * title art pictures 7327+7328 stacked, centred on
@@ -5780,6 +7098,43 @@ static int run(CliOptions *options) {
      * earlier WAV-write failure. */
 
 cleanup:
+    if (settings_active) {
+        /* Session 32 write-back: remember windowed size,
+         * fullscreen, volume and timbre.  Failure warns but
+         * does not fail the run -- losing settings must never
+         * look like losing the game. */
+        if (windowed_backend && platform &&
+            !Platform_is_fullscreen(platform) &&
+            player_settings_window_size_usable(last_window_w,
+                                               last_window_h)) {
+            settings.window_width = last_window_w;
+            settings.window_height = last_window_h;
+        }
+        if (windowed_backend && platform)
+            settings.fullscreen = Platform_is_fullscreen(platform);
+        /* Session 36: remember speed; if paused at exit,
+         * remember the speed pause would resume to. */
+        if (input_handler_ready) {
+            const int speed = input_handler.state.sim_speed;
+            const int saved = input_handler.state.saved_sim_speed;
+            const int remember = speed != 0 ? speed : saved;
+            if (remember >= 1 && remember <= 4)
+                settings.game_speed = remember;
+        }
+        {
+            SlString settings_error;
+            sl_string_init(&settings_error);
+            if (!player_settings_save(
+                    &settings, sl_string_cstr(&settings_file),
+                    &settings_error))
+                fprintf(stderr,
+                        "simlife_port: could not save player "
+                        "settings: %s\n",
+                        sl_string_cstr(&settings_error));
+            sl_string_free(&settings_error);
+        }
+    }
+    sl_string_free(&settings_file);
     if (main_loop_ready) main_consume_presentation(&run_ctx);
     if (data_log.open && !data_log_close(&data_log, &world) &&
         result == 0)

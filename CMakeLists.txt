@@ -68,7 +68,23 @@ function(simlife_warnings target)
     target_compile_definitions(${target} PRIVATE
         _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   else()
-    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(${target} PRIVATE
+        -Wall -Wextra -Wpedantic)
+    # Session 47: -Wshadow on the shipped code (gcc/clang/mingw
+    # all support it; src is clean after the session-46 triage
+    # renames).  Test targets keep the base set only: shim_test
+    # alone has 16 pre-existing shadow locals, and renaming test
+    # locals was out of scope.  -Wduplicated-branches is
+    # GNU-only (gcc/mingw); clang does not know the option, so
+    # gate it by compiler id rather than emitting
+    # unknown-warning noise there.
+    if(NOT target MATCHES "test")
+      target_compile_options(${target} PRIVATE -Wshadow)
+      if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(${target} PRIVATE
+            -Wduplicated-branches)
+      endif()
+    endif()
   endif()
 endfunction()
 
@@ -107,6 +123,9 @@ simlife_warnings(win16_shim)
 # --- Platform + software renderer -----------------------------------
 add_library(simlife_platform
     src/platform.c
+    src/player_settings.c
+    src/settings_panel.c
+    src/first_run.c
     src/render.c
     src/font.c
     src/audio_sdl.c)
@@ -1137,4 +1156,215 @@ if(BUILD_TESTING)
   add_test(NAME session31_release_test
            COMMAND session31_release_test)
   set_tests_properties(session31_release_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 32: player settings (window size/fullscreen/volume/
+# timbre persistence, initial-size precedence, headless
+# fullscreen toggle, letterbox at 2x default).
+if(BUILD_TESTING)
+  add_executable(session32_settings_test
+      tests/session32_settings_test.c)
+  target_link_libraries(session32_settings_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session32_settings_test)
+  add_test(NAME session32_settings_test
+           COMMAND session32_settings_test)
+  set_tests_properties(session32_settings_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 33: readable map style (terrain-first markers,
+# legend, persisted classic/readable choice).
+if(BUILD_TESTING)
+  add_executable(session33_map_readable_test
+      tests/session33_map_readable_test.c)
+  target_link_libraries(session33_map_readable_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session33_map_readable_test)
+  add_test(NAME session33_map_readable_test
+           COMMAND session33_map_readable_test)
+  set_tests_properties(session33_map_readable_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 34: in-game Settings panel (F9 discoverable surface
+# for the session-32/33 settings).
+if(BUILD_TESTING)
+  add_executable(session34_settings_panel_test
+      tests/session34_settings_panel_test.c)
+  target_link_libraries(session34_settings_panel_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session34_settings_panel_test)
+  add_test(NAME session34_settings_panel_test
+           COMMAND session34_settings_panel_test)
+  set_tests_properties(session34_settings_panel_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 35: first-run / no-data onboarding panel + tutor wrap.
+if(BUILD_TESTING)
+  add_executable(session35_first_run_test
+      tests/session35_first_run_test.c)
+  target_link_libraries(session35_first_run_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session35_first_run_test)
+  add_test(NAME session35_first_run_test
+           COMMAND session35_first_run_test)
+  set_tests_properties(session35_first_run_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 36: menu-open dropdown + edit-window graphical
+# rotation (headless hooks, draw==hit, navy highlight, blue
+# edit water).
+if(BUILD_TESTING)
+  add_executable(session36_menu_edit_test
+      tests/session36_menu_edit_test.c)
+  target_link_libraries(session36_menu_edit_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session36_menu_edit_test)
+  add_test(NAME session36_menu_edit_test
+           COMMAND session36_menu_edit_test)
+  set_tests_properties(session36_menu_edit_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 37: partial-data notice + edit-window title/legend.
+if(BUILD_TESTING)
+  add_executable(session37_partial_edit_test
+      tests/session37_partial_edit_test.c)
+  target_link_libraries(session37_partial_edit_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session37_partial_edit_test)
+  add_test(NAME session37_partial_edit_test
+           COMMAND session37_partial_edit_test)
+  set_tests_properties(session37_partial_edit_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 38: window-scale Settings row + Platform set-size.
+if(BUILD_TESTING)
+  add_executable(session38_window_scale_test
+      tests/session38_window_scale_test.c)
+  target_link_libraries(session38_window_scale_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session38_window_scale_test)
+  add_test(NAME session38_window_scale_test
+           COMMAND session38_window_scale_test)
+  set_tests_properties(session38_window_scale_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 39: census-family graphical rotation (panel background
+# offset, graph axis labels, Evaluation outlines).
+if(BUILD_TESTING)
+  add_executable(session39_census_test
+      tests/session39_census_test.c)
+  target_link_libraries(session39_census_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session39_census_test)
+  add_test(NAME session39_census_test
+           COMMAND session39_census_test)
+  set_tests_properties(session39_census_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 40: Gene Pool trait/species/allele string sources.
+if(BUILD_TESTING)
+  add_executable(session40_genepool_test
+      tests/session40_genepool_test.c)
+  target_link_libraries(session40_genepool_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session40_genepool_test)
+  add_test(NAME session40_genepool_test
+           COMMAND session40_genepool_test)
+  set_tests_properties(session40_genepool_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 41: Gene Pool continuous-gene slice graphs.
+if(BUILD_TESTING)
+  add_executable(session41_genepool_slices_test
+      tests/session41_genepool_slices_test.c)
+  target_link_libraries(session41_genepool_slices_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session41_genepool_slices_test)
+  add_test(NAME session41_genepool_slices_test
+           COMMAND session41_genepool_slices_test)
+  set_tests_properties(session41_genepool_slices_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 42: Attractor population-ring polyline lift.
+if(BUILD_TESTING)
+  add_executable(session42_attractor_test
+      tests/session42_attractor_test.c)
+  target_link_libraries(session42_attractor_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session42_attractor_test)
+  add_test(NAME session42_attractor_test
+           COMMAND session42_attractor_test)
+  set_tests_properties(session42_attractor_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 43: Mortality/Population grid + All Deaths chart lift.
+if(BUILD_TESTING)
+  add_executable(session43_mortality_population_test
+      tests/session43_mortality_population_test.c)
+  target_link_libraries(session43_mortality_population_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session43_mortality_population_test)
+  add_test(NAME session43_mortality_population_test
+           COMMAND session43_mortality_population_test)
+  set_tests_properties(session43_mortality_population_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 44: census controls end-to-end; popup/menu/group-5 fixes.
+if(BUILD_TESTING)
+  add_executable(session44_census_controls_test
+      tests/session44_census_controls_test.c)
+  target_link_libraries(session44_census_controls_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session44_census_controls_test)
+  add_test(NAME session44_census_controls_test
+           COMMAND session44_census_controls_test)
+  set_tests_properties(session44_census_controls_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 45: lab controls end-to-end; value-popup completion,
+# icon-select popup draw fixes.
+if(BUILD_TESTING)
+  add_executable(session45_lab_controls_test
+      tests/session45_lab_controls_test.c)
+  target_link_libraries(session45_lab_controls_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session45_lab_controls_test)
+  add_test(NAME session45_lab_controls_test
+           COMMAND session45_lab_controls_test)
+  set_tests_properties(session45_lab_controls_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 47: static-analysis true-positive regressions
+# (container overflow abort, atoi clamp, shim string bounds,
+# profile-save failure reporting, tile NULL guards).
+if(BUILD_TESTING)
+  add_executable(session47_static_test
+      tests/session47_static_test.c)
+  target_link_libraries(session47_static_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session47_static_test)
+  add_test(NAME session47_static_test
+           COMMAND session47_static_test)
+  set_tests_properties(session47_static_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 48: Populate/World Design/Plant Genome dialog
+# regressions (genome field selections, panel-background
+# fallthrough, gauge label redraw, help text draw).
+if(BUILD_TESTING)
+  add_executable(session48_dialog_test
+      tests/session48_dialog_test.c)
+  target_link_libraries(session48_dialog_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session48_dialog_test)
+  add_test(NAME session48_dialog_test
+           COMMAND session48_dialog_test)
+  set_tests_properties(session48_dialog_test
+      PROPERTIES TIMEOUT 300)
 endif()

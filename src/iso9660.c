@@ -129,7 +129,7 @@ bool sl_szdd_decompress(const uint8_t *data, size_t size,
                 rpos = (rpos + 1) & 0xFFF;
             } else {
                 if (i + 2 > size) { sl_bytes_clear(out); return false; }
-                size_t off = data[i] | ((data[i + 1] & 0xF0) << 4);
+                size_t off = (size_t)(data[i] | ((data[i + 1] & 0xF0) << 4));
                 size_t len = (data[i + 1] & 0x0F) + 3;
                 i += 2;
                 if (len > usize - produced) {
@@ -1051,6 +1051,9 @@ bool sl_iso_list(const char *vdir,
     for (size_t i = 0; i < g_iso.entry_count; ++i) {
         const char *path = sl_string_cstr(&g_iso.entries[i].path);
         const char *slash = strrchr(path, '/');
+        /* Entry paths contain '/' by construction; skip a
+         * malformed one instead of subtracting NULL (item 15). */
+        if (!slash) continue;
         size_t parent_len =
             slash == path ? 1 : (size_t)(slash - path);
         if (sl_ascii_ieq(path, sl_string_cstr(&norm)) &&

@@ -41,6 +41,10 @@ void panel_outline_rect(Framebuffer *fb, RectI r, uint8_t color,
     }
 }
 
+void draw_edit_viewport_rect(Framebuffer *fb, RectI r) {
+    panel_outline_rect(fb, r, 9, 2);
+}
+
 void panel_draw_line(Framebuffer *fb, int x0, int y0, int x1, int y1,
                      uint8_t color) {
     if (!fb) return;
@@ -58,12 +62,10 @@ void panel_draw_line(Framebuffer *fb, int x0, int y0, int x1, int y1,
     /* Clip segment to [-mx, fb->width+mx] x [-my, fb->height+my]
      * (Liang-Barsky in integers, one pass per edge). */
     for (int edge = 0; edge < 4; ++edge) {
-        const int64_t lo = edge == 0 ? -mx : edge == 1 ? -my
-                           : edge == 2 ? 0 : 0;
-        const int64_t hi = edge == 0 ? fb->width + mx
-                           : edge == 1 ? fb->height + my
-                           : edge == 2 ? fb->width + mx
-                                       : fb->height + my;
+        const int64_t lo = edge == 0 ? -mx : edge == 1 ? -my : 0;
+        const int64_t hi = edge == 1 || edge == 3
+                               ? fb->height + my
+                               : fb->width + mx;
         const bool horiz = edge == 0 || edge == 2;
         const int64_t bound = edge < 2 ? lo : hi;
         int64_t *pa = horiz ? &ax : &ay;
@@ -937,7 +939,11 @@ int draw_edit_tiles(Framebuffer *fb, RectI rect, int view_cell_x,
                  * with lifemap colours should pass the hook. */
                 const uint8_t lo = edit_layer_byte(layers->cell_lo, idx);
                 const uint8_t pres = edit_layer_byte(layers->pres, idx);
-                color = (lo & 0xc0) ? 1
+                /* Session 36: wet cells were index 1 (maroon
+                 * lakes in the edit window); the comment above
+                 * always said blue.  Index 4 is the classic
+                 * map's water navy. */
+                color = (lo & 0xc0) ? 4
                         : (uint8_t)(2 + ((pres & 0x78) >> 5));
             }
             panel_fill_rect(fb, cell, color);
@@ -973,15 +979,9 @@ int draw_edit_tiles(Framebuffer *fb, RectI rect, int view_cell_x,
     return drawn;
 }
 
-void draw_edit_window(Framebuffer *fb, DrawContext *ctx,
-                      const WindowDef *window, int origin_x, int origin_y,
-                      int view_cell_x, int view_cell_y,
-                      const EditLayers *layers,
-                      const EditCellColorHook *color_hook,
-                      DrawStats *draw_stats, PanelStats *stats,
-                      HitRectVec *hits) {
-    if (!fb || !ctx || !window) return;
-    draw_window(fb, ctx, window, origin_x, origin_y, draw_stats, hits);
+bool edit_window_tile_rect(const WindowDef *window, int origin_x,
+                           int origin_y, RectI *out) {
+    if (!window || !out) return false;
     /* Largest type-1 custom-area object is the tile area
      * (reconstructed selection; the edit object id is not yet
      * recovered from _win_DrawEditWindow). */
@@ -1000,7 +1000,39 @@ void draw_edit_window(Framebuffer *fb, DrawContext *ctx,
             best = r;
         }
     }
-    if (best_area > 0) {
+    if (best_area <= 0) return false;
+    *out = best;
+    return true;
+}
+
+const char *edit_window_title(void) {
+    return "Edit Window - zoomed cells (port legend)";
+}
+
+int edit_legend_count(void) { return 4; }
+
+const EditLegendItem *edit_legend_item(int i) {
+    static const EditLegendItem kItems[] = {
+        {"Land", 2, EditLegend_Fill},
+        {"Water", 4, EditLegend_Fill},
+        {"Living", 15, EditLegend_Living},
+        {"Artifact", 5, EditLegend_Outline},
+    };
+    if (i < 0 || i >= edit_legend_count()) return NULL;
+    return &kItems[i];
+}
+
+void draw_edit_window(Framebuffer *fb, DrawContext *ctx,
+                      const WindowDef *window, int origin_x, int origin_y,
+                      int view_cell_x, int view_cell_y,
+                      const EditLayers *layers,
+                      const EditCellColorHook *color_hook,
+                      DrawStats *draw_stats, PanelStats *stats,
+                      HitRectVec *hits) {
+    if (!fb || !ctx || !window) return;
+    draw_window(fb, ctx, window, origin_x, origin_y, draw_stats, hits);
+    RectI best;
+    if (edit_window_tile_rect(window, origin_x, origin_y, &best)) {
         draw_edit_tiles(fb, best, view_cell_x, view_cell_y, layers,
                         color_hook, stats);
         if (stats) stats->objects_overlaid++;
@@ -1493,7 +1525,7 @@ static int draw_modal_body(Framebuffer *fb, RectI box, int top,
         while (*q && *q != '\n') {
             const char *word_end = q;
             while (*word_end && *word_end != ' ' && *word_end != '\t' &&
-                   *word_end != '\n' && *word_end != '\n')
+                   *word_end != '\n')
                 ++word_end;
             const SlStringView cand =
                 sl_string_view_n(line_start, (size_t)(word_end - line_start));

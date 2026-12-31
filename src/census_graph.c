@@ -317,6 +317,22 @@ static void draw_label_value(Framebuffer *fb, DrawContext *ctx,
     if (stats) stats->objects_overlaid++;
 }
 
+/* Erase a label object to its own background colour (session
+ * 39: hidden axis labels). */
+static void blank_label_object(Framebuffer *fb, DrawContext *ctx,
+                               const WindowDef *window, int object_id,
+                               int origin_x, int origin_y,
+                               PanelStats *stats) {
+    RectI r;
+    if (!census_object_rect(window, object_id, origin_x, origin_y, &r))
+        return;
+    const ObjectDef *o = &window->objects.data[object_id & 0xff];
+    const ColorEntry color =
+        WinColors_get(&ctx->colors, object_color_index(o, false));
+    panel_fill_rect(fb, r, color.bg);
+    if (stats) stats->objects_overlaid++;
+}
+
 int draw_census_graph_overlay(Framebuffer *fb, DrawContext *ctx,
                               const WindowDef *window, int origin_x,
                               int origin_y,
@@ -371,12 +387,30 @@ int draw_census_graph_overlay(Framebuffer *fb, DrawContext *ctx,
         draw_label_value(fb, ctx, window,
                          census_graph_numeric_label_object(5), origin_x,
                          origin_y, labels.numeric_values[5], stats);
-        if (labels.intermediates_visible)
+        if (labels.intermediates_visible) {
             for (int i = 1; i <= 4; ++i)
                 draw_label_value(fb, ctx, window,
                                  census_graph_numeric_label_object(i),
                                  origin_x, origin_y,
                                  labels.numeric_values[i], stats);
+        } else {
+            /* Session 39: hidden intermediates must be blanked,
+             * not left as the authored "%ld" objects' default
+             * "0" text (draw_window already painted them), or
+             * the axis reads 1,0,0,0,0,0. */
+            for (int i = 1; i <= 4; ++i)
+                blank_label_object(
+                    fb, ctx, window,
+                    census_graph_numeric_label_object(i), origin_x,
+                    origin_y, stats);
+        }
+    } else {
+        /* No numeric series: blank the whole numeric axis so
+         * no stale authored "0" labels survive. */
+        for (int i = 0; i < 6; ++i)
+            blank_label_object(fb, ctx, window,
+                               census_graph_numeric_label_object(i),
+                               origin_x, origin_y, stats);
     }
     if (labels.eco_visible)
         for (int i = 0; i < 6; ++i)
@@ -977,11 +1011,207 @@ int census_genepool_allele_object(int bar) {
     return bar >= 0 && bar < 6 ? 0x163c + bar : -1;
 }
 
+/* Session 40: see census_graph.h.  Jump tables at 10:0xa83a
+ * (animal, 23 entries) and 10:0xa9a8 (plant, 9 entries) in
+ * helper 10:0xa800; each case pushes one far string pointer
+ * (table base + ptr*4) for _win_SetObjFormatStr. */
+#define GS(t, p) {t, p, NULL}
+#define GL(s) {0, 0, s}
+static const CensusGeneString kGeneContAnimal[23] = {
+    GS(1011, 12), GS(1011, 24), GS(1011, 25), GS(1011, 10),
+    GS(1013, 1),  GS(1013, 2),  GS(1013, 3),  GS(1013, 4),
+    GS(1013, 5),  GS(1013, 6),  GS(1013, 7),  GS(1013, 8),
+    GS(1013, 9),  GS(1008, 20), GS(1013, 10), GS(1013, 11),
+    GS(1013, 12), GS(1011, 20), GS(1008, 21), GS(1011, 40),
+    GS(1011, 39), GS(1011, 49), GS(1011, 21),
+};
+static const CensusGeneString kGeneContPlant[9] = {
+    GS(1013, 13), GS(1013, 14), GS(1013, 15), GS(1013, 1),
+    GS(1013, 4),  GS(1013, 7),  GS(1008, 21), GS(1011, 12),
+    GS(1008, 20),
+};
+bool census_genepool_continuous_string(bool animal, int sel,
+                                       CensusGeneString *out) {
+    if (!out) return false;
+    if (animal) {
+        if (sel < 1 || sel > 23) return false;
+        *out = kGeneContAnimal[sel - 1];
+    } else {
+        if (sel < 1 || sel > 9) return false;
+        *out = kGeneContPlant[sel - 1];
+    }
+    return true;
+}
+
+/* _DrawAlleleStrings 10:0xabe6 jump tables at 10:0xac72
+ * (animal gDgeneSel 1..9) and 10:0xb1c0 (plant 1..6); each
+ * case sets 0x162a then 0x162d..0x1632 (last via the shared
+ * 10:0xb565 tail).  DGROUP literals: only "1"/"2"/"4"/"8"
+ * are non-empty (see header). */
+static const CensusGeneString kGeneAlleleAnimal[9][7] = {
+    {GS(1018, 8), GS(1011, 26), GS(1011, 27), GS(1011, 28),
+     GS(1011, 35), GL(""), GL("")},
+    {GS(1011, 5), GS(1011, 6), GS(1011, 7), GS(1011, 8),
+     GS(1011, 9), GL(""), GL("")},
+    {GS(1009, 20), GS(1011, 2), GS(1015, 10), GS(1011, 37),
+     GS(1011, 3), GS(1011, 4), GS(1011, 1)},
+    {GS(1013, 16), GS(1011, 31), GS(1011, 32), GS(1011, 33),
+     GL(""), GL(""), GL("")},
+    {GS(1011, 22), GL("1"), GL("2"), GL("4"), GL("8"),
+     GL(""), GL("")},
+    {GS(1013, 20), GL(""), GL(""), GL(""), GL(""), GL(""),
+     GL("")},
+    {GS(1013, 21), GL(""), GL(""), GL(""), GL(""), GL(""),
+     GL("")},
+    {GS(1011, 44), GS(1003, 13), GS(1003, 42), GS(1003, 43),
+     GS(1003, 14), GL(""), GL("")},
+    {GS(1011, 45), GS(1011, 46), GS(1011, 47), GS(1011, 48),
+     GL(""), GL(""), GL("")},
+};
+static const CensusGeneString kGeneAllelePlant[6][7] = {
+    {GS(1018, 8), GS(1011, 28), GS(1011, 26), GS(1011, 27),
+     GS(1015, 2), GL(""), GL("")},
+    {GS(1015, 15), GS(1015, 3), GS(1015, 4), GS(1015, 5),
+     GS(1015, 6), GL(""), GL("")},
+    {GS(1015, 18), GS(1015, 7), GS(1015, 8), GS(1015, 9),
+     GS(1015, 10), GL(""), GL("")},
+    {GS(1013, 17), GS(1015, 11), GS(1015, 12), GS(1015, 13),
+     GS(1015, 14), GL(""), GL("")},
+    {GS(1015, 16), GS(1008, 37), GS(1008, 36), GL(""), GL(""),
+     GL(""), GL("")},
+    {GS(1015, 17), GS(1008, 37), GS(1008, 36), GL(""), GL(""),
+     GL(""), GL("")},
+};
+#undef GS
+#undef GL
+bool census_genepool_allele_strings(bool animal, int sel,
+                                    CensusGeneString out[7]) {
+    if (!out) return false;
+    if (animal) {
+        if (sel < 1 || sel > 9) return false;
+        memcpy(out, kGeneAlleleAnimal[sel - 1], sizeof out[0] * 7);
+    } else {
+        if (sel < 1 || sel > 6) return false;
+        memcpy(out, kGeneAllelePlant[sel - 1], sizeof out[0] * 7);
+    }
+    return true;
+}
+
+/* ---- Gene Pool slice graphs (session 41) ---------------------------
+ * Helper 10:0x9ab4 + marker tail 10:0xc0ac; see census_graph.h.
+ * Original rects are right/bottom-exclusive (_win_GetObjRect /
+ * _PaintRect); the port's RectI is inclusive, so each original
+ * rect (l,t,r,b) is drawn as (l,t,r-1,b-1).  The object rect
+ * itself follows the allele-bar precedent (outline on the
+ * inclusive client rect). */
+void CensusGenePoolSlices_init(CensusGenePoolSlices *self) {
+    if (self) memset(self, 0, sizeof *self);
+}
+
+uint8_t census_genepool_slice_color(uint32_t bin, uint32_t total) {
+    /* Local table at [bp-0x3c] in helper 10:0x9ab4. */
+    static const uint8_t kColors[32] = {
+        0, 7, 8, 8, 3, 3, 15, 15, 15, 15, 11, 11, 11, 11, 11, 11,
+        9, 9, 9, 9, 9, 9, 1, 1, 1, 1, 13, 13, 5, 5, 4, 12};
+    uint32_t idx = (uint32_t)(((uint64_t)bin << 5) / total);
+    if (idx == 32) idx = 31; /* helper caps exactly 32 */
+    return kColors[idx & 0x1f];
+}
+
+int census_genepool_bar_height(uint32_t bin, uint32_t total,
+                               int height) {
+    const uint32_t h =
+        (uint32_t)(((uint64_t)bin * (uint32_t)height) / total);
+    if (h == 0 && bin != 0) return 1;
+    return (int)h;
+}
+
+int draw_census_genepool_slices(Framebuffer *fb,
+                                const WindowDef *window,
+                                int origin_x, int origin_y,
+                                const CensusGenePoolSlices *slices,
+                                PanelStats *stats) {
+    if (!fb || !window || !slices) return 0;
+    int rows = 0;
+    for (int row = 0; row < 9; ++row) {
+        RectI rect;
+        if (!census_object_rect(window, 0x1633 + row, origin_x,
+                                origin_y, &rect))
+            continue;
+        /* _win_ClearObjArea + _GRectOutline(rect, 1) in the
+         * current fore colour (0 at every call site path). */
+        panel_fill_rect(fb, rect, 8);
+        panel_outline_rect(fb, rect, 0, 1);
+        const int height = rect.bottom - rect.top;
+        /* _QInsetRect(rect, 1, 1). */
+        const RectI inset = RectI_make(rect.left + 1, rect.top + 1,
+                                       rect.right - 1,
+                                       rect.bottom - 1);
+        if (!slices->color) {
+            /* Monochrome: colour-7 outline per column (rect
+             * left-1..left+4 exclusive, top = inset.bottom -
+             * height - 1, bottom = inset.bottom + 1), then
+             * colour-8 column fill (left..left+3 exclusive,
+             * top = inset.bottom - height + 1). */
+            for (int i = 0; i < 32; ++i) {
+                const int x = inset.left + i * 4;
+                panel_outline_rect(
+                    fb,
+                    RectI_make(x - 1, inset.bottom - height - 1,
+                               x + 3, inset.bottom),
+                    7, 1);
+            }
+            for (int i = 0; i < 32; ++i) {
+                const int x = inset.left + i * 4;
+                panel_fill_rect(
+                    fb,
+                    RectI_make(x, inset.bottom - height + 1, x + 2,
+                               inset.bottom - 1),
+                    8);
+            }
+        }
+        if (slices->data_valid && slices->total != 0) {
+            for (int i = 0; i < 32; ++i) {
+                const uint32_t bin = slices->bins[row][i];
+                const int x = inset.left + i * 4;
+                if (slices->color) {
+                    panel_fill_rect(
+                        fb,
+                        RectI_make(x, inset.top, x + 3,
+                                   inset.bottom - 1),
+                        census_genepool_slice_color(bin,
+                                                    slices->total));
+                } else {
+                    const int h = census_genepool_bar_height(
+                        bin, slices->total, height);
+                    if (h > 0)
+                        panel_fill_rect(
+                            fb,
+                            RectI_make(x, inset.bottom - h, x + 2,
+                                       inset.bottom - 1),
+                            0);
+                }
+            }
+        }
+        if (slices->marker_valid) {
+            const int x = rect.left +
+                          ((slices->marker_value[row] >> 1) & 0xfc) +
+                          2;
+            panel_draw_line(fb, x, rect.top, x, rect.bottom - 1,
+                            0xd);
+        }
+        if (stats) stats->objects_overlaid++;
+        ++rows;
+    }
+    return rows;
+}
+
 int draw_census_genepool_overlay(Framebuffer *fb, const WindowDef *window,
                                  int origin_x, int origin_y, int tile_id,
                                  const uint32_t allele_counts[6],
                                  uint32_t allele_total,
                                  const bool allele_present[6],
+                                 const CensusGenePoolSlices *slices,
                                  const PanelTileHook *tile_hook,
                                  PanelStats *stats) {
     if (!fb || !window) return 0;
@@ -990,6 +1220,11 @@ int draw_census_genepool_overlay(Framebuffer *fb, const WindowDef *window,
         panel_draw_tile(fb, tile_hook, tile_id, tr.left, tr.top, stats);
         if (stats) stats->objects_overlaid++;
     }
+    /* Session 41: slice rows before _DrawAlleleGraph, as in
+     * _win_DrawCensusGenePoolWindow. */
+    if (slices)
+        draw_census_genepool_slices(fb, window, origin_x, origin_y,
+                                    slices, stats);
     RectI rects[6];
     bool have[6];
     for (int i = 0; i < 6; ++i) {
@@ -1016,11 +1251,40 @@ int draw_census_genepool_overlay(Framebuffer *fb, const WindowDef *window,
 }
 
 /* ---- Attractor ------------------------------------------------------ */
+void CensusAttractorData_init(CensusAttractorData *self) {
+    if (self) memset(self, 0, sizeof *self);
+}
+
+uint32_t census_attractor_axis_label(uint32_t max_value) {
+    if (max_value == 0) return 0;
+    if (max_value < 15) return max_value + 1;
+    return (uint32_t)(((uint64_t)max_value * 11u) / 10u);
+}
+
+int census_attractor_point_color(int index) {
+    static const int kColors[10] = {3, 7, 0, 2, 10,
+                                    11, 9, 1, 13, 5};
+    if (index < 0 || index > 45 || index % 5 != 0) return -1;
+    return kColors[index / 5];
+}
+
+/* Original pixel form [V 10:0xc3e8 + 10:0xcd56]: scale =
+ * extent*512/label (512 when label == 0), offset =
+ * value*scale>>9, truncated to a 16-bit word in the original
+ * array.  Ring values are u16 and label >= max (or max+1), so
+ * offsets stay within the extent for real data. */
+static int attractor_pixel(uint32_t value, uint32_t label,
+                           int extent) {
+    if (extent <= 0) return 0;
+    const uint64_t scale =
+        label ? ((uint64_t)(uint32_t)extent * 512u) / label : 512u;
+    return (int)(((uint64_t)value * scale) >> 9);
+}
+
 int draw_census_attractor_overlay(Framebuffer *fb, const WindowDef *window,
                                   int origin_x, int origin_y,
                                   int tile_id_x, int tile_id_y,
-                                  const CensusAttractorPoint *points,
-                                  size_t point_count,
+                                  const CensusAttractorData *data,
                                   const PanelTileHook *tile_hook,
                                   PanelStats *stats) {
     if (!fb || !window) return 0;
@@ -1048,28 +1312,28 @@ int draw_census_attractor_overlay(Framebuffer *fb, const WindowDef *window,
                         rect.left + i * step_x, rect.bottom - 2, 7);
     }
     if (stats) stats->objects_overlaid++;
-    int drawn = 0;
-    if (points) {
-        for (size_t i = 0; i < point_count; ++i) {
-            float fx = points[i].x, fy = points[i].y;
-            /* Sweep 5: NaN slipped both clamps and the (int) cast
-             * of NaN is UB. */
-            if (fx != fx) fx = 0.0f;
-            if (fy != fy) fy = 0.0f;
-            if (fx < 0.0f) fx = 0.0f;
-            if (fx > 1.0f) fx = 1.0f;
-            if (fy < 0.0f) fy = 0.0f;
-            if (fy > 1.0f) fy = 1.0f;
-            const int x = rect.left + 1 +
-                          (int)(fx * (float)(RectI_width(rect) - 3));
-            const int y = rect.bottom - 1 -
-                          (int)(fy * (float)(RectI_height(rect) - 3));
-            panel_fill_rect(fb, RectI_make(x, y, x + 1, y + 1),
-                            points[i].color ? points[i].color : 1);
-            drawn++;
-        }
+    /* Polyline helper 10:0xcd56 [V]: colour set at every fifth
+     * point before its segment is drawn, first point unjoined. */
+    static const CensusAttractorData kZero;
+    if (!data) data = &kZero;
+    const int extent_x = RectI_width(rect) - 2;
+    const int extent_y = RectI_height(rect) - 2;
+    int prev_x = 0, prev_y = 0, color = 3;
+    for (int i = 0; i < CENSUS_ATTRACTOR_POINTS; ++i) {
+        const int x = rect.left + 1 +
+                      attractor_pixel(data->x[i], data->x_label,
+                                      extent_x);
+        const int y = rect.bottom - 1 -
+                      attractor_pixel(data->y[i], data->y_label,
+                                      extent_y);
+        const int c = census_attractor_point_color(i);
+        if (c >= 0) color = c;
+        if (i > 0)
+            panel_draw_line(fb, prev_x, prev_y, x, y, (uint8_t)color);
+        prev_x = x;
+        prev_y = y;
     }
-    return drawn;
+    return CENSUS_ATTRACTOR_POINTS;
 }
 
 /* ---- Mortality / Population ----------------------------------------- */
@@ -1085,6 +1349,101 @@ int census_proportion_width(uint32_t value, uint32_t total, int width) {
     return (int)w;
 }
 
+int census_species_bar_height(uint32_t value, uint32_t total,
+                              bool mortality) {
+    if (total == 0) return 0;
+    uint64_t h = ((uint64_t)value * 33u) / total;
+    if (h < 3 && (mortality ? h > 0 : value != 0)) h = 3;
+    return h > 0x7fffffffu ? 0x7fffffff : (int)h;
+}
+
+int census_mortality_cause_length(uint32_t value, uint32_t group_total,
+                                  int width) {
+    if (group_total == 0 || width <= 0) return 3;
+    uint64_t len = ((uint64_t)value * (uint64_t)width) / group_total;
+    if (len == 0) len = 3;
+    return len > 0x7fffffffu ? 0x7fffffff : (int)len;
+}
+
+static RectI rect_inset(RectI r, int d) {
+    return RectI_make(r.left + d, r.top + d, r.right - d, r.bottom - d);
+}
+
+/* Vertical bar above a tile at (x, y), mirroring the helpers'
+ * rect arithmetic step for step: outline (x-1,y-33)-(x+17,y),
+ * grey inset fill, then the coloured fill inset by 1 with the
+ * top pulled up one more pixel when height < 32. */
+static void draw_species_bar(Framebuffer *fb, int x, int y, int height,
+                             uint8_t color) {
+    RectI r = RectI_make(x - 1, y - 33, x + 17, y);
+    panel_outline_rect(fb, r, 0, 1);
+    panel_fill_rect(fb, rect_inset(r, 1), 8);
+    r.top = r.bottom - height;
+    r = rect_inset(r, 1);
+    if (height < 32) r.top--;
+    panel_fill_rect(fb, r, color);
+}
+
+/* All Deaths cause chart (helper 10:0x61e4).  No background
+ * fill: the group-5 cause/count labels are base window
+ * objects in the port and must survive (the original clears
+ * object 0x180c, draws the chart, then redraws group 5). */
+static int draw_mortality_chart(Framebuffer *fb, const WindowDef *window,
+                                int origin_x, int origin_y,
+                                const CensusSpeciesGridData *data,
+                                PanelStats *stats) {
+    RectI front, back;
+    if (!census_object_rect(window, 0x180a, origin_x, origin_y, &front) ||
+        !census_object_rect(window, 0x180b, origin_x, origin_y, &back))
+        return 0;
+    const int width = front.right - front.left;
+    const int depth_step = (int)((uint32_t)(back.right - front.right) >> 2);
+    const int cause_step = (front.bottom - front.top) / 6;
+    /* Axis edges: front/back left + bottom. */
+    panel_draw_line(fb, front.left, front.top, front.left, front.bottom, 0);
+    panel_draw_line(fb, back.left, back.top, back.left, back.bottom, 0);
+    panel_draw_line(fb, front.left, front.bottom, front.right,
+                    front.bottom, 0);
+    panel_draw_line(fb, back.left, back.bottom, back.right, back.bottom, 0);
+    /* Depth lines at each cause height. */
+    for (int i = 0; i < 6; ++i)
+        panel_draw_line(fb, front.left, front.top + i * cause_step,
+                        back.left, back.top + i * cause_step, 0);
+    /* Bottom depth lines + ticks at fifths of the front width. */
+    const int fifth = width / 5;
+    for (int i = 0; i < 6; ++i) {
+        const int x = front.left + i * fifth;
+        panel_draw_line(fb, x, front.bottom, back.left + i * fifth,
+                        back.bottom, 0);
+        panel_draw_line(fb, x, front.bottom, x, front.bottom + 3, 0);
+    }
+    /* Arrow past the back bottom-right corner. */
+    const int arrow_x = width + back.left + 8;
+    const int arrow_y = back.bottom - 4;
+    panel_draw_line(fb, front.right, front.bottom, arrow_x, arrow_y, 0);
+    panel_draw_line(fb, arrow_x - 6, arrow_y, arrow_x, arrow_y, 0);
+    panel_draw_line(fb, arrow_x, arrow_y + 4, arrow_x, arrow_y, 0);
+    static const uint8_t kGroupColor[5] = {0, 7, 7, 15, 1};
+    int drawn = 0;
+    for (int g = 0; g < 5; ++g) {
+        uint32_t group_total = 0;
+        for (int c = 0; c < 6; ++c) group_total += data->cause[g][c];
+        int bottom = front.bottom + 4 * g - 15;
+        for (int c = 0; c < 6; ++c) {
+            const int len = census_mortality_cause_length(
+                data->cause[g][c], group_total, width);
+            const int left = front.left + (4 - g) * depth_step;
+            RectI r = RectI_make(left, bottom - 14, left + len, bottom);
+            panel_outline_rect(fb, r, 0, 1);
+            panel_fill_rect(fb, rect_inset(r, 1), kGroupColor[g]);
+            bottom -= cause_step;
+            drawn++;
+        }
+    }
+    if (stats) stats->objects_overlaid += 3;
+    return drawn;
+}
+
 int draw_census_species_grid_overlay(Framebuffer *fb,
                                      const WindowDef *window,
                                      int origin_x, int origin_y,
@@ -1097,45 +1456,58 @@ int draw_census_species_grid_overlay(Framebuffer *fb,
     if (!info || (kind != CensusWindow_Mortality &&
                   kind != CensusWindow_Population))
         return 0;
+    if (kind == CensusWindow_Mortality && data->mortality_chart)
+        return draw_mortality_chart(fb, window, origin_x, origin_y, data,
+                                    stats);
     RectI rect;
     if (!census_object_rect(window, info->overlay_object, origin_x,
                             origin_y, &rect))
         return 0;
-    /* Session 30 item 5: axis outlines first, so where the
-     * authored axis rect overlaps the grid object the grid
-     * fill/icons paint over the axis edge instead of the
-     * outline crossing the icon cells. */
-    if (kind == CensusWindow_Mortality) {
-        for (int obj = 0x180a; obj <= 0x180b; ++obj) {
-            RectI ar;
-            if (census_object_rect(window, obj, origin_x, origin_y, &ar)) {
-                panel_outline_rect(fb, ar, 0, 1);
-                if (stats) stats->objects_overlaid++;
-            }
-        }
-    }
+    const bool mortality = kind == CensusWindow_Mortality;
     panel_fill_rect(fb, rect, 8);
-    /* [H] layout: 4 cols x 8 rows of 18px-pitch tile+bar cells
-     * inside the main object (helpers use 18px pitch and inset
-     * proportion bars [V in outline]). */
+    const int row_pitch = ((rect.bottom - rect.top) >> 2) - 2;
+    const int col_pitch = (rect.right - rect.left) / 9;
     int drawn = 0;
     for (int i = 0; i < 32; ++i) {
-        const int col = i % 4, row = i / 4;
-        const int x = rect.left + 2 + col * 18;
-        const int y = rect.top + 2 + row * 18;
-        if (x + 16 > rect.right || y + 16 > rect.bottom) continue;
+        const int col = i % 8, row = i / 8;
+        const int x = mortality
+                          ? rect.left + 21 + col * 29
+                          : rect.left + (col + 1) * col_pitch - 8;
+        const int y = rect.bottom + (row - 3) * row_pitch - 24;
         const int tile = data->present[i]
                              ? census_species_tile_id(data->animal_mode, i)
                              : census_empty_tile_id(data->animal_mode);
         panel_draw_tile(fb, tile_hook, tile, x, y, stats);
-        const int w =
-            census_proportion_width(data->value[i], data->total[i], 16);
-        if (w > 0)
-            panel_fill_rect(fb, RectI_make(x, y + 14, x + w - 1, y + 15),
-                            0xb);
-        if (i == data->selected_species)
-            panel_outline_rect(fb, RectI_make(x - 1, y - 1, x + 16, y + 16),
-                               0xd, 1);
+        const RectI tile_rect = RectI_make(x - 1, y - 1, x + 17, y + 17);
+        if (mortality) {
+            panel_outline_rect(fb, tile_rect, 0, 1);
+            if (data->present[i] && i != data->selected_species) {
+                const int h = census_species_bar_height(
+                    data->value[i], data->total[i], true);
+                if (h > 0) draw_species_bar(fb, x, y, h, 0xb);
+            }
+        } else if (!data->present[i]) {
+            /* Empty tile painted over with grey [V]. */
+            panel_fill_rect(fb, tile_rect, 8);
+            if (i == data->selected_species) {
+                panel_outline_rect(fb, tile_rect, 0xd, 1);
+                panel_outline_rect(fb, rect_inset(tile_rect, 1), 0xd, 1);
+            } else {
+                panel_outline_rect(fb, tile_rect, 0, 1);
+            }
+        } else {
+            draw_species_bar(
+                fb, x, y,
+                census_species_bar_height(data->value[i], data->total[i],
+                                          false),
+                4);
+            if (i == data->selected_species) {
+                panel_outline_rect(fb, tile_rect, 0xd, 1);
+                panel_outline_rect(fb, rect_inset(tile_rect, 1), 0xd, 1);
+            } else {
+                panel_outline_rect(fb, tile_rect, 0, 1);
+            }
+        }
         drawn++;
     }
     if (stats) stats->objects_overlaid++;
@@ -1170,8 +1542,8 @@ uint32_t census_evaluation_score(int animal_diversity,
      * down, then scaled by a DirtyLog64x(year) factor.  Exact
      * operand order/shifts were not recovered from the decompiled
      * shift soup; do not treat as 1:1. */
-    const uint64_t weight =
-        (uint64_t)(4 * animal_diversity + plant_diversity);
+    const uint64_t weight = 4 * (uint64_t)animal_diversity +
+                            (uint64_t)plant_diversity;
     uint64_t score = (weight * eco_score) >> 6;
     score = (score * (uint64_t)(log_factor + 1)) >> 6;
     return score > 0xffffffffu ? 0xffffffffu : (uint32_t)score;
@@ -1197,17 +1569,20 @@ int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
                                    PanelStats *stats) {
     if (!fb || !ctx || !window || !data) return 0;
     int drawn = 0;
-    /* Object visibility states 0x1503..0x1512 [V]: outline the
-     * visible ones [H rendering; helper 10:0xef70 not lifted]. */
+    /* Object visibility states 0x1503..0x1512 [V] are kept in
+     * data->object_visible, but session 39 removed the port's
+     * magenta outline around every picture: it was invented
+     * [H] rendering (helper 10:0xef70 not lifted), main feeds
+     * all-true, and on screen it read as debug boxes over the
+     * Evaluation artwork.  The pictures themselves are the
+     * type-6 bitmap objects draw_window paints; whether the
+     * original hid absent groups remains unverified. */
     for (int i = 0; i < 16; ++i) {
         RectI r;
         if (!census_object_rect(window, 0x1503 + i, origin_x, origin_y,
                                 &r))
             continue;
-        if (data->object_visible[i]) {
-            panel_outline_rect(fb, r, 0xd, 1);
-            drawn++;
-        }
+        if (data->object_visible[i]) drawn++;
         if (stats) stats->objects_overlaid++;
     }
     /* Score/diversity bars in the largest type-1 custom object
@@ -1331,6 +1706,7 @@ void CensusOverlayData_init(CensusOverlayData *self) {
     CensusFoodWebRanking_init(&self->foodweb);
     CensusFoodWebOtherRanking_init(&self->foodweb_other);
     CensusSpeciesGridData_init(&self->species_grid);
+    CensusSpeciesGridData_init(&self->mortality_grid);
     CensusEvaluationData_init(&self->evaluation);
     self->foodweb_tile_id = 6;
     self->genepool_tile_id = 6;
@@ -1387,13 +1763,46 @@ int draw_census_overlay_window(Framebuffer *fb, DrawContext *ctx,
             return draw_census_genepool_overlay(
                 fb, window, origin_x, origin_y, data->genepool_tile_id,
                 data->allele_counts, data->allele_total,
-                data->allele_present, data->tile_hook, stats);
+                data->allele_present,
+                data->genepool_slices_valid ? &data->genepool_slices
+                                            : NULL,
+                data->tile_hook, stats);
         case CensusWindow_Attractor:
             return draw_census_attractor_overlay(
                 fb, window, origin_x, origin_y, data->attractor_tile_x,
-                data->attractor_tile_y, data->attractor_points,
-                data->attractor_point_count, data->tile_hook, stats);
-        case CensusWindow_Mortality:
+                data->attractor_tile_y, &data->attractor,
+                data->tile_hook, stats);
+        case CensusWindow_Mortality: {
+            const int drawn = draw_census_species_grid_overlay(
+                fb, window, origin_x, origin_y, kind, &data->mortality_grid,
+                data->tile_hook, stats);
+            if (data->mortality_grid.mortality_chart) {
+                /* Session 44 (session 43 remainder): the
+                 * original redraws group 5 after the All
+                 * Deaths chart (_UpdateCensusMortality ->
+                 * _win_DrawGroupObjects); long back-group
+                 * bars otherwise paint over the group-5
+                 * labels (e.g. 0x1813 "Years" inside the
+                 * back axis rect) in base-then-overlay
+                 * order. */
+                for (size_t i = 0; i < window->objects.size; ++i) {
+                    const ObjectDef *obj = &window->objects.data[i];
+                    if (obj->group != 5) continue;
+                    const int id = (window->index << 8) | obj->index;
+                    const int vis =
+                        DrawOptions_visible_override(&ctx->options, id);
+                    if (vis == 0 ||
+                        (vis < 0 && !(obj->flags24 & kFlagVisible)))
+                        continue;
+                    RectI rect;
+                    if (census_object_rect(window, id, origin_x,
+                                           origin_y, &rect))
+                        draw_object(fb, ctx, window, obj, rect,
+                                    draw_stats);
+                }
+            }
+            return drawn;
+        }
         case CensusWindow_Population:
             return draw_census_species_grid_overlay(
                 fb, window, origin_x, origin_y, kind, &data->species_grid,
@@ -1784,12 +2193,135 @@ bool census_live_population_grid(const CensusLiveInput *input, bool animal,
         uint8_t *proto = animal ? input->zoo[i] : input->leaf[i];
         if (!proto) continue;
         out->present[i] = true;
-        uint32_t pop = live_le32(proto + 4);
-        if (!animal) pop -= live_le32(proto + 8); /* minus seeds */
+        /* (proto+4)-(proto+8) for both kinds [V 10:0x6ba4]. */
+        const uint32_t pop = live_le32(proto + 4) - live_le32(proto + 8);
         out->value[i] = pop;
         total += pop;
     }
     for (int i = 0; i < 32; ++i) out->total[i] = total;
+    return true;
+}
+
+uint32_t census_live_population_label(const CensusLiveInput *input,
+                                      bool animal, int selected_species) {
+    if (!input) return 0;
+    uint32_t total = 0;
+    for (int i = 0; i < 32; ++i) {
+        uint8_t *proto = animal ? input->zoo[i] : input->leaf[i];
+        if (proto) total += live_le32(proto + 4) - live_le32(proto + 8);
+    }
+    if (selected_species < 0 || selected_species >= 32) return total;
+    uint8_t *proto =
+        animal ? input->zoo[selected_species] : input->leaf[selected_species];
+    if (!proto) return total;
+    return live_le32(proto + 4) - live_le32(proto + 8);
+}
+
+bool census_live_mortality(const CensusLiveInput *input,
+                           CensusSpeciesGridData *out) {
+    if (!input || !out) return false;
+    CensusSpeciesGridData_init(out);
+    out->animal_mode = true;
+    const SimState *st = input->state;
+    const bool all_down = !st || st->gMortAllDown != 0;
+    const bool animal_down = !st || st->gMortAnimalDown != 0;
+    out->mortality_chart = !st || st->gMortAllDeathsUp == 0;
+    for (int i = 0; i < 32; ++i) out->present[i] = input->zoo[i] != NULL;
+    /* Shown species set (recompute 10:0x535a). */
+    const uint8_t *shown[32] = {0};
+    if (all_down) {
+        for (int i = 0; i < 32; ++i)
+            shown[i] = animal_down ? input->zoo[i] : input->leaf[i];
+    } else {
+        const int sel = st ? st->gMortSelectedSpecies : -1;
+        const uint8_t *proto =
+            sel >= 0 && sel < 32
+                ? (animal_down ? input->zoo[sel] : input->leaf[sel])
+                : NULL;
+        if (!proto) {
+            if (input->state) input->state->gMortSelectedSpecies = -1;
+            return true;
+        }
+        shown[sel] = proto;
+        if (animal_down) out->selected_species = sel;
+    }
+    for (int i = 0; i < 32; ++i) {
+        const uint8_t *proto = shown[i];
+        if (!proto) continue;
+        for (int k = 0; k < 32; ++k)
+            out->value[k] += live_le32(proto + 0xc6 + (size_t)k * 4);
+        const uint16_t word = live_le16(proto + 0x146);
+        int row = word < 4 ? word + 1 : 0;
+        for (int g = 0; g < 5; ++g) {
+            for (int c = 0; c < 6; ++c)
+                out->cause[g][c] +=
+                    live_le32(proto + 0x4e + ((size_t)row * 6 + (size_t)c) * 4);
+            row = row < 4 ? row + 1 : 0;
+        }
+    }
+    uint32_t total = 0;
+    for (int i = 0; i < 32; ++i)
+        if (out->present[i]) total += out->value[i];
+    for (int i = 0; i < 32; ++i) out->total[i] = total;
+    return true;
+}
+
+bool census_live_attractor(const CensusLiveInput *input, bool x_plant,
+                           int x_species, int y_species,
+                           CensusAttractorData *out, int *tile_x,
+                           int *tile_y) {
+    if (!input || !out) return false;
+    CensusAttractorData_init(out);
+    uint8_t *x_proto =
+        x_species >= 0 && x_species < 32
+            ? (x_plant ? input->leaf[x_species]
+                       : input->zoo[x_species])
+            : NULL;
+    uint8_t *y_proto = y_species >= 0 && y_species < 32
+                           ? input->zoo[y_species]
+                           : NULL;
+    if (tile_x) {
+        if (x_proto) {
+            const bool animal = live_le16(x_proto + 0x28) != 0 ||
+                                live_le16(x_proto + 0x2a) != 0;
+            *tile_x = census_species_tile_id(animal,
+                                             x_proto[0x3e8]);
+        } else {
+            *tile_x = census_empty_tile_id(!x_plant);
+        }
+    }
+    if (tile_y)
+        *tile_y = y_proto
+                      ? census_species_tile_id(true, y_proto[0x3e8])
+                      : census_empty_tile_id(true);
+    if (!x_proto || !y_proto) return true;
+    const bool daily =
+        input->state && input->state->gAttractDaysDown != 0;
+    const size_t ring_off = daily ? 0x2b4 : 0x188;
+    const size_t counter_off = daily ? 0x3e1 : 0x3e0;
+    uint32_t max_x = 0, max_y = 0;
+    for (int i = 0; i < CENSUS_ATTRACTOR_POINTS; ++i) {
+        /* Pre-increment + single 50-wrap [V 10:0xc590]; a
+         * crafted counter byte above 49 reads past the ring
+         * in the original -- the port yields 0 there. */
+        int xi = x_proto[counter_off] + 1 + i;
+        if (xi >= CENSUS_ATTRACTOR_POINTS)
+            xi -= CENSUS_ATTRACTOR_POINTS;
+        int yi = y_proto[counter_off] + 1 + i;
+        if (yi >= CENSUS_ATTRACTOR_POINTS)
+            yi -= CENSUS_ATTRACTOR_POINTS;
+        out->x[i] = xi < CENSUS_ATTRACTOR_POINTS
+                        ? live_le16(x_proto + ring_off + xi * 2)
+                        : 0;
+        out->y[i] = yi < CENSUS_ATTRACTOR_POINTS
+                        ? live_le16(y_proto + ring_off + yi * 2)
+                        : 0;
+        if (out->x[i] > max_x) max_x = out->x[i];
+        if (out->y[i] > max_y) max_y = out->y[i];
+    }
+    out->x_label = census_attractor_axis_label(max_x);
+    out->y_label = census_attractor_axis_label(max_y);
+    out->valid = true;
     return true;
 }
 
@@ -1965,7 +2497,7 @@ int census_popup_menu_item(const CensusPopupState *popup, int index,
             size_t n = 0;
             if (n + 1 < cap) buf[n++] = ' ';
             for (int j = 0; j < len && n + 1 < cap; ++j)
-                buf[n++] = (char)popup->payload[pos + 1 + j];
+                buf[n++] = (char)popup->payload[pos + 1 + (size_t)j];
             buf[n] = '\0';
             return (int)n;
         }
@@ -2396,6 +2928,23 @@ int draw_census_menu_popup(Framebuffer *fb, DrawContext *ctx,
                                    : popup->anchor_y;
     popup->rect = RectI_make(x, y, x + width - 1,
                              y + items * CENSUS_POPUP_ITEM_H + 3);
+    /* Session 44: clamp inside the framebuffer, as
+     * TrackPopupMenu does on screen.  Pre-fix a trait menu
+     * anchored near the right/bottom edge (Gene Pool gene
+     * rows) drew clipped off-surface with most items
+     * unreachable, while hit-testing used the unclamped
+     * rect.  The stored rect is the clamped one, so drawn
+     * item = clicked item.  A menu taller/wider than the
+     * surface pins to the top/left edge. */
+    if (popup->rect.right >= fb->width)
+        popup->rect.left -= popup->rect.right - (fb->width - 1);
+    if (popup->rect.left < 0) popup->rect.left = 0;
+    popup->rect.right = popup->rect.left + width - 1;
+    if (popup->rect.bottom >= fb->height)
+        popup->rect.top -= popup->rect.bottom - (fb->height - 1);
+    if (popup->rect.top < 0) popup->rect.top = 0;
+    popup->rect.bottom =
+        popup->rect.top + items * CENSUS_POPUP_ITEM_H + 3;
     panel_fill_rect(fb, popup->rect, 8);
     panel_outline_rect(fb, popup->rect, 0, 1);
     int drawn = 0;
@@ -3095,6 +3644,7 @@ static void proc_mortality(ProcCtx *c) {
         c->sim->gMortAllDown = 0;
         c->sim->gMortAnimalDown = 1;
         c->st->mort_selected_species = hit;
+        c->sim->gMortSelectedSpecies = (int16_t)hit;
         proc_set_global(c, hit, 1);
         proc_redraw(c);
         return;
@@ -3118,6 +3668,8 @@ static void proc_mortality(ProcCtx *c) {
                 c->sim->gMortAnimalDown =
                     (int16_t)c->st->graph_animal_down;
                 c->st->mort_selected_species = c->st->graph_selected;
+                c->sim->gMortSelectedSpecies =
+                    (int16_t)c->st->graph_selected;
                 c->sim->gMortAllDown = (int16_t)c->st->graph_all_down;
                 if (c->sim->gMortAllDown == 0) {
                     c->sim->gMeatLeafSelect =

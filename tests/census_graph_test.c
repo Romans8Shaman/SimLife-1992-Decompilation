@@ -473,11 +473,14 @@ static void test_disc(const char *dir) {
     }
     uint32_t diversity[64];
     for (int i = 0; i < 64; ++i) diversity[i] = (uint32_t)(i * 2);
-    CensusAttractorPoint points[40];
-    for (int i = 0; i < 40; ++i) {
-        points[i].x = (float)i / 39.0f;
-        points[i].y = (float)((i * 7) % 40) / 39.0f;
-        points[i].color = (uint8_t)(1 + i % 4);
+    CensusAttractorData attractor;
+    CensusAttractorData_init(&attractor);
+    attractor.valid = true;
+    attractor.x_label = 100;
+    attractor.y_label = 100;
+    for (int i = 0; i < CENSUS_ATTRACTOR_POINTS; ++i) {
+        attractor.x[i] = (uint32_t)(i * 2);
+        attractor.y[i] = (uint32_t)((i * 7) % 100);
     }
 
     const CensusWindowKind kinds[] = {
@@ -547,8 +550,7 @@ static void test_disc(const char *dir) {
             data.allele_present[2] = true;
             data.attractor_tile_x = census_species_tile_id(true, 1);
             data.attractor_tile_y = census_species_tile_id(false, 2);
-            data.attractor_points = points;
-            data.attractor_point_count = 40;
+            data.attractor = attractor;
             data.species_grid.animal_mode = kinds[k] == CensusWindow_Population;
             data.species_grid.selected_species = 3;
             for (int i = 0; i < 32; ++i) {

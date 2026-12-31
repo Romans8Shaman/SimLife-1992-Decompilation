@@ -370,3 +370,172 @@ int draw_the_map(const MapLayersView *layers, const MapModes *modes,
     return drawn;
 }
 
+
+/* --- Session 33 readable map style (see lifemap.h) ----------- */
+
+static void readable_fill(uint8_t *pixels, int width, int height,
+                          int stride, int x, int y, int w, int h,
+                          uint8_t index) {
+    for (int yy = y; yy < y + h; ++yy) {
+        if (yy < 0 || yy >= height) continue;
+        for (int xx = x; xx < x + w; ++xx) {
+            if (xx < 0 || xx >= width) continue;
+            pixels[(size_t)yy * (size_t)stride + (size_t)xx] = index;
+        }
+    }
+}
+
+static uint8_t readable_species_index(const SpeciesMapColor *s) {
+    return (uint8_t)(kReadableSpeciesBase + (s->color_pair & 0x0f));
+}
+
+int draw_the_map_readable(const MapLayersView *layers,
+                          const MapModes *modes, int cols, int rows,
+                          int zoom, uint8_t *pixels, int width,
+                          int height, int stride) {
+    if (cols <= 0 || rows <= 0 || zoom <= 0 || pixels == NULL ||
+        width <= 0 || height <= 0 || stride < width) {
+        return 0;
+    }
+    if ((int64_t)cols * (int64_t)rows > (int64_t)1 << 20) return 0;
+    int drawn = 0;
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            const int32_t cell =
+                (int32_t)((int64_t)row * cols + col);
+            const MapCellValues v =
+                get_map_cell_values(layers, modes, cell, row, col);
+            const int x = col * zoom, y = row * zoom;
+
+            /* Terrain first: the base a new player reads as
+             * land/water/wall before any life marker.  Climate
+             * layers, when the player turns one on, tint the
+             * base through the muted species ramp instead of
+             * the classic saturated gradient dither. */
+            uint8_t base;
+            if (v.art_walls) {
+                base = kReadableWall;
+            } else if (v.art_house) {
+                base = kReadableHouse;
+            } else if (v.wet != 0) {
+                base = kReadableWater;
+            } else if (modes->temp_on != 0 || modes->moist_on != 0 ||
+                       modes->soil_on != 0 || modes->krill_on != 0) {
+                const MapCellColors c =
+                    get_map_colors(layers, &v, modes, cell, zoom);
+                base = (uint8_t)(kReadableSpeciesBase +
+                                 (c.colors1 & 0x0f));
+            } else if (v.alt >= 0x58) {
+                base = kReadablePeak;
+            } else if (v.alt >= 0x38) {
+                base = kReadableRock;
+            } else if (v.alt >= 0x18) {
+                base = kReadableHill;
+            } else if (v.alt != 0) {
+                base = kReadableLandDry;
+            } else {
+                base = kReadableLand;
+            }
+            readable_fill(pixels, width, height, stride, x, y, zoom,
+                          zoom, base);
+
+            if (v.art_fire) {
+                readable_fill(pixels, width, height, stride, x, y,
+                              zoom, zoom, kReadableFire);
+                ++drawn;
+                continue;
+            }
+            /* Inset geometry: at zoom 8 plants occupy the
+             * centre 4x4, animals a dark-outlined centre block;
+             * zoom 4 shrinks both to 2x2; zoom <=2 has no room
+             * for insets, so the highest-priority marker takes
+             * the cell in its muted colour. */
+            const int inset = zoom >= 8 ? 2 : zoom >= 4 ? 1 : 0;
+            const int inner = zoom - 2 * inset;
+            if (zoom <= 2) {
+                uint8_t solid = base;
+                if (v.orgot_here) {
+                    const uint8_t a = layer_byte(
+                        layers->animal_cell, layers->animal_cell_size,
+                        cell);
+                    solid = readable_species_index(
+                        &layers->animal_species[a & 0x1f]);
+                } else if (v.plant_here) {
+                    const uint8_t pl = layer_byte(
+                        layers->plant_cell, layers->plant_cell_size,
+                        cell);
+                    solid = readable_species_index(
+                        &layers->plant_species[pl & 0x1f]);
+                } else if (v.art_food) {
+                    solid = kReadableFood;
+                } else if (v.art_toxins) {
+                    solid = kReadableToxin;
+                } else if (v.art_mutagens) {
+                    solid = kReadableMutagen;
+                } else if (v.art_bones) {
+                    solid = kReadableBones;
+                }
+                readable_fill(pixels, width, height, stride, x, y,
+                              zoom, zoom, solid);
+                ++drawn;
+                continue;
+            }
+            if (v.plant_here) {
+                const uint8_t pl = layer_byte(
+                    layers->plant_cell, layers->plant_cell_size, cell);
+                readable_fill(pixels, width, height, stride,
+                              x + inset, y + inset, inner, inner,
+                              readable_species_index(
+                                  &layers->plant_species[pl & 0x1f]));
+            } else if (v.art_food || v.art_toxins ||
+                       v.art_mutagens || v.art_bones) {
+                const uint8_t dot = v.art_food    ? kReadableFood
+                                    : v.art_toxins ? kReadableToxin
+                                    : v.art_mutagens
+                                        ? kReadableMutagen
+                                        : kReadableBones;
+                const int d = 2; /* fixed 2px dot at any zoom */
+                readable_fill(pixels, width, height, stride,
+                              x + (zoom - d) / 2, y + (zoom - d) / 2,
+                              d, d, dot);
+            } else if (v.trail_here) {
+                const uint8_t t = layer_byte(
+                    layers->trail_cell, layers->trail_cell_size, cell);
+                readable_fill(pixels, width, height, stride,
+                              x + zoom / 2 - 1, y + zoom / 2 - 1, 2, 2,
+                              readable_species_index(
+                                  &layers->animal_species[t & 0x1f]));
+            }
+            if (v.orgot_here) {
+                const uint8_t a = layer_byte(
+                    layers->animal_cell, layers->animal_cell_size,
+                    cell);
+                /* Dark outline so animals read as creatures on
+                 * top of plants/terrain, not more terrain. */
+                if (zoom >= 8) {
+                    readable_fill(pixels, width, height, stride,
+                                  x + 1, y + 1, zoom - 2, zoom - 2,
+                                  kReadableSpeciesBase /* near-black */);
+                }
+                readable_fill(pixels, width, height, stride,
+                              x + inset, y + inset, inner, inner,
+                              readable_species_index(
+                                  &layers->animal_species[a & 0x1f]));
+            }
+            if (v.plague_here) {
+                /* Plague ring around the cell edge. */
+                readable_fill(pixels, width, height, stride, x, y,
+                              zoom, 1, kReadablePlague);
+                readable_fill(pixels, width, height, stride, x,
+                              y + zoom - 1, zoom, 1, kReadablePlague);
+                readable_fill(pixels, width, height, stride, x, y, 1,
+                              zoom, kReadablePlague);
+                readable_fill(pixels, width, height, stride,
+                              x + zoom - 1, y, 1, zoom,
+                              kReadablePlague);
+            }
+            ++drawn;
+        }
+    }
+    return drawn;
+}

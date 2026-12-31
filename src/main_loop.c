@@ -617,6 +617,14 @@ bool MainLoop_on_menu_mouse(MainLoop *self, const ResolvedFont *font,
 void MainLoop_close_menu(MainLoop *self) {
     MenuUi_reset(&self->menu_ui);
 }
+bool MainLoop_open_menu_dropdown(MainLoop *self, int menu, int item) {
+    if (self->modal.open || !self->menu_bar.has) return false;
+    return MenuUi_open_dropdown(&self->menu_ui,
+                                &self->menu_bar.value,
+                                &self->menu_state,
+                                main_loop_popup_hook(self), menu,
+                                item);
+}
 bool MainLoop_draw_menu(MainLoop *self, Framebuffer *fb,
                         DrawContext *ctx) {
     if (!self->menu_bar.has) return false;
@@ -808,11 +816,16 @@ static bool main_loop_panel_object_rect(const MainLoop *self,
                                         int object_id, RectI *out);
 static bool main_loop_lab_commit(MainLoop *self);
 bool MainLoop_on_mouse_move(MainLoop *self, int x, int y) {
-    y -= self->panel.draw_offset_y; /* surface -> authored */
+    /* Session 44: popup rects are stored in surface coords
+     * (shifted by draw_offset_y when the popup opens), so
+     * hover/release hit-test in surface coords directly.
+     * Pre-fix the rects were authored coords drawn on the
+     * surface, so the drawn popup sat draw_offset_y above
+     * its hit rects. */
     if (self->panel.value_popup.open &&
         !self->panel.value_popup.finished) {
-        self->panel.value_popup.sel = census_popup_menu_hit(
-            &self->panel.value_popup, x, y);
+        self->panel.value_popup.hover_choice =
+            census_popup_menu_hit(&self->panel.value_popup, x, y);
         return true;
     }
     CensusPopupState *popup = &self->panel.census_state.popup;
@@ -823,13 +836,12 @@ bool MainLoop_on_mouse_move(MainLoop *self, int x, int y) {
             self->panel.census_state.leaf_present);
         return true;
     }
-    popup->sel = census_popup_menu_hit(popup, x, y);
+    popup->hover_choice = census_popup_menu_hit(popup, x, y);
     return true;
 }
 bool MainLoop_on_census_release(MainLoop *self, int x, int y) {
     CensusPopupState *popup = &self->panel.census_state.popup;
     if (!popup->open || popup->finished) return false;
-    y -= self->panel.draw_offset_y;
     if (popup->kind == CensusPopup_Species)
         census_popup_release_species(
             popup, x, y, self->panel.census_state.zoo_present,
@@ -837,6 +849,10 @@ bool MainLoop_on_census_release(MainLoop *self, int x, int y) {
     else
         census_popup_choose(popup,
                             census_popup_menu_hit(popup, x, y));
+    printf("simlife_port: census popup release kind=%d at %d,%d "
+           "rect=%d,%d-%d,%d sel=%d\n",
+           (int)popup->kind, x, y, popup->rect.left, popup->rect.top,
+           popup->rect.right, popup->rect.bottom, popup->sel);
     CensusProcResult r =
         census_popup_resume(&self->panel.census_state,
                             &self->panel.census_hooks);
@@ -953,8 +969,11 @@ bool MainLoop_on_panel_drag(MainLoop *self, int x, int y,
                                        : &self->sim->gYearTempVar;
                     *var = (int16_t)v;
                 } else if (kG[k].panel == MainPanel_WorldDesign) {
-                    self->panel.build_gauges[id - 0x21c] =
-                        v * 0x40 / 255;
+                    /* Table ids 0x21c..0x224 = build_gauges[9];
+                     * guard anyway (item 4, same shape). */
+                    if (id >= 0x21c && id <= 0x224)
+                        self->panel.build_gauges[id - 0x21c] =
+                            v * 0x40 / 255;
                 } else if (kG[k].panel == MainPanel_Physics) {
                     self->sim->gErosionFactor = (int16_t)v;
                 } else {
@@ -1431,6 +1450,11 @@ static void main_loop_genome_load(MainLoop *self, bool plant) {
 }
 static void main_loop_genome_apply_gauge(MainLoop *self, int idx,
                                          int value) {
+    /* Session 47 (static analysis item 4): defence in depth.
+     * Callers bound idx today (animal 0xe66..0xe7c, plant
+     * 0xf29..0xf31, gauge table), but the write below had no
+     * guard of its own. */
+    if (idx < 0 || idx >= 23) return;
     if (value < 0) value = 0;
     if (value > 255) value = 255;
     self->panel.genome_gauges[idx] = value;
@@ -1440,9 +1464,9 @@ static void main_loop_genome_apply_gauge(MainLoop *self, int idx,
     uint8_t *p = self->panel.genome_scratch_proto;
     uint8_t *in = self->panel.genome_scratch_inner;
     switch (idx) {
-        case 0: p[0x4c] = (p[0x4c] & 0x0f) | (value & 0xf0); break;
+        case 0: p[0x4c] = (uint8_t)((p[0x4c] & 0x0f) | (value & 0xf0)); break;
         case 1: in[0x1e] = (in[0x1e] & 0xf0) | ((value >> 4) & 0x0f); break;
-        case 2: in[0x1e] = (in[0x1e] & 0x0f) | (value & 0xf0); break;
+        case 2: in[0x1e] = (uint8_t)((in[0x1e] & 0x0f) | (value & 0xf0)); break;
         case 3: in[0x2c] = (uint8_t)value; break;
         case 4: p[0x49] = (uint8_t)value; break;
         case 5: in[0x29] = (uint8_t)value; break;
@@ -1452,7 +1476,7 @@ static void main_loop_genome_apply_gauge(MainLoop *self, int idx,
         case 9: in[0x1f] = (uint8_t)value; break;
         case 10: in[0x27] = (uint8_t)value; break;
         case 11: in[0x26] = (uint8_t)value; break;
-        case 12: p[0x4b] = (p[0x4b] & 0x0f) | (value & 0xf0); break;
+        case 12: p[0x4b] = (uint8_t)((p[0x4b] & 0x0f) | (value & 0xf0)); break;
         case 13: p[0x48] = (uint8_t)value; break;
         case 14: p[0x44] = (uint8_t)value; break;
         case 15: in[0x20] = (uint8_t)value; break;
@@ -1463,6 +1487,7 @@ static void main_loop_genome_apply_gauge(MainLoop *self, int idx,
         case 20: p[0x46] = (uint8_t)value; break;
         case 21: in[0x22] = (uint8_t)value; break;
         case 22: in[0x25] = (uint8_t)value; break;
+        default: break; /* unreachable after the idx guard */
     }
 }
 static bool main_loop_genome_commit(MainLoop *self) {
@@ -2275,12 +2300,17 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                      * 8x8 / plant 4x8 library icons
                      * (_win_DrawIconSelectWindow 8:0x0000,
                      * 18 px cells; session 23 item 5).  Drawn
-                     * over the canvas part rect; exact popup
+                     * over the icon canvas rect (0xd2f, the
+                     * same rect the pick handler maps);
+                     * session 45: this used 0xd24 (the 19x19
+                     * seeds part icon), so 64 full tiles were
+                     * stamped into 2px cells over the
+                     * seeds/flowers labels.  Exact popup
                      * pixels/position remain reconstructed. */
                     RectI canvas;
                     RectI_init(&canvas);
                     if (main_loop_panel_object_rect(
-                            self, panel, 0xd24, &canvas) &&
+                            self, panel, 0xd2f, &canvas) &&
                         canvas.right - canvas.left >= 15 &&
                         canvas.bottom - canvas.top >= 15) {
                         const int cols =
@@ -2304,12 +2334,33 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
                                 fb, gx, gy + i * chh, cw * cols, 1,
                                 0);
                         if (hook && hook->fn) {
+                            /* Library tile ids, as installed by
+                             * the pick: animal src
+                             * (choice+0xc0)*2, plant src
+                             * (choice+0xe0)*4 (session 23 item
+                             * 5).  Session 45: the raw choice
+                             * index was drawn, i.e. unrelated
+                             * bank tiles.  Centre the 16px tile
+                             * in its cell (plant cells are
+                             * wider than the tile). */
                             for (int gy2 = 0; gy2 < 8; ++gy2)
-                                for (int gx2 = 0; gx2 < cols; ++gx2)
-                                    hook->fn(hook->ctx,
-                                             gy2 * cols + gx2, fb,
-                                             gx + gx2 * cw + 1,
-                                             gy + gy2 * chh + 1);
+                                for (int gx2 = 0; gx2 < cols; ++gx2) {
+                                    const int choice =
+                                        gy2 * cols + gx2;
+                                    const int tile =
+                                        MainLoop_library_icon_tile(
+                                            self->panel.bio
+                                                .plant_mode,
+                                            choice);
+                                    hook->fn(
+                                        hook->ctx, tile, fb,
+                                        gx + gx2 * cw +
+                                            (cw > 16 ? (cw - 16) / 2
+                                                     : 1),
+                                        gy + gy2 * chh +
+                                            (chh > 16 ? (chh - 16) / 2
+                                                      : 1));
+                                }
                         }
                         if (self->panel.lab_icon_choice >= 0) {
                             const int cx =
@@ -2434,22 +2485,42 @@ bool MainLoop_draw_active_panel(MainLoop *self, Framebuffer *fb,
              * window 46 (0x2e00), two-grid uses window 18. */
             const WindowDef *win18 = WingalfWindows_find(
                 self->panel.windows, popup->single_grid ? 46 : 18);
+            /* Session 44: draw window 18/46 at the popup's
+             * own origin (grid rect minus the grid object's
+             * client offset), not the panel origin, so the
+             * authored frame/All labels align with the
+             * grids; All buttons only when all-enable. */
+            int pop_ox = ox, pop_oy = oy;
+            if (win18 && win18->objects.size >= 2) {
+                pop_ox = popup->animal_rect.left -
+                         win18->objects.data[1].client_rect[0];
+                pop_oy = popup->animal_rect.top -
+                         win18->objects.data[1].client_rect[1];
+            }
+            if (ctx && !popup->single_grid) {
+                DrawOptions_set_visible_override(
+                    &ctx->options, 0x1203, popup->all_enable);
+                DrawOptions_set_visible_override(
+                    &ctx->options, 0x1204, popup->all_enable);
+            }
             draw_census_species_popup(
-                fb, ctx, win18, ox, oy, popup,
+                fb, ctx, win18, pop_ox, pop_oy, popup,
                 self->panel.census_state.zoo_present,
                 self->panel.census_state.leaf_present, hook,
                 &draw_stats, &stats, hits);
         } else if (popup->kind == CensusPopup_Menu ||
                    popup->kind == CensusPopup_CensusMenu) {
-            draw_census_menu_popup(fb, ctx, popup, 0, &stats);
+            draw_census_menu_popup(fb, ctx, popup,
+                                   popup->hover_choice, &stats);
         }
     }
     /* Session 29 item 5: value popup over Physics/Genome/
      * Climate panels, hover = current sel. */
     if (self->panel.value_popup.open &&
         !self->panel.value_popup.finished)
-        draw_census_menu_popup(fb, ctx, &self->panel.value_popup,
-                               self->panel.value_popup.sel, &stats);
+        draw_census_menu_popup(
+            fb, ctx, &self->panel.value_popup,
+            self->panel.value_popup.hover_choice, &stats);
     DrawStats_free(&draw_stats);
     self->panel.last_draw_stats = stats;
     ++self->panel.draws;
@@ -3239,7 +3310,8 @@ static bool help_macro_exec_call(MainLoop *self,
         return true;
     }
     if (strcmp(verb, "SetTab") == 0) {
-        self->help_nav.active_tab = atoi(help_macro_arg(call, 0));
+        self->help_nav.active_tab =
+            sl_atoi_clamped(help_macro_arg(call, 0));
         return true;
     }
     if (strcmp(verb, "JumpID") == 0 ||
@@ -4610,8 +4682,8 @@ bool MainLoop_draw_help_ex(MainLoop *self, Framebuffer *fb,
                             fb, 50 + x, 290 + y, 1, 1,
                             color_map[bmp.pixels.data
                                           [(size_t)(y * scale) *
-                                               bmp.width +
-                                           x * scale]]);
+                                               (size_t)bmp.width +
+                                           (size_t)(x * scale)]]);
             }
         }
         WinHelpBitmap_free(&bmp);
@@ -4638,17 +4710,34 @@ bool MainLoop_draw_help_text(MainLoop *self, Framebuffer *fb,
     const int x0 = (fb->width - w) / 2;
     const int y0 = 90;
     const int line_h = (font.height > 0 ? font.height : 12) + 2;
-    /* Wrap at ~44 chars, up to 12 lines (original window is
-     * 0x106 wide, height from _win_GetStyleTextHeight). */
-    char lines[12][64];
+    /* Wrap by measured text width, up to 12 lines (original
+     * window is 0x106 wide, height from
+     * _win_GetStyleTextHeight).  Session 48: the old fixed
+     * 44-char wrap overran the 344px box with the real font
+     * (44 chars measure wider than the clip), clipping the
+     * last word of most lines at the right edge. */
+    const int avail_w = w - 13; /* x0+8 .. x0+w-5 clip */
+    /* Line cap from the surface height (the narrower
+     * measured wrap needs more lines than the old 12-line
+     * cap allowed without truncating the text). */
+    char lines[24][64];
+    int max_lines = (fb->height - y0 - 28) / line_h;
+    if (max_lines > 24) max_lines = 24;
+    if (max_lines < 1) max_lines = 1;
     int nlines = 0;
     const char *p = sl_string_cstr(&body);
-    while (*p && nlines < 12) {
+    while (*p && nlines < max_lines) {
         size_t n = strlen(p);
-        if (n > 44) {
-            n = 44;
-            while (n > 0 && p[n] != ' ' && p[n] != '\n') --n;
-            if (n == 0) n = 44;
+        if (n > 63) n = 63;
+        while (n > 0 &&
+               text_width(&font, sl_string_view_n(p, n)) >
+                   avail_w)
+            --n;
+        if (n == 0) n = 1;
+        if (p[n] && p[n] != ' ' && p[n] != '\n') {
+            size_t m = n;
+            while (m > 0 && p[m] != ' ' && p[m] != '\n') --m;
+            if (m > 0) n = m;
         }
         const char *nl = strchr(p, '\n');
         if (nl && (size_t)(nl - p) < n) n = (size_t)(nl - p);
@@ -4683,6 +4772,53 @@ bool MainLoop_draw_help_text(MainLoop *self, Framebuffer *fb,
  * for the foreground census panel (_DoEvent switches on
  * win_id>>8 to the nine census procs [V]).  Navigation in the
  * result opens the target panel; caller hooks observe. */
+/* Session 44: shift a just-opened popup from authored coords
+ * (proc/object-rect space) to surface coords for draw and
+ * hit-testing.  No-op when draw_offset_y is 0 (tests). */
+static void main_loop_popup_to_surface(MainLoop *self,
+                                       CensusPopupState *popup) {
+    const int dy = self->panel.draw_offset_y;
+    if (!popup || dy == 0) return;
+    RectI *rects[6] = {&popup->rect, &popup->animal_rect,
+                       &popup->plant_rect, &popup->all_animal_rect,
+                       &popup->all_plant_rect, &popup->anchor_rect};
+    for (int i = 0; i < 6; ++i) {
+        rects[i]->top += dy;
+        rects[i]->bottom += dy;
+    }
+    popup->anchor_y += dy;
+}
+/* Session 44: species-popup grid/all rects from the authored
+ * window-18 (two-grid) or window-46 (attractor-Y single)
+ * object rects, placed at the click anchor in authored
+ * coords.  This is the coordinator step session 13 specified
+ * but never wired: pre-fix the reconstructed default put
+ * the All row above the grids while the authored All
+ * buttons sit below them, and the window-18 labels drew at
+ * the panel origin, far from the grids. */
+static void main_loop_species_popup_rects(MainLoop *self,
+                                          int object_id,
+                                          int anchor_x, int anchor_y) {
+    CensusProcState *st = &self->panel.census_state;
+    st->popup_has_species_rects = false;
+    if (!self->panel.windows) return;
+    const bool single = object_id == 0x1711;
+    const WindowDef *win = WingalfWindows_find(
+        self->panel.windows, single ? 46 : 18);
+    if (!win || win->objects.size < (single ? 2u : 5u)) return;
+    RectI *dst[4] = {&st->popup_animal_rect, &st->popup_plant_rect,
+                     &st->popup_all_animal_rect,
+                     &st->popup_all_plant_rect};
+    const int n = single ? 1 : 4;
+    for (int i = 0; i < n; ++i) {
+        const ObjectDef *o = &win->objects.data[i + 1];
+        *dst[i] = RectI_make(anchor_x + o->client_rect[0],
+                             anchor_y + o->client_rect[1],
+                             anchor_x + o->client_rect[2],
+                             anchor_y + o->client_rect[3]);
+    }
+    st->popup_has_species_rects = true;
+}
 static bool main_loop_census_click(MainLoop *self, MainPanel panel,
                                    const UiEvent *ev, int click_x,
                                    int click_y) {
@@ -4714,31 +4850,44 @@ static bool main_loop_census_click(MainLoop *self, MainPanel panel,
     if (popup->open && !popup->finished) {
         /* Session 13: press completes the deferred popup, then
          * resume runs the original proc continuation. */
+        /* Popup rects are surface coords (session 44);
+         * click_x/click_y are authored. */
+        const int surf_y = click_y + self->panel.draw_offset_y;
         if (popup->kind == CensusPopup_Species)
             census_popup_release_species(
-                popup, click_x, click_y,
+                popup, click_x, surf_y,
                 self->panel.census_state.zoo_present,
                 self->panel.census_state.leaf_present);
         else
             census_popup_choose(
                 popup, census_popup_menu_hit(popup, click_x,
-                                             click_y));
+                                             surf_y));
         r = census_popup_resume(&self->panel.census_state,
                                 &self->panel.census_hooks);
     } else {
         /* Species-popup geometry for a popup this click may
-         * begin: window-18 grids are modelled by census_graph
-         * defaults; surface size bounds the clamp. */
-        /* Hunt 4: real surface size, not hardcoded 640x480
-         * (popup cells landed off the 512x256 framebuffer). */
+         * begin: authored window-18/46 rects at the anchor
+         * (session 44); authored screen size bounds the
+         * clamp (surface minus the menu-bar offset). */
+        main_loop_species_popup_rects(self, ev->object_id, click_x,
+                                      click_y);
         self->panel.census_state.popup_screen_w =
             self->panel.surface_w > 0 ? self->panel.surface_w : 640;
         self->panel.census_state.popup_screen_h =
-            self->panel.surface_h > 0 ? self->panel.surface_h : 480;
+            self->panel.surface_h > self->panel.draw_offset_y
+                ? self->panel.surface_h - self->panel.draw_offset_y
+                : 480;
         r = census_proc_handle(kind, &self->panel.census_state,
                                &proc_ev, &self->panel.census_hooks);
+        if (r.popup_opened)
+            main_loop_popup_to_surface(
+                self, &self->panel.census_state.popup);
     }
     self->panel.last_census_result = r;
+    printf("simlife_port: census click obj=0x%x at %d,%d "
+           "handled=%d redraw=%d popup=%d\n",
+           proc_ev.object_id, click_x, click_y, r.handled ? 1 : 0,
+           r.redraw ? 1 : 0, r.popup_opened ? 1 : 0);
     bool changed = r.handled;
     bool census_nav = false;
     /* Navigation: census menu / prev-next buttons. */
@@ -5164,9 +5313,57 @@ static bool main_loop_value_popup_open(MainLoop *self,
                              popup->anchor_x + 179,
                              popup->anchor_y +
                                  (popup->item_count - 1) * 14 + 3);
+    /* Session 44: surface coords, like the census popup. */
+    main_loop_popup_to_surface(self, popup);
     self->panel.value_popup_field = field;
     ++self->panel.value_popup_opens;
     return true;
+}
+
+/* Session 45: complete an open value popup from a press in
+ * surface coords, wherever it lands.  The popup items are not
+ * registered WINGALF objects, so routing completion only
+ * through MainLoop_on_panel_event meant a pick over a
+ * non-object area (Climate Peak items over the graph) fell
+ * through to the map tool and a cancel click outside the
+ * panel left the popup stuck open.  TrackPopupMenu
+ * semantics: pick applies, click elsewhere cancels, either
+ * way the press is consumed.  Returns false when no value
+ * popup is open. */
+static bool main_loop_value_popup_complete(MainLoop *self, int x,
+                                           int y) {
+    CensusPopupState *popup = &self->panel.value_popup;
+    if (!popup->open || popup->finished) return false;
+    const int choice = census_popup_menu_hit(popup, x, y);
+    census_popup_choose(popup, choice);
+    if (choice >= 1 && self->panel.value_popup_field >= 0) {
+        value_popup_apply(self, self->panel.value_popup_field,
+                          choice);
+        ++self->panel.value_popup_choices;
+    }
+    popup->open = false;
+    self->panel.value_popup_field = -1;
+    ++self->panel.click_actions;
+    main_loop_panel_redraw_flag(self, self->panel.active, 1);
+    return true;
+}
+bool MainLoop_on_value_popup_click(MainLoop *self, int x, int y) {
+    if (!self || !self->panel.value_popup.open ||
+        self->panel.value_popup.finished)
+        return false;
+    ++self->panel.clicks;
+    return main_loop_value_popup_complete(self, x, y);
+}
+int MainLoop_value_popup_sel(MainLoop *self, MainPanel panel,
+                             int object_id, int *resource_out) {
+    if (resource_out) *resource_out = 0;
+    if (!self) return -1;
+    int resource = 0;
+    const int field =
+        value_popup_descriptor(panel, object_id, &resource);
+    if (field < 0) return -1;
+    if (resource_out) *resource_out = resource;
+    return value_popup_current_sel(self, field);
 }
 
 /* --- Session 30 item 1: Build World OK sequence -----------------
@@ -6041,24 +6238,13 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
     ++self->panel.clicks;
     if (self->panel.value_popup.open &&
         !self->panel.value_popup.finished) {
-        /* Session 29 item 5: press completes the value popup
-         * (TrackPopupMenu semantics: pick applies, click
-         * elsewhere cancels, either way consumed). */
-        CensusPopupState *popup = &self->panel.value_popup;
-        const int choice = census_popup_menu_hit(
-            popup, ev->x + self->panel.origin_x,
-            ev->y + self->panel.origin_y);
-        census_popup_choose(popup, choice);
-        if (choice >= 1 && self->panel.value_popup_field >= 0) {
-            value_popup_apply(self, self->panel.value_popup_field,
-                              choice);
-            ++self->panel.value_popup_choices;
-        }
-        popup->open = false;
-        self->panel.value_popup_field = -1;
-        ++self->panel.click_actions;
-        main_loop_panel_redraw_flag(self, panel, 1);
-        return true;
+        /* Session 29 item 5 + session 45: press completes the
+         * value popup (see main_loop_value_popup_complete);
+         * ev coords are client coords, popup rects surface. */
+        return main_loop_value_popup_complete(
+            self, ev->x + self->panel.origin_x,
+            ev->y + self->panel.origin_y +
+                self->panel.draw_offset_y);
     }
     if (main_loop_is_stepper(panel, ev->object_id)) {
         self->hold_repeat.armed = true;
@@ -6158,7 +6344,7 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                  * a non-empty kind (dialog 0x3ec otherwise);
                  * delete/delete-all/load-set confirm via
                  * general dialog 0x3f0 when gMessagesOn. */
-                const int action =
+                const int bio_action =
                     ev->object_id == 0xc02 ? MainBioLab_SaveSet
                     : ev->object_id == 0xc03
                         ? MainBioLab_DeleteAll
@@ -6174,18 +6360,18 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 for (int i = 0; i < 32; ++i)
                     if (self->panel.bio.species_present[i])
                         ++count;
-                if ((action == MainBioLab_SaveOne ||
-                     action == MainBioLab_DeleteOne) &&
+                if ((bio_action == MainBioLab_SaveOne ||
+                     bio_action == MainBioLab_DeleteOne) &&
                     !valid) {
                     changed =
-                        action == MainBioLab_SaveOne
+                        bio_action == MainBioLab_SaveOne
                             ? MainLoop_show_general_dialog_text(
                                   self, 1008, 16, 0x3ec,
                                   MainModalPending_None)
                             : MainLoop_show_general_dialog(
                                   self, 0x3ec,
                                   MainModalPending_None);
-                } else if (action == MainBioLab_SaveSet &&
+                } else if (bio_action == MainBioLab_SaveSet &&
                            count == 0) {
                     changed = MainLoop_show_general_dialog_text(
                         self, 1007,
@@ -6194,26 +6380,26 @@ bool MainLoop_on_panel_event(MainLoop *self, const UiEvent *ev) {
                 } else if (!self->panel.lab_hooks.biolab_action) {
                     ++self->panel.biolab_ignored_clicks;
                 } else if (self->sim->gMessagesOn != 0 &&
-                           (action == MainBioLab_DeleteOne ||
-                            action == MainBioLab_DeleteAll ||
-                            (action == MainBioLab_LoadSet &&
+                           (bio_action == MainBioLab_DeleteOne ||
+                            bio_action == MainBioLab_DeleteAll ||
+                            (bio_action == MainBioLab_LoadSet &&
                              count > 0))) {
                     changed = MainLoop_show_general_dialog_text(
                         self, 1007,
-                        action == MainBioLab_DeleteOne ? 18
-                        : action == MainBioLab_DeleteAll
+                        bio_action == MainBioLab_DeleteOne ? 18
+                        : bio_action == MainBioLab_DeleteAll
                             ? 46
                             : 40,
                         0x3f0,
-                        action == MainBioLab_DeleteOne
+                        bio_action == MainBioLab_DeleteOne
                             ? MainModalPending_BioLabDeleteOne
-                        : action == MainBioLab_DeleteAll
+                        : bio_action == MainBioLab_DeleteAll
                             ? MainModalPending_BioLabDeleteAll
                             : MainModalPending_BioLabLoadSet);
                 } else {
                     changed =
                         self->panel.lab_hooks.biolab_action(
-                            self->panel.lab_hooks.ctx, action,
+                            self->panel.lab_hooks.ctx, bio_action,
                             self->panel.bio.plant_mode, sel);
                     if (!changed)
                         ++self->panel.biolab_ignored_clicks;

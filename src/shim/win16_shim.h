@@ -578,6 +578,11 @@ Word _lwrite(Hfile h, const void* buf, Word bytes);  /* functional */
 Win16_Long _llseek(Hfile h, Win16_Long off, int origin);  /* functional */
 Hfile _lclose(Hfile h);  /* functional */
 int lstrlen(const char* s);  /* functional */
+/* Faithful Win16 signatures: no size parameter, so the CALLER
+ * must size dst for the full result (as in Win16).  Session 47
+ * hardening: copies are additionally capped at 65535 chars +
+ * NUL (the Win16 segment limit), truncating past that rather
+ * than writing unboundedly.  No live callers in the port. */
 char* lstrcpy(char* dst, const char* src);  /* functional */
 char* lstrcat(char* dst, const char* src);  /* functional */
 int Win16_GetProfileInt(const char* app, const char* key, int def);  /* functional */
@@ -684,6 +689,10 @@ void Win16_SetSysColors(int count, const int* elements, const DWord* colors);  /
 int Win16_MessageBox(Hwnd parent, const char* text, const char* caption, Word type);  /* stateful */
 void Win16_MessageBeep(Word type);  /* stateful */
 Win16_Bool Win16_WinHelp(Hwnd w, const char* file, Word cmd, DWord data);  /* stateful */
+/* Same contract/cap as lstrcpy above (65535 chars + NUL). */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 0)))
+#endif
 int wvsprintf(char* buf, const char* fmt, va_list args);  /* functional */
 const char* Win16_AnsiPrev(const char* start, const char* cur);  /* functional */
 Win16_Bool Win16_IntersectRect(Win16Rect* dst, const Win16Rect* a, const Win16Rect* b);  /* functional */

@@ -185,8 +185,10 @@ static void test_live_fill(void) {
     CHECK(census_live_population_grid(&in, false, 0, &grid));
     CHECK(grid.value[0] == 20 && grid.total[0] == 20);
     CHECK(census_live_population_grid(&in, true, -1, &grid));
-    CHECK(grid.value[0] == 10 && grid.value[1] == 5 &&
-          grid.total[0] == 15);
+    /* Session 43: animals also subtract proto+8 [V 10:0x6ba4],
+     * so zoo1 (pop 5, seeds 5) contributes 0. */
+    CHECK(grid.value[0] == 10 && grid.value[1] == 0 &&
+          grid.total[0] == 10);
 
     CensusBufferRegistry_free(&reg);
 }

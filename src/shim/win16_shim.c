@@ -1671,14 +1671,17 @@ static void profile_load(void) {
     sl_string_free(&section);
     fclose(in);
 }
-static void profile_save(void) {
+static bool profile_save(void) {
     FILE *out;
     bool first = true;
     ShimStringVec sections;
     size_t i, j;
-    if (sl_string_empty(&state()->profile_path)) return;
+    /* No profile path: in-memory only, by design (success).
+     * Session 47 cert-err33 spot-fix: write errors used to be
+     * silent; report them so WriteProfileString can fail. */
+    if (sl_string_empty(&state()->profile_path)) return true;
     out = sl_fopen(sl_string_cstr(&state()->profile_path), "w");
-    if (!out) return;
+    if (!out) return false;
     /* Group by section in first-appearance order. */
     SL_VEC_INIT(sections);
     for (i = 0; i < state()->profile.size; ++i) {
@@ -1708,7 +1711,10 @@ static void profile_save(void) {
         }
     }
     ShimStringVec_free(&sections);
-    fclose(out);
+    {
+        const bool ok = ferror(out) == 0;
+        return fclose(out) == 0 && ok;
+    }
 }
 
 /* --- windows / messages (internal, no log counting) --- */
@@ -2561,8 +2567,38 @@ Hfile _lclose(Hfile h) {
     return 0;
 }
 int lstrlen(const char* s) { log_call("lstrlen"); return s ? (int)strlen(s) : 0; }
-char* lstrcpy(char* dst, const char* src) { log_call("lstrcpy"); if (dst && src) strcpy(dst, src); return dst; }
-char* lstrcat(char* dst, const char* src) { log_call("lstrcat"); if (dst && src) strcat(dst, src); return dst; }
+/* Session 47 (static analysis item 3): lstrcpy/lstrcat/wvsprintf
+ * keep their faithful Win16 signatures (no size parameter, and
+ * no live callers in the port -- only tests), but the copies are
+ * bounded at the Win16 segment limit: a near-pointer buffer in
+ * the original could not exceed 64 KiB, so at most 65535 chars
+ * plus NUL are ever written, truncating rather than overflowing
+ * past that.  Callers must still size dst for the result (see
+ * win16_shim.h); the bound only caps the worst case. */
+#define SHIM_STR_MAX 65535u
+char* lstrcpy(char* dst, const char* src) {
+    log_call("lstrcpy");
+    if (dst && src) {
+        size_t n = strlen(src);
+        if (n > SHIM_STR_MAX) n = SHIM_STR_MAX;
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+    }
+    return dst;
+}
+char* lstrcat(char* dst, const char* src) {
+    log_call("lstrcat");
+    if (dst && src) {
+        size_t have = 0;
+        while (have < SHIM_STR_MAX && dst[have]) ++have;
+        size_t room = SHIM_STR_MAX - have;
+        size_t n = strlen(src);
+        if (n > room) n = room;
+        memcpy(dst + have, src, n);
+        dst[have + n] = '\0';
+    }
+    return dst;
+}
 int Win16_GetProfileInt(const char* app, const char* key, int def) {
     log_call("GetProfileInt");
     ProfileEntry* e = find_profile(app, key);
@@ -2614,8 +2650,7 @@ Win16_Bool Win16_WriteProfileString(const char *app, const char *key,
         sl_string_assign(&entry.value, val);
         SL_VEC_PUSH(state()->profile, entry);
     }
-    profile_save();
-    return true;
+    return profile_save();
 }
 Word Win16_GetVersion(void) { log_call("GetVersion"); return 0x0a03; }
 Word Win16_GetWindowsDirectory(char* buf, Word size) { log_call("GetWindowsDirectory"); return copy_str(buf, size, &state()->windows_dir); }
@@ -3481,7 +3516,12 @@ Win16_Bool Win16_WinHelp(Hwnd w, const char *file, Word cmd, DWord data) {
 int wvsprintf(char* buf, const char* fmt, va_list args) {
     log_call("wvsprintf");
     if (!buf || !fmt) return 0;
-    return vsprintf(buf, fmt, args);
+    /* Bounded at the Win16 segment limit (item 3, above):
+     * vsnprintf truncates at 65535 chars + NUL instead of the
+     * unbounded vsprintf.  Return is the would-be length, as
+     * vsnprintf defines; identical to vsprintf's when the
+     * result fits, which every real Win16 caller ensured. */
+    return vsnprintf(buf, SHIM_STR_MAX + 1u, fmt, args);
 }
 const char* Win16_AnsiPrev(const char* start, const char* cur) {
     log_call("AnsiPrev");
@@ -4382,7 +4422,7 @@ Win16_Bool Win16_RestoreDC(Hdc dc, int level) {
         /* Compare before negating: -INT_MIN is UB. */
         if (level < -(int)d->saved.size) return false;
         int n = -level;
-        dc_state_assign(&d->cur, &d->saved.data[d->saved.size - n]);
+        dc_state_assign(&d->cur, &d->saved.data[d->saved.size - (size_t)n]);
         keep = d->saved.size - (size_t)n;
     } else {
         if (level == 0 || level > (int)d->saved.size) return false;
@@ -5014,7 +5054,7 @@ Hbitmap Win16_CreateBitmap(int w, int h, Word planes, Word bits_pixel,
         for (int yy = 0; yy < h; ++yy)
             for (int xx = 0; xx < w; ++xx) {
                 bool set = (p[yy * stride + xx / 8] >> (7 - xx % 8)) & 1;
-                o->surface->pixels.data[(size_t)yy * w + xx] =
+                o->surface->pixels.data[(size_t)yy * (size_t)w + (size_t)xx] =
                     set ? 0xff000000u : 0xffffffffu;
             }
     } else if (bits && bits_pixel == 32) {
@@ -5751,11 +5791,12 @@ bool shim_icon_from_ne(ShimByteSpan exe, const char *name,
         return false;
     }
     for (y = 0; y < 32; ++y) {
-        const uint8_t *xr = xor_bits + (size_t)(31 - y) * row_bytes;
+        const uint8_t *xr =
+            xor_bits + (size_t)(31 - y) * (size_t)row_bytes;
         const uint8_t *ar = and_bits + (31 - y) * 4;
         for (x = 0; x < 32; ++x) {
             int idx;
-            uint8_t *px = rgba + ((size_t)y * 32 + x) * 4;
+            uint8_t *px = rgba + ((size_t)y * 32 + (size_t)x) * 4;
             if (bpp == 8)
                 idx = xr[x];
             else if (bpp == 4)

@@ -124,11 +124,11 @@ static void test_nodata_panels_visible(void) {
     MemorySink_free(&sink);
 }
 
-/* Mortality: axis outline must not cross the icon grid.
- * Synthetic authored rects overlapping like the disc ones:
- * overlay (grid) 0,0..99,159; axis 60,10..199,149.  The
- * axis left edge x=60 inside the grid must not be drawn
- * over the grid fill; the axis right edge must survive. */
+/* Mortality (session 43 lift): axis objects 0x180a/0x180b are
+ * the All Deaths chart axes, drawn only in chart mode; the
+ * Who's Eating Me grid mode draws no axis outline over the
+ * species grid.  Synthetic rects: grid 0,0..99,159; axes
+ * 60,10..199,149. */
 static void test_mortality_axis_under_grid(void) {
     WindowDef win;
     WindowDef_init(&win);
@@ -166,15 +166,19 @@ static void test_mortality_axis_under_grid(void) {
     const int drawn = draw_census_species_grid_overlay(
         &fb, &win, 0, 0, CensusWindow_Mortality, &data, NULL,
         &stats);
-    CHECK(drawn > 0, "grid drawn (%d)", drawn);
-    /* x=60 is inside grid fill (8) or an icon cell; the axis
-     * outline colour 0 must not form a vertical line there.
-     * Sample rows between icon rows (icons at y=2+18k..+15,
-     * bars at +14..15): y=19 is a gap row. */
-    CHECK(px(&fb, 60, 19) != 0,
-          "axis edge not over grid, got %d", px(&fb, 60, 19));
-    CHECK(px(&fb, 199, 80) == 0, "axis right edge drawn");
-    CHECK(px(&fb, 130, 10) == 0, "axis top edge drawn");
+    CHECK(drawn == 32, "grid drawn (%d)", drawn);
+    CHECK(px(&fb, 199, 80) != 0, "no axis in grid mode");
+    /* Chart mode: front left + bottom axis lines drawn. */
+    data.mortality_chart = true;
+    Framebuffer fb2;
+    Framebuffer_init(&fb2, 220, 180, 7);
+    const int bars = draw_census_species_grid_overlay(
+        &fb2, &win, 0, 0, CensusWindow_Mortality, &data, NULL,
+        &stats);
+    CHECK(bars == 30, "chart bars (%d)", bars);
+    CHECK(px(&fb2, 60, 80) == 0, "front left axis drawn");
+    CHECK(px(&fb2, 130, 149) == 0, "front bottom axis drawn");
+    Framebuffer_free(&fb2);
     Framebuffer_free(&fb);
     WindowDef_free(&win);
 }

@@ -354,6 +354,13 @@ typedef struct {
         struct { int key; bool value; } *data;
         size_t size, cap;
     } selected_overrides;
+    /* Session 41: visibility overrides by object id
+     * (_win_MakeObjVisible/_win_MakeObjInvisible), e.g. the
+     * Gene Pool explanation pictures 0x1602/0x1603. */
+    struct {
+        struct { int key; bool value; } *data;
+        size_t size, cap;
+    } visible_overrides;
     /* Session 29 item 5: bitmap picture overrides by object
      * id (_win_SetObjBitmap); value -1 hides the bitmap
      * (_win_MakeObjInvisible). */
@@ -384,6 +391,12 @@ void DrawOptions_set_gauge_value(DrawOptions *self, int object_id,
                                  int value);
 void DrawOptions_set_selected_override(DrawOptions *self, int object_id,
                                        bool selected);
+void DrawOptions_set_visible_override(DrawOptions *self, int object_id,
+                                      bool visible);
+/* Visible override for object_id: 1 visible, 0 invisible,
+ * -1 = no override (session 44 group-5 redraw). */
+int DrawOptions_visible_override(const DrawOptions *self,
+                                 int object_id);
 void DrawOptions_set_bitmap_override(DrawOptions *self, int object_id,
                                      int picture_id);
 void DrawOptions_set_text_color_override(DrawOptions *self,

@@ -31,6 +31,7 @@ void init_some_common_stuff(SimState *s) {
     s->gCensusPopAnimalsDown = 1;  // @0xbf
     s->gWorldBuildPhase = 0;  // @0xc8
     s->gPopSelectedSpecies = -1;  // @0xd7
+    s->gMortSelectedSpecies = -1;  /* session 43 */
     s->gMapHillOn = -1;  // @0xe0
     s->gMapH20On = -1;  // @0xe9
     s->gMapRockOn = -1;  // @0xf2
@@ -427,7 +428,7 @@ void make_physics_consistent(SimState *s, const PhysicsHooks *hooks) {
     const int32_t add[] = {0x10, 0x50, 0x190, 0x3e8, 0x7d0};
     for (int i = 0; i < 5; ++i)
         s->gSoilBioMassFactors[2 + i] =
-            (int32_t)(((erosion * mult[i]) >> 8) + add[i]);
+            (int32_t)(((erosion * mult[i]) >> 8) + (uint32_t)add[i]);
     const int shifts[] = {4, 4, 5, 6, 7, 6, 5, 4};                   // @0xf73
     for (int i = 0; i < 8; ++i)
         s->gSoilClimateExt[i] = (uint8_t)(erosion >> shifts[i]);

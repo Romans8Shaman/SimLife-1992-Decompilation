@@ -259,4 +259,34 @@ int draw_the_map(const MapLayersView *layers, const MapModes *modes,
                  int width, int height, int stride,
                  uint8_t* dirty_cell_lo);
 
+/* Session 33 readable map style (port addition, Steam-standard
+ * graphical quality; Shaman: "the world map is visual
+ * gibberish").  The classic _GetMapColors rendering is faithful
+ * but piles every default-on layer (hill/water/walls/toxins/
+ * mutagens/bio/food, _InitMapLayerSels) into one saturated
+ * 16-colour checkerboard dither with no legend, so a new player
+ * cannot tell land from life.  The readable style keeps the
+ * same layer toggles and priority information but draws
+ * terrain first (muted land/water/wall bases, palette indices
+ * 32..41 in render.c) with life as inset markers: plants fill
+ * the cell centre, animals are a dark-outlined centre block in
+ * their species colour, food/toxins/mutagens are small dots.
+ * Species colours are the desaturated variants at 48..63.
+ * Presentation only: no simulation state is read differently
+ * or written, and the classic style remains available
+ * (settings map_style=classic, --map-style classic, Ctrl+M). */
+enum {
+    kReadableLand = 32, kReadableLandDry = 33, kReadableHill = 34,
+    kReadableRock = 35, kReadablePeak = 36, kReadableWater = 37,
+    kReadableWaterDeep = 38, kReadableWaterShallow = 39,
+    kReadableWall = 40, kReadableHouse = 41, kReadableFood = 42,
+    kReadableToxin = 43, kReadableMutagen = 44, kReadableBones = 45,
+    kReadableFire = 46, kReadablePlague = 47,
+    kReadableSpeciesBase = 48 /* + classic index 0..15 */
+};
+int draw_the_map_readable(const MapLayersView *layers,
+                          const MapModes *modes, int cols, int rows,
+                          int zoom, uint8_t* pixels, int width,
+                          int height, int stride);
+
 #endif /* SIMLIFE_LIFEMAP_H */

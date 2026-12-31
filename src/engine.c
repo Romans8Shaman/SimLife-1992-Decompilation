@@ -119,10 +119,10 @@ int32_t lookup_sine(int32_t angle) {
     const int32_t kPi = 0xc90fe;      // pi * 2^18
     if (angle < 0) {
         angle = (int32_t)(
-            (uint32_t)(angle) + kTwoPi);
+            (uint32_t)(angle) + (uint32_t)kTwoPi);
     } else if (angle > kTwoPi) {
         angle = (int32_t)(
-            (uint32_t)(angle) - kTwoPi);
+            (uint32_t)(angle) - (uint32_t)kTwoPi);
     }
     // index = (angle * 100) / pi, 32-bit wrap multiply, signed
     // truncating divide (__aFlmul/__aFldiv at 5:0x79eb/0x79f2).

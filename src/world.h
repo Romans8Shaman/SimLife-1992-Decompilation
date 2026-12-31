@@ -432,6 +432,30 @@ bool World_genepool_alleles(World *self, bool is_animal,
                             int16_t index, int dgene_sel,
                             uint32_t counts[6],
                             uint32_t *total, bool present[6]);
+/* Session 41: whole Gene Pool panel data for the original
+ * gGene* selection (recompute helper 10:0x98ac +
+ * _GetSpeciesGenePool 3:0x6002): bins[row] is the 32-bin
+ * continuous-gene histogram for sel[row]
+ * (gCGeneSelAnimal/Plant) summed over the shown species
+ * (all of the kind when all_down, else species_num);
+ * *total is the population total (proto+4 minus proto+8
+ * summed over the same species, skipping species whose two
+ * counters are equal, as the original does); marker[row] is
+ * the single shown species' prototypical gene byte for the
+ * 10:0xc0ac marker line (*marker_valid false in all mode or
+ * with no species); allele_counts/present follow
+ * _DrawAlleleGraph for dgene_sel over the same species set,
+ * with *allele_total the bar denominator (population total,
+ * except animal genes 6/7 use the pred/prey-bin sum).
+ * Outputs are zeroed first; false only on bad arguments. */
+bool World_genepool_panel(World *self, bool is_animal,
+                          bool all_down, int species_num,
+                          const uint8_t sel[9], int dgene_sel,
+                          uint16_t bins[9][32], uint32_t *total,
+                          uint8_t marker[9], bool *marker_valid,
+                          uint32_t allele_counts[6],
+                          uint32_t *allele_total,
+                          bool allele_present[6]);
 /* FNV-1a 64 over a defined field list (world.c) + all layer,
  * species-record and member-record bytes; includes RNG state.
  * grid_checksum covers layers only. */

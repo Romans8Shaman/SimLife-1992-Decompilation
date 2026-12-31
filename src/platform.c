@@ -160,6 +160,7 @@ void PlatformWindowConfig_init(PlatformWindowConfig *self) {
     sl_string_assign(&self->title, "SimLife (native port)");
     self->width = 512;
     self->height = 256;
+    self->fullscreen = false;
 }
 void PlatformWindowConfig_free(PlatformWindowConfig *self) {
     sl_string_free(&self->title);
@@ -172,6 +173,7 @@ void PlatformWindowConfig_assign(PlatformWindowConfig *dst,
     sl_string_assign(&dst->title, sl_string_cstr(&src->title));
     dst->width = src->width;
     dst->height = src->height;
+    dst->fullscreen = src->fullscreen;
 }
 
 bool Platform_create_window(Platform *self,
@@ -218,6 +220,22 @@ bool Platform_set_window_icon(Platform *self,
     if (!self || !rgba || !self->vtable->set_window_icon)
         return false;
     return self->vtable->set_window_icon(self, rgba);
+}
+bool Platform_set_fullscreen(Platform *self, bool fullscreen) {
+    if (!self || !self->vtable->set_fullscreen) return false;
+    return self->vtable->set_fullscreen(self, fullscreen);
+}
+bool Platform_is_fullscreen(Platform *self) {
+    if (!self || !self->vtable->is_fullscreen) return false;
+    return self->vtable->is_fullscreen(self);
+}
+bool Platform_set_window_size(Platform *self, int width,
+                              int height) {
+    if (!self || !self->vtable->set_window_size) return false;
+    if (width < 320 || width > 7680 || height < 240 ||
+        height > 4320)
+        return false;
+    return self->vtable->set_window_size(self, width, height);
 }
 
 /* ------------------------------------------------------------------ */
@@ -291,12 +309,37 @@ static bool headless_set_window_icon(
     impl->icon_checksum_ = h;
     return true;
 }
+static bool headless_set_fullscreen(Platform *self, bool fullscreen) {
+    HeadlessPlatform *impl = (HeadlessPlatform *)self->impl;
+    impl->fullscreen_ = fullscreen;
+    impl->config_.fullscreen = fullscreen;
+    return true;
+}
+static bool headless_is_fullscreen(Platform *self) {
+    return ((HeadlessPlatform *)self->impl)->fullscreen_;
+}
+static bool headless_set_window_size(Platform *self, int width,
+                                     int height) {
+    HeadlessPlatform *impl = (HeadlessPlatform *)self->impl;
+    PlatformEvent event;
+    if (impl->fullscreen_) return false;
+    impl->config_.width = width;
+    impl->config_.height = height;
+    /* Emulate the OS Resize the real backends generate. */
+    PlatformEvent_init(&event);
+    event.type = PlatformEventType_Resize;
+    event.width = width;
+    event.height = height;
+    PlatformEventQueue_push(&impl->queue_, &event);
+    return true;
+}
 static const PlatformVTable kHeadlessVTable = {
     headless_create_window, headless_poll_event, headless_present,
     headless_set_timer,     headless_now_ms,     headless_backend_name,
     headless_destroy,       headless_warp_cursor,
     headless_set_cursor_image, headless_set_system_cursor,
-    headless_set_window_icon};
+    headless_set_window_icon, headless_set_fullscreen,
+    headless_is_fullscreen, headless_set_window_size};
 void HeadlessPlatform_cursor_state(const HeadlessPlatform *self,
                                    int *system, int *hot_x,
                                    int *hot_y, uint64_t *checksum) {
@@ -321,6 +364,14 @@ void HeadlessPlatform_init(HeadlessPlatform *self) {
     self->now_ms_ = 0;
     self->frames_presented_ = 0;
     self->last_checksum_ = 0;
+    self->cursor_x_ = 0;
+    self->cursor_y_ = 0;
+    self->cursor_hot_x_ = 0;
+    self->cursor_hot_y_ = 0;
+    self->cursor_system_ = 0;
+    self->cursor_checksum_ = 0;
+    self->icon_checksum_ = 0;
+    self->fullscreen_ = false;
 }
 void HeadlessPlatform_free(HeadlessPlatform *self) {
     PlatformWindowConfig_free(&self->config_);
@@ -333,7 +384,11 @@ HeadlessPlatform *HeadlessPlatform_from_platform(Platform *platform) {
 bool HeadlessPlatform_create_window(HeadlessPlatform *self,
                                     const PlatformWindowConfig *config) {
     PlatformWindowConfig_assign(&self->config_, config);
+    self->fullscreen_ = config->fullscreen;
     return true;
+}
+bool HeadlessPlatform_is_fullscreen(const HeadlessPlatform *self) {
+    return self && self->fullscreen_;
 }
 bool HeadlessPlatform_poll_event(HeadlessPlatform *self,
                                  PlatformEvent *event) {
@@ -628,6 +683,7 @@ typedef struct {
     int prev_w_, prev_h_, prev_window_w_, prev_window_h_;
     uint32_t lut_[256];
     bool lut_ready_;
+    bool fullscreen_; /* s32: tracked toggle state */
 } SdlPlatform;
 
 static int sdl_modifiers(int mod) {
@@ -868,21 +924,51 @@ static bool sdl_create_window(Platform *platform,
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return false;
 #endif
     self->initialised_ = true;
+    {
+        /* Session 32: default/remembered size may exceed a
+         * small display (2x surface is 1280x996); clamp the
+         * windowed size to the usable display area so the
+         * title bar and dashboard stay reachable.  Fullscreen
+         * ignores the size. */
+        int want_w = config->width, want_h = config->height;
+        SDL_Rect usable;
+        bool have_usable;
 #if SIMLIFE_SDL_MAJOR >= 3
-    /* HIGH_PIXEL_DENSITY: drawable may exceed window size on
-     * HiDPI; mouse/resize stay in window (logical) coords and
-     * RenderTexture stretches to the drawable, so the main loop's
-     * window->framebuffer mapping stays correct (hunt 3). */
-    self->window_ = SDL_CreateWindow(
-        sl_string_cstr(&config->title), config->width, config->height,
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        have_usable = SDL_GetDisplayUsableBounds(
+            SDL_GetPrimaryDisplay(), &usable);
 #else
-    self->window_ = SDL_CreateWindow(
-        sl_string_cstr(&config->title), SDL_WINDOWPOS_CENTERED,
-        SDL_WINDOWPOS_CENTERED, config->width, config->height,
-        SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE |
-            SDL_WINDOW_ALLOW_HIGHDPI);
+        have_usable =
+            SDL_GetDisplayUsableBounds(0, &usable) == 0;
 #endif
+        if (have_usable && usable.w > 0 && usable.h > 0 &&
+            !config->fullscreen) {
+            if (want_w > usable.w) want_w = usable.w;
+            if (want_h > usable.h) want_h = usable.h;
+        }
+        if (want_w < 320) want_w = 320;
+        if (want_h < 240) want_h = 240;
+#if SIMLIFE_SDL_MAJOR >= 3
+        /* HIGH_PIXEL_DENSITY: drawable may exceed window size on
+         * HiDPI; mouse/resize stay in window (logical) coords and
+         * RenderTexture stretches to the drawable, so the main
+         * loop's window->framebuffer mapping stays correct
+         * (hunt 3). */
+        self->window_ = SDL_CreateWindow(
+            sl_string_cstr(&config->title), want_w, want_h,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+                (config->fullscreen ? SDL_WINDOW_FULLSCREEN : 0));
+#else
+        self->window_ = SDL_CreateWindow(
+            sl_string_cstr(&config->title), SDL_WINDOWPOS_CENTERED,
+            SDL_WINDOWPOS_CENTERED, want_w, want_h,
+            SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE |
+                SDL_WINDOW_ALLOW_HIGHDPI |
+                (config->fullscreen
+                     ? SDL_WINDOW_FULLSCREEN_DESKTOP
+                     : 0));
+#endif
+        self->fullscreen_ = config->fullscreen;
+    }
     if (self->window_ == NULL) return false;
     /* Sweep 3: without this SDL never sends text input and
      * rename typing is dead (see sdl_push_text). */
@@ -1102,11 +1188,55 @@ static bool sdl_set_window_icon(Platform *platform,
 #endif
     return true;
 }
+static bool sdl_set_fullscreen(Platform *platform, bool fullscreen) {
+    SdlPlatform *self = (SdlPlatform *)platform->impl;
+    bool ok;
+    if (!self->window_) return false;
+    if (self->fullscreen_ == fullscreen) return true;
+#if SIMLIFE_SDL_MAJOR >= 3
+    ok = SDL_SetWindowFullscreen(self->window_, fullscreen);
+#else
+    ok = SDL_SetWindowFullscreen(
+             self->window_,
+             fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) == 0;
+#endif
+    if (ok) self->fullscreen_ = fullscreen;
+    return ok;
+}
+static bool sdl_is_fullscreen(Platform *platform) {
+    return ((SdlPlatform *)platform->impl)->fullscreen_;
+}
+static bool sdl_set_window_size(Platform *platform, int width,
+                                int height) {
+    SdlPlatform *self = (SdlPlatform *)platform->impl;
+    SDL_Rect usable;
+    bool have_usable;
+    if (!self->window_ || self->fullscreen_) return false;
+    /* Same usable-display clamp as sdl_create_window: a 4x
+     * request on a small display must not push the title bar
+     * or dashboard off-screen.  The Resize event SDL then
+     * sends carries the size actually granted. */
+#if SIMLIFE_SDL_MAJOR >= 3
+    have_usable = SDL_GetDisplayUsableBounds(
+        SDL_GetPrimaryDisplay(), &usable);
+#else
+    have_usable = SDL_GetDisplayUsableBounds(0, &usable) == 0;
+#endif
+    if (have_usable && usable.w > 0 && usable.h > 0) {
+        if (width > usable.w) width = usable.w;
+        if (height > usable.h) height = usable.h;
+    }
+    if (width < 320) width = 320;
+    if (height < 240) height = 240;
+    SDL_SetWindowSize(self->window_, width, height);
+    return true;
+}
 static const PlatformVTable kSdlVTable = {
     sdl_create_window, sdl_poll_event, sdl_present, sdl_set_timer,
     sdl_now_ms,        sdl_backend_name, sdl_destroy, sdl_warp_cursor,
     sdl_set_cursor_image, sdl_set_system_cursor,
-    sdl_set_window_icon};
+    sdl_set_window_icon, sdl_set_fullscreen, sdl_is_fullscreen,
+    sdl_set_window_size};
 
 static Platform *sdl_platform_create(void) {
     SdlPlatform *self = (SdlPlatform *)sl_calloc(1, sizeof *self);
@@ -1151,6 +1281,11 @@ typedef struct {
     int prev_window_w_, prev_window_h_;
     uint32_t lut_[256];
     bool lut_ready_;
+    /* Session 32 borderless fullscreen: saved windowed style
+     * and placement, restored exactly on exit. */
+    bool fullscreen_;
+    LONG saved_style_;
+    WINDOWPLACEMENT saved_placement_;
 } Win32Platform;
 
 static const wchar_t *const kWin32ClassName = L"SimLifePortWindow";
@@ -1456,6 +1591,7 @@ static LRESULT CALLBACK win32_window_proc(HWND hwnd, UINT message,
     return 0;
 }
 
+static bool win32_set_fullscreen(Platform *platform, bool fullscreen);
 static bool win32_create_window(Platform *platform,
                                 const PlatformWindowConfig *config) {
     Win32Platform *self = (Win32Platform *)platform->impl;
@@ -1485,6 +1621,25 @@ static bool win32_create_window(Platform *platform,
     rect.top = 0;
     rect.right = config->width;
     rect.bottom = config->height;
+    /* Session 32: clamp the windowed outer size to the work
+     * area (default 2x surface is 1280x996, taller than a
+     * 768p laptop) so chrome stays reachable. */
+    {
+        RECT work;
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0) &&
+            work.right > work.left && work.bottom > work.top) {
+            RECT outer = rect;
+            AdjustWindowRectEx(&outer, style, FALSE, 0);
+            if (outer.right - outer.left > work.right - work.left)
+                rect.right -= (outer.right - outer.left) -
+                              (work.right - work.left);
+            if (outer.bottom - outer.top > work.bottom - work.top)
+                rect.bottom -= (outer.bottom - outer.top) -
+                               (work.bottom - work.top);
+            if (rect.right < 320) rect.right = 320;
+            if (rect.bottom < 240) rect.bottom = 240;
+        }
+    }
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     title = utf8_to_wide(sl_string_cstr(&config->title), config->title.size);
     self->hwnd_ = CreateWindowExW(
@@ -1495,6 +1650,8 @@ static bool win32_create_window(Platform *platform,
     if (self->hwnd_ == NULL) return false;
     ShowWindow(self->hwnd_, SW_SHOW);
     UpdateWindow(self->hwnd_);
+    if (config->fullscreen)
+        win32_set_fullscreen(platform, true);
     return true;
 }
 
@@ -1675,11 +1832,91 @@ static bool win32_set_window_icon(
     self->icon_ = icon;
     return true;
 }
+/* Borderless fullscreen (session 32): WS_POPUP over the whole
+ * monitor, windowed style + placement saved and restored
+ * exactly.  Present letterbox and mouse mapping follow the
+ * WM_SIZE Resize events this generates.  Alt+Enter/F11 are
+ * intercepted in main.c; Alt+F4 still closes via the system
+ * menu path above. */
+static bool win32_set_fullscreen(Platform *platform, bool fullscreen) {
+    Win32Platform *self = (Win32Platform *)platform->impl;
+    if (!self->hwnd_) return false;
+    if (self->fullscreen_ == fullscreen) return true;
+    if (fullscreen) {
+        MONITORINFO mi;
+        HMONITOR monitor;
+        self->saved_style_ =
+            (LONG)GetWindowLongPtrW(self->hwnd_, GWL_STYLE);
+        memset(&self->saved_placement_, 0,
+               sizeof self->saved_placement_);
+        self->saved_placement_.length =
+            sizeof self->saved_placement_;
+        GetWindowPlacement(self->hwnd_, &self->saved_placement_);
+        monitor = MonitorFromWindow(self->hwnd_,
+                                    MONITOR_DEFAULTTONEAREST);
+        memset(&mi, 0, sizeof mi);
+        mi.cbSize = sizeof mi;
+        if (!GetMonitorInfoW(monitor, &mi)) return false;
+        SetWindowLongPtrW(self->hwnd_, GWL_STYLE,
+                          WS_POPUP | WS_VISIBLE);
+        SetWindowPos(self->hwnd_, HWND_TOP, mi.rcMonitor.left,
+                     mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+    } else {
+        SetWindowLongPtrW(self->hwnd_, GWL_STYLE,
+                          self->saved_style_);
+        SetWindowPlacement(self->hwnd_, &self->saved_placement_);
+        SetWindowPos(self->hwnd_, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+    self->fullscreen_ = fullscreen;
+    return true;
+}
+static bool win32_is_fullscreen(Platform *platform) {
+    return ((Win32Platform *)platform->impl)->fullscreen_;
+}
+static bool win32_set_window_size(Platform *platform, int width,
+                                  int height) {
+    Win32Platform *self = (Win32Platform *)platform->impl;
+    RECT rect, work;
+    DWORD style;
+    if (!self->hwnd_ || self->fullscreen_) return false;
+    style = (DWORD)GetWindowLongPtrW(self->hwnd_, GWL_STYLE);
+    rect.left = 0;
+    rect.top = 0;
+    rect.right = width;
+    rect.bottom = height;
+    /* Same work-area clamp as win32_create_window. */
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0) &&
+        work.right > work.left && work.bottom > work.top) {
+        RECT outer = rect;
+        AdjustWindowRectEx(&outer, style, FALSE, 0);
+        if (outer.right - outer.left > work.right - work.left)
+            rect.right -= (outer.right - outer.left) -
+                          (work.right - work.left);
+        if (outer.bottom - outer.top > work.bottom - work.top)
+            rect.bottom -= (outer.bottom - outer.top) -
+                           (work.bottom - work.top);
+        if (rect.right < 320) rect.right = 320;
+        if (rect.bottom < 240) rect.bottom = 240;
+    }
+    AdjustWindowRectEx(&rect, style, FALSE, 0);
+    return SetWindowPos(self->hwnd_, NULL, 0, 0,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOMOVE | SWP_NOZORDER |
+                            SWP_NOOWNERZORDER) != 0;
+}
 static const PlatformVTable kWin32VTable = {
     win32_create_window, win32_poll_event, win32_present, win32_set_timer,
     win32_now_ms,        win32_backend_name, win32_destroy,
     win32_warp_cursor,  win32_set_cursor_image,
-    win32_set_system_cursor, win32_set_window_icon};
+    win32_set_system_cursor, win32_set_window_icon,
+    win32_set_fullscreen, win32_is_fullscreen,
+    win32_set_window_size};
 
 static Platform *win32_platform_create(void) {
     Win32Platform *self = (Win32Platform *)sl_calloc(1, sizeof *self);
@@ -1730,6 +1967,7 @@ int vk_from_backend_key(PlatformBackend backend, int key) {
         case '*': return '8';
         case '(': return '9';
         case ')': return '0';
+        default: break; /* fall through to the key map below */
     }
     switch (key) {
         case 27: return 0x1b;  /* Escape */

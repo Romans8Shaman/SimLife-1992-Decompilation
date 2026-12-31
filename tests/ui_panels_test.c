@@ -348,7 +348,7 @@ static void test_edit_tiles(void) {
     CHECK(stats.edit_cells == 64);
     CHECK(pixel(&fb, 16 + 2, 16 + 2) == 7);  /* walls marker */
     CHECK(pixel(&fb, 32 + 7, 32 + 7) == 0xf); /* orgot marker */
-    CHECK(pixel(&fb, 48 + 1, 48 + 1) == 1);  /* wet fallback */
+    CHECK(pixel(&fb, 48 + 1, 48 + 1) == 4);  /* wet fallback: blue (s36; was maroon 1) */
     Framebuffer fb2;
     Framebuffer_init(&fb2, 128, 128, 8);
     draw_edit_tiles(&fb2, RectI_make(0, 0, 127, 127), 0, 0, &layers,

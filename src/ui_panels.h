@@ -108,6 +108,11 @@ static inline void PanelTileHook_init(PanelTileHook *self) {
 void panel_fill_rect(Framebuffer *fb, RectI r, uint8_t color);
 void panel_outline_rect(Framebuffer *fb, RectI r, uint8_t color,
                         int thickness);
+/* Edit-viewport rectangle on the Map of World: red (palette
+ * index 9 in the Windows _rgb table), per the oracle shot.
+ * Index 12 is bright blue and was a port defect (Shaman's
+ * 2026-12-27 screenshot). */
+void draw_edit_viewport_rect(Framebuffer *fb, RectI r);
 void panel_draw_line(Framebuffer *fb, int x0, int y0, int x1, int y1,
                      uint8_t color);
 /* Draw one 16x16 tile through the hook, or the placeholder. */
@@ -416,6 +421,34 @@ int draw_edit_tiles(Framebuffer *fb, RectI rect, int view_cell_x,
                     int view_cell_y, const EditLayers *layers,
                     const EditCellColorHook *color_hook,
                     PanelStats *stats);
+
+/* Largest type-1 (custom area) object rect of an edit window,
+ * in surface coords (origin applied); false when none.  Shared
+ * by draw_edit_window and the session-37 chrome in main.c so
+ * the title/legend strips align with the tiles actually drawn. */
+bool edit_window_tile_rect(const WindowDef *window, int origin_x,
+                           int origin_y, RectI *out);
+
+/* Session 37 edit-window legend (port/reconstructed chrome:
+ * the original title text and tile art in situ were never
+ * oracle-seen, and the solid-colour tile fallback explained
+ * none of its colours).  Swatch colours are the fallback tile
+ * colours draw_edit_tiles uses: dry land 2 (altitude ramp
+ * base), wet 4, orgot centre 15, artifact outline (food 5
+ * shown; outline colour varies by artifact type). */
+typedef enum {
+    EditLegend_Fill,    /* solid swatch in `color` */
+    EditLegend_Living,  /* land swatch, white centre dot */
+    EditLegend_Outline  /* land swatch, outline in `color` */
+} EditLegendKind;
+typedef struct {
+    const char *label;
+    uint8_t color;
+    EditLegendKind kind;
+} EditLegendItem;
+const char *edit_window_title(void);
+int edit_legend_count(void);
+const EditLegendItem *edit_legend_item(int i);
 
 /* Edit-window composite: base objects plus edit tiles in the
  * largest type-1 (custom area) object, when one exists. */

@@ -168,7 +168,7 @@ void clear_species_yearly_stats(const DailyProtoArray *zoo,
             put_proto_word(proto, 0x146, slot);
             for (int j = 0; j < 6; ++j) {
                 const size_t off =
-                    0x4e + ((size_t)(slot) * 6 + j) * 4;
+                    0x4e + ((size_t)(slot) * 6 + (size_t)j) * 4;
                 memset(proto + off, 0, 4);
             }
         }
@@ -1033,7 +1033,7 @@ void do_fire(DailyWorldIO *io) {
         p |= ((lo >> 4) & 1u) << 8;
         p |= ((lo >> 8) & 1u) << 4;
         const int32_t cell =
-            (int32_t)(p | (i & ~0xffff));
+            (int32_t)(p | (uint32_t)(i & ~0xffff));
         if (cell < io->num_cells && (io->pres[cell] & 7) == 6)
             do_fire_cell(io, cell);
     }
@@ -2683,7 +2683,8 @@ void get_species_stats_day(DailyWorldIO *io, uint8_t *proto,
     }
     uint32_t death_sum = 0;
     for (int i = 0; i < 6; ++i)
-        death_sum += (uint32_t)proto_dword(proto, block + i * 4);
+        death_sum +=
+            (uint32_t)proto_dword(proto, block + (size_t)(i * 4));
     uint32_t divisor = (uint32_t)proto_dword(proto, block + 0x10);
     if (divisor > 1 && death_sum / divisor < 4 &&
         !history_message_present(io->bio, 0x1f, present_species,

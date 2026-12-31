@@ -116,12 +116,34 @@ static UiObject *input_find_object_preferred(GameInputHandler *self,
         UiObject *obj = GameInputHandler_find_object(
             self, px, py, &self->active_kind);
         if (obj) { *x = px; *y = py; return obj; }
+        /* Session 48: a press on the active panel's own
+         * background (inside its frame object rect, hitting
+         * no selectable object) must not fall through to the
+         * Edit/Map window behind it -- live-driving Populate
+         * showed blank-area clicks applying the map tool
+         * through the dialog.  Ribbon kinds stay reachable
+         * (they sit above the panels).  The frame object is
+         * registered invisible (not selectable), so test its
+         * rect directly. */
+        bool inside_panel = false;
+        for (size_t i = 0; i < self->objects.size; ++i) {
+            const UiObject *o = &self->objects.data[i];
+            if (o->kind == self->active_kind &&
+                (o->id & 0xff) == 0 && px >= o->rect.left &&
+                px < o->rect.right && py >= o->rect.top &&
+                py < o->rect.bottom)
+                inside_panel = true;
+        }
         for (size_t i = self->objects.size; i > 0; --i) {
             UiObject *o = &self->objects.data[i - 1];
             if (o->kind != UiWindowKind_Edit &&
                 o->kind != UiWindowKind_Map &&
                 o->kind != UiWindowKind_MapRibbon &&
                 o->kind != UiWindowKind_EditRibbon)
+                continue;
+            if (inside_panel &&
+                (o->kind == UiWindowKind_Edit ||
+                 o->kind == UiWindowKind_Map))
                 continue;
             if (UiObject_contains(o, *x, *y)) return o;
         }

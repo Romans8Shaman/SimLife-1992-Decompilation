@@ -1318,7 +1318,8 @@ static void parse_init(WinHelpDocument *doc) {
     sl_string_init(&text);
     sl_string_assign_n(&text, (const char *)data.data, data.size);
     char section[32] = "";
-    char *cursor = (char *)sl_string_cstr(&text);
+    /* Owned text, mutated in place below (line splitting). */
+    char *cursor = text.data;
     while (cursor && *cursor) {
         char *line = cursor;
         char *nl = strchr(line, '\n');
@@ -1356,10 +1357,10 @@ static void parse_init(WinHelpDocument *doc) {
             }
         } else if (strcmp(section, "Toc") == 0 &&
                    strcmp(line, "StartAtLevel") == 0) {
-            doc->toc_start_level = atoi(value);
+            doc->toc_start_level = sl_atoi_clamped(value);
         } else if (strcmp(section, "Index") == 0 &&
                    strcmp(line, "Show") == 0) {
-            doc->index_show = atoi(value);
+            doc->index_show = sl_atoi_clamped(value);
         } else if (strcmp(section, "Print Topics") == 0 &&
                    strcmp(line, "List") == 0) {
             const char *p = value;
@@ -1647,7 +1648,6 @@ static bool parse_command_stream(RecordParse *rp) {
                     sl_string_assign_n(
                         &h->window_name,
                         (const char *)rp->data1.data + q, e - q);
-                    q = e + 1;
                 }
             } else if (type != 0) {
                 return false;
@@ -2938,11 +2938,11 @@ static bool dib_bitmap_decode(SlConstByteSpan dib,
         result.palette[i][1] = e[1];
         result.palette[i][2] = e[0];
     }
-    sl_bytes_resize(&result.pixels, (size_t)width * height);
+    sl_bytes_resize(&result.pixels, (size_t)width * (size_t)height);
     bool ok = true;
     if (compression == 0) {
         const size_t stride =
-            (((size_t)width * bit_count + 31) / 32) * 4;
+            (((size_t)width * (size_t)bit_count + 31) / 32) * 4;
         if (data_off + stride * (size_t)height > dib.size)
             ok = false;
         else {
@@ -2958,7 +2958,7 @@ static bool dib_bitmap_decode(SlConstByteSpan dib,
                         const uint8_t byte = row[x / 2];
                         v = (x & 1) ? (byte & 0x0f) : (byte >> 4);
                     }
-                    result.pixels.data[(size_t)y * width + x] = v;
+                    result.pixels.data[(size_t)y * (size_t)width + (size_t)x] = v;
                 }
             }
         }
@@ -2978,7 +2978,7 @@ static bool dib_bitmap_decode(SlConstByteSpan dib,
             if (count > 0) {
                 if (y < 0 || x + count > width) { ok = false; break; }
                 for (int k = 0; k < count; ++k)
-                    result.pixels.data[(size_t)y * width + x++] =
+                    result.pixels.data[(size_t)y * (size_t)width + (size_t)(x++)] =
                         value;
             } else if (value == 0) {
                 x = 0;
@@ -2998,8 +2998,8 @@ static bool dib_bitmap_decode(SlConstByteSpan dib,
                     break;
                 }
                 for (int k = 0; k < value; ++k)
-                    result.pixels.data[(size_t)y * width + x++] =
-                        dib.data[i + k];
+                    result.pixels.data[(size_t)y * (size_t)width + (size_t)(x++)] =
+                        dib.data[i + (size_t)k];
                 i += value + (value & 1);
             }
         }
@@ -3113,7 +3113,7 @@ bool winhelp_bitmap_decode(SlConstByteSpan mrb, WinHelpBitmap *out) {
         result.palette[i][1] = e[1];
         result.palette[i][2] = e[0];
     }
-    sl_bytes_resize(&result.pixels, (size_t)width * height);
+    sl_bytes_resize(&result.pixels, (size_t)width * (size_t)height);
     for (int y = 0; y < height; ++y) {
         /* Stored bottom-up. */
         const uint8_t *row =
@@ -3126,7 +3126,7 @@ bool winhelp_bitmap_decode(SlConstByteSpan mrb, WinHelpBitmap *out) {
                 const uint8_t byte = row[x / 2];
                 v = (x & 1) ? (byte & 0x0f) : (byte >> 4);
             }
-            result.pixels.data[(size_t)y * width + x] = v;
+            result.pixels.data[(size_t)y * (size_t)width + (size_t)x] = v;
         }
     }
     sl_bytes_free(&packed);

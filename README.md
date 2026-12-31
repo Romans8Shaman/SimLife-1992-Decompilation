@@ -39,6 +39,24 @@ is missing instead of opening invisibly.
 Music timbre: `--music-timbre gm` (default, wavetable-style) |
 `fm` (OPL-style Sound Blaster/AdLib) | `all` (legacy doubled).
 
+## Settings and map style
+
+Press **F9** in game for Settings: fullscreen, window scale
+(Auto/1x-4x), master volume, map style, and music timbre.
+**F11** or **Alt+Enter** toggles borderless fullscreen;
+**Ctrl+Plus/Minus** adjusts volume. Choices persist in a
+per-user `settings.ini` (window size, scale, volume, timbre,
+map style, game speed); `--settings PATH` / `--no-settings`,
+`--fullscreen` / `--windowed`, `--scale 1-4`, and
+`--volume 0-100` override it.
+
+The world map defaults to a readable style — terrain first in
+muted colours, plants and animals as markers over it, with a
+legend under the map. The classic original rendering is one
+toggle away: **Ctrl+M**, `--map-style classic`, or
+`map_style=classic` in settings. Without game data, a welcome
+panel explains what to supply instead of a dead-end screen.
+
 ## Windows versions
 
 Every known Windows release of SimLife, and how each runs:

@@ -686,6 +686,10 @@ static inline bool MainLoop_menu_engaged(const MainLoop *self) {
     return MenuUi_active(&self->menu_ui);
 }
 void MainLoop_close_menu(MainLoop *self);
+/* Session 36 headless hook: open dropdown `menu` (item >= 0
+ * highlights it / opens its flyout) through the same MenuUi
+ * state the interactive paths reach.  False: no bar / bad index. */
+bool MainLoop_open_menu_dropdown(MainLoop *self, int menu, int item);
 bool MainLoop_draw_menu(MainLoop *self, Framebuffer *fb,
                         DrawContext *ctx);
 /* Register the shim accelerator table loaded from the user's
@@ -938,6 +942,28 @@ bool MainLoop_on_panel_drag(MainLoop *self, int x, int y,
  * feeds census_popup_species_hover / menu hit while a popup
  * is open; true when a popup consumed the move. */
 bool MainLoop_on_mouse_move(MainLoop *self, int x, int y);
+/* Session 45: complete an open Physics/Genome/Climate value
+ * popup from a press in surface coords wherever it lands
+ * (pick applies, elsewhere cancels, press consumed); false
+ * when no value popup is open.  The caller must route every
+ * left press here before generic hit-testing, because popup
+ * items are not registered objects. */
+bool MainLoop_on_value_popup_click(MainLoop *self, int x, int y);
+/* Session 48: current selection (1-based popup item) and type-6
+ * popup resource for a discrete-field arrow object, so the
+ * caller can feed the field's display text from the same
+ * original popup labels the picker shows.  Returns the sel
+ * (>= 1), or -1 when the object is not a value-popup arrow.
+ * resource_out may be NULL. */
+int MainLoop_value_popup_sel(MainLoop *self, MainPanel panel,
+                             int object_id, int *resource_out);
+/* SpeciesLab icon-select library tile id for a popup choice
+ * (session 23 item 5 sources): animal (choice+0xc0)*2,
+ * plant (choice+0xe0)*4. */
+static inline int MainLoop_library_icon_tile(bool plant_mode,
+                                             int choice) {
+    return plant_mode ? (choice + 0xe0) * 4 : (choice + 0xc0) * 2;
+}
 
 /* --- SpeciesLab editing producer (session 15) ------------------- */
 /* Install borrowed tile/proto/RNG hooks (copied; NULL clears).

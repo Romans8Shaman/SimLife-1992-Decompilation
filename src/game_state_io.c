@@ -551,6 +551,7 @@ void apply_bio_game_state(const BioGameState *in, SimState *s) {
     s->gRovingFoodSources = in->gRovingFoodSources;
     s->gMarchingMutantNum = in->gMarchingMutantNum;
     s->gGeneSpeciesNum = in->gGeneSpeciesNum;
+    s->gMortSelectedSpecies = in->gMortSelectedSpecies;
     s->gPopSelectedSpecies = in->gPopSelectedSpecies;
     s->gWebSpecies = in->gWebSpecies;
     s->gHistEventNextToWrite = in->gHistEventNextToWrite;
@@ -712,6 +713,7 @@ void update_bio_game_state(BioGameState *io, const SimState *s) {
     io->gRovingFoodSources = s->gRovingFoodSources;
     io->gMarchingMutantNum = s->gMarchingMutantNum;
     io->gGeneSpeciesNum = s->gGeneSpeciesNum;
+    io->gMortSelectedSpecies = s->gMortSelectedSpecies;
     io->gPopSelectedSpecies = s->gPopSelectedSpecies;
     io->gWebSpecies = s->gWebSpecies;
     io->gHistEventNextToWrite = (uint8_t)s->gHistEventNextToWrite;

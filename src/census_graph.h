@@ -544,52 +544,206 @@ int census_foodweb_apply_diet_selected(DrawContext *ctx,
  * bar fill geometry is
  * session 9's draw_allele_bars [V tail]. */
 int census_genepool_allele_object(int bar); /* 0..5, else -1 */
+
+/* Session 40: Gene Pool text sources, lifted from disassembly
+ * (loader_view, user's SIMLIFEW.EXE; static evidence only, no
+ * oracle claim).  _DrawAllGeneStrings 10:0xaa54 feeds each
+ * continuous-gene row label object (gene 0: 0x160e, genes
+ * 1..8: 0x1611..0x1618) through helper 10:0xa800 with the
+ * gCGeneSelAnimal/Plant[gene] byte; the helper switches on
+ * that byte (animal 1..23, plant 1..9; out of range draws the
+ * object with no format string) and _win_SetObjFormatStr's a
+ * WINGALF type-4 string: table 1013 (loaded by
+ * _OpenCensusGenePool into ds:0x1ee4), 1011 _gAnGeneStringPtrs,
+ * or 1008 _gMiscStringPtrs.  _DrawAlleleStrings 10:0xabe6
+ * switches on gDgeneSelAnimal (1..9) / gDgeneSelPlant (1..6)
+ * and sets objects 0x162a (discrete-gene header) and
+ * 0x162d..0x1632 (allele labels) from tables 1003/1008/1009/
+ * 1011/1013/1015/1018 (_gVarStringPtrs, seg14:0xdcae) or
+ * DGROUP literal strings at ds:0x1ee8..0x1f19, of which only
+ * 0x1ef4/0x1ef6/0x1ef8/0x1efa are non-empty ("1"/"2"/"4"/"8",
+ * the numeric-gene allele labels); the rest are empty.
+ * ptr is the original _db_LoadStrings ptr index (far-pointer
+ * table byte offset / 4).  table == 0 means literal text. */
+typedef struct {
+    int table;          /* WINGALF type-4 table id, 0 = literal */
+    int ptr;            /* original ptr index when table != 0 */
+    const char *literal; /* when table == 0 ("" or a digit) */
+} CensusGeneString;
+/* Continuous-gene row label for a gCGeneSel byte.  False when
+ * sel is outside the original switch (object drawn blank). */
+bool census_genepool_continuous_string(bool animal, int sel,
+                                       CensusGeneString *out);
+/* Discrete-gene header + allele labels for a gDgeneSel byte:
+ * out[0] = object 0x162a, out[1..6] = objects 0x162d..0x1632.
+ * False when sel is outside the original switch. */
+bool census_genepool_allele_strings(bool animal, int sel,
+                                    CensusGeneString out[7]);
+/* Session 41: continuous-gene slice graphs, helper 10:0x9ab4
+ * + marker tail 10:0xc0ac, lifted from disassembly (static
+ * evidence only, no oracle claim).  Each row object
+ * 0x1633..0x163b shows _gGenePoolCBins[row] (seg14:0xd91c,
+ * 9 rows x 32 u16 bins, filled by _GetSpeciesGenePool
+ * 3:0x6002 per gCGeneSelAnimal/Plant[row]) against the
+ * population total ds:0x713a (sum over the shown species of
+ * proto+4 minus proto+8, recompute helper 10:0x98ac; the
+ * same total feeds title object 0x1604 in
+ * _UpdateCensusGenePool 10:0xb7b6).  Data is drawn only when
+ * total != 0 and (a species proto is shown or gGeneAllDown).
+ * gColorButtonUp == 0 ("Use Colors? Yes", button selected):
+ * each bin is a full-height 4px slice of the inset rect,
+ * coloured by census_genepool_slice_color.  gColorButtonUp
+ * != 0: colour-7 outlines + colour-8 columns, then a black
+ * 3px bar of height bin*rect_height/total (min 1 when the
+ * bin is non-zero).  The tail then draws a colour-0xd
+ * vertical marker at the shown species' prototypical gene
+ * value (single-species mode only): x = rect.left +
+ * ((value>>1)&0xfc) + 2, y = rect.top..rect.bottom-1.
+ * Explanation pictures: _OpenCensusGenePool 10:0xb5ca makes
+ * 0x1602 visible / 0x1603 invisible in colour mode and the
+ * reverse in monochrome mode. */
+typedef struct {
+    uint16_t bins[9][32]; /* _gGenePoolCBins rows */
+    uint32_t total;       /* ds:0x713a population total */
+    bool color;           /* gColorButtonUp == 0 */
+    bool data_valid;      /* total != 0 && species-or-all gate */
+    bool marker_valid;    /* single species shown */
+    uint8_t marker_value[9]; /* prototypical gene byte/row */
+} CensusGenePoolSlices;
+void CensusGenePoolSlices_init(CensusGenePoolSlices *self);
+/* Colour-mode slice colour: index = bin*32/total capped at
+ * 31, through the helper's 32-entry local table at
+ * [bp-0x3c].  Caller guarantees total != 0. */
+uint8_t census_genepool_slice_color(uint32_t bin, uint32_t total);
+/* Monochrome bar height: bin*height/total, raised to 1 when
+ * bin != 0 but the quotient is 0.  Caller guarantees
+ * total != 0. */
+int census_genepool_bar_height(uint32_t bin, uint32_t total,
+                               int height);
+/* Draw the nine slice rows (objects 0x1633..0x163b) plus
+ * markers.  Returns rows drawn. */
+int draw_census_genepool_slices(Framebuffer *fb,
+                                const WindowDef *window,
+                                int origin_x, int origin_y,
+                                const CensusGenePoolSlices *slices,
+                                PanelStats *stats);
 int draw_census_genepool_overlay(Framebuffer *fb, const WindowDef *window,
                                  int origin_x, int origin_y, int tile_id,
                                  const uint32_t allele_counts[6],
                                  uint32_t allele_total,
                                  const bool allele_present[6],
+                                 const CensusGenePoolSlices *slices,
                                  const PanelTileHook *tile_hook,
                                  PanelStats *stats);
 
 /* ---- Attractor (win 23) --------------------------------------------
- * _win_DrawCensusAttractorWindow 10:0xc6f4 [V]: X species tile
- * 0x1709, Y species tile 0x170a, graph object 0x1703 with the
- * same outline + fifths grid as the census graph, then scatter
- * helper 10:0xcd56 (not lifted).  Points are caller-supplied
- * normalised coordinates [H]: x/y in [0,1] mapped into the
- * object inset, colour per point (0 = default 1). */
+ * Session 42 lift (loader_view disassembly, static only):
+ * _OpenCensusAttractor 10:0xc85a stores x-is-plant / X species /
+ * Y species (ds:0x72e2/e4/e6); _UpdateCensusAttractor 10:0xc962
+ * resolves X from _gLeaf (plant) or _gZoo and Y always from
+ * _gZoo into _gAttractSpeciesX/Y, then fill helper 10:0xc590,
+ * scale helper 10:0xc3e8 and _win_DrawCensusAttractorWindow
+ * 10:0xc6f4 (X tile 0x1709, Y tile 0x170a, graph object 0x1703
+ * outline + fifths grid, polyline helper 10:0xcd56).
+ * Fill: 50 population-ring words per species, oldest first --
+ * daily ring proto+0x2b4 with counter byte proto+0x3e1 when
+ * _gAttractDaysDown != 0, yearly proto+0x188 / +0x3e0 otherwise;
+ * each step pre-increments the counter, wrapping 50 -> 0 [V].
+ * Either proto absent: both arrays stay zero [V].
+ * Scale: axis label = 0 when max == 0, max+1 when max < 15,
+ * else max*11/10 (floor) [V 10:0xc3e8]; labels feed objects
+ * 0x170d (X) / 0x170e (Y).  Pixel offset = value * extent /
+ * label, extent = rect width-2 (X) / height-2 (Y), via the
+ * original scale = extent*512/label then value*scale>>9 [V];
+ * the port evaluates that exact integer form.  Points plot at
+ * (rect.left+1+px, rect.bottom-1-py), joined by lines; colour
+ * changes at points 0,5,...,45 to 3,7,0,2,10,11,9,1,13,5 [V
+ * jump table 10:0xce22], matching the authored older->newer
+ * legend.  The open-time draw plots 49 points (ds:0x72e0 == 0)
+ * and update draws 50; the port's per-frame sync is the update
+ * path, so it always plots 50 (documented deviation). */
+#define CENSUS_ATTRACTOR_POINTS 50
 typedef struct {
-    float x, y;      /* 0..1, clamped */
-    uint8_t color;
-} CensusAttractorPoint;
+    uint32_t x[CENSUS_ATTRACTOR_POINTS]; /* X ring values */
+    uint32_t y[CENSUS_ATTRACTOR_POINTS]; /* Y ring values */
+    uint32_t x_label;                    /* object 0x170d */
+    uint32_t y_label;                    /* object 0x170e */
+    bool valid; /* both protos present */
+} CensusAttractorData;
+void CensusAttractorData_init(CensusAttractorData *self);
+/* Axis label for a ring maximum [V 10:0xc3e8]. */
+uint32_t census_attractor_axis_label(uint32_t max_value);
+/* Colour set at point index (multiple of 5, 0..45); -1 else. */
+int census_attractor_point_color(int index);
 int draw_census_attractor_overlay(Framebuffer *fb, const WindowDef *window,
                                   int origin_x, int origin_y,
                                   int tile_id_x, int tile_id_y,
-                                  const CensusAttractorPoint *points,
-                                  size_t point_count,
+                                  const CensusAttractorData *data,
                                   const PanelTileHook *tile_hook,
                                   PanelStats *stats);
 
 /* ---- Mortality (24) / Population (25) ------------------------------
- * Species-grid windows: main object 0x180c (mortality helpers
- * 10:0x5f74/0x61e4) / 0x1906 (population helper 10:0x6ba4) [V],
- * 32 species cells at 18px pitch with tiles (_DrawOneTile) and
- * proportion bars (inset rect, mul/div scaling) [V in outline;
- * exact cell layout H].  Mortality also has axis objects
- * 0x180a/0x180b [V].  Data: per-species value/total pairs;
- * selected species outlined colour 0xd [H]. */
+ * Lifted session 43 (disassembly, static only).  Both grids are
+ * 8 cols x 4 rows of species tiles with a vertical proportion
+ * bar above each tile (bar rect x-1..x+17, y-33..y, outline
+ * colour 0, grey inset fill, bar fill inset by 1):
+ *  - Population helper 10:0x6ba4 (object 0x1906): col pitch
+ *    (right-left)/9, tile x = left+(col+1)*pitch-8; row pitch
+ *    ((bottom-top)>>2)-2, tile y = bottom+(row-3)*pitch-24.
+ *    Value = (proto+4)-(proto+8) for BOTH kinds, total = sum
+ *    over present species; bar height value*33/total, min 3
+ *    for a non-zero value, colour 4.  Absent species: empty
+ *    tile 5/6 painted over with colour 8.  Selected species
+ *    (gPopSelectedSpecies) gets a double colour-0xd tile
+ *    outline, others a single colour-0 outline.
+ *  - Mortality "Who's Eating Me?" helper 10:0x5f74 (object
+ *    0x180c, gMortAllDeathsUp != 0): tile x = left+21+col*29,
+ *    same row pitch/y form; animal tiles only, absent = empty
+ *    tile 5 left visible.  Value[k] = sum over the shown
+ *    species (all of a kind, or the selected one) of
+ *    proto+0xc6[k] u32; denominator = sum of value[k] over
+ *    present animal species; bar colour 0xb, height
+ *    value*33/total with 1..2 raised to 3 and 0 = no bar.
+ *    The selected single animal's own bar is skipped.
+ *  - Mortality "All Deaths" helper 10:0x61e4 (the default,
+ *    gMortAllDeathsUp == 0): cause chart over axis objects
+ *    0x180a (front) / 0x180b (back, offset depth).  Data is
+ *    5 rotating yearly groups x 6 causes: group g sums the
+ *    shown species' proto+0x4e rows starting at row
+ *    (proto+0x146 word + 1) mod 5 (word > 4 -> row 0 first),
+ *    wrapping.  Each cause is a horizontal bar of length
+ *    value*front_width/group_total (min 3 even for zero),
+ *    14px tall, cause pitch (front height)/6, group depth
+ *    offset (4-g)*((back.right-front.right)>>2), group
+ *    colours 0/7/7/15/1.  Latest-group counts feed format
+ *    objects 0x181b..0x1820 (cause 5..0); group-5 label
+ *    objects are visible only in this mode
+ *    (_OpenCensusMortality 10:0x56f6).
+ * Recompute producer _win_DrawCensusMortalityWindow+0x3a
+ * (10:0x535a) also resets gMortSelectedSpecies to -1 when the
+ * selected single species' proto is absent. */
 typedef struct {
     uint32_t value[32];
     uint32_t total[32];
     bool present[32];
     bool animal_mode;
-    int selected_species; /* -1 none */
+    int selected_species; /* -1 none; mortality: skip-bar slot */
+    bool mortality_chart; /* All Deaths cause chart vs grid */
+    uint32_t cause[5][6]; /* [group][cause], group 4 = latest */
 } CensusSpeciesGridData;
 void CensusSpeciesGridData_init(CensusSpeciesGridData *self);
 /* Bar width proportion: value*width/total, 0 when total==0,
  * clamped to width [V form: __aFlmul/__aFuldiv in helpers]. */
 int census_proportion_width(uint32_t value, uint32_t total, int width);
+/* Grid bar height value*33/total (0 when total==0); population
+ * raises any non-zero value to at least 3, mortality only
+ * raises 1..2 (0 stays 0 = no bar) [V helpers above]. */
+int census_species_bar_height(uint32_t value, uint32_t total,
+                              bool mortality);
+/* All Deaths bar length value*width/group_total, min 3 even
+ * for a zero value/total [V 10:0x61e4]. */
+int census_mortality_cause_length(uint32_t value, uint32_t group_total,
+                                  int width);
 int draw_census_species_grid_overlay(Framebuffer *fb,
                                      const WindowDef *window,
                                      int origin_x, int origin_y,
@@ -722,12 +876,39 @@ bool census_live_foodweb(const CensusLiveInput *input, int species,
  * show-one producer's stale kind/value quirk reads it. */
 bool census_live_foodweb_other(const CensusLiveInput *input,
                                CensusFoodWebOtherRanking *out);
-/* Population grid data: per-species live population proto+4
- * (plants: pop minus seed count proto+8, as the snapshot word
- * [V daily stats]), total = sum over present species. */
+/* Population grid data: per-species (proto+4)-(proto+8) for
+ * both kinds [V 10:0x6ba4], total = sum over present species. */
 bool census_live_population_grid(const CensusLiveInput *input, bool animal,
                                  int selected_species,
                                  CensusSpeciesGridData *out);
+/* Population label object 0x1904 value (_win_DrawCensus-
+ * PopulationWindow+0x10, 10:0x6594): the selected species'
+ * (proto+4)-(proto+8), or the kind total when none is selected
+ * or its proto is absent (the original also resets
+ * gPopSelectedSpecies then; this helper is pure). */
+uint32_t census_live_population_label(const CensusLiveInput *input,
+                                      bool animal, int selected_species);
+/* Mortality data from gMort* state (recompute 10:0x535a):
+ * cause groups + eater values over the shown species (all of
+ * gMortAnimalDown's kind when gMortAllDown, else
+ * gMortSelectedSpecies), present = animal species present,
+ * mortality_chart = gMortAllDeathsUp == 0.  Resets
+ * gMortSelectedSpecies to -1 when the selected proto is
+ * absent, as the original.  False only for bad arguments. */
+bool census_live_mortality(const CensusLiveInput *input,
+                           CensusSpeciesGridData *out);
+/* Attractor data + tiles from live protos (session 42, above).
+ * x_plant selects _gLeaf vs _gZoo for X; Y is always animal.
+ * Tile ids follow _win_DrawCensusAttractorWindow: X proto
+ * present -> animal tile when proto+0x28/0x2a nonzero else
+ * plant tile (species byte proto+0x3e8), absent -> empty 6
+ * (plant) / 5 (animal); Y present -> animal tile, absent -> 5.
+ * False only for bad arguments; absent species yield zeroed
+ * data with valid == false, as the original. */
+bool census_live_attractor(const CensusLiveInput *input, bool x_plant,
+                           int x_species, int y_species,
+                           CensusAttractorData *out, int *tile_x,
+                           int *tile_y);
 
 /* ---- _Proc* interaction bodies (session 11) ------------------------
  * Event = the original proc argument block reduced to what the
@@ -839,6 +1020,11 @@ typedef struct {
                         after the pre-clamp (original calls
                         CheckMenuItem(0xf8ff), a no-op) [V] */
     int choice;      /* picked index, 0 = cancel/none */
+    int hover_choice; /* menu item under the cursor, 0 = none;
+                         highlight only -- session 44: hover
+                         must not overwrite sel, or releasing
+                         outside after hovering outside stored
+                         sel 0 verbatim into the gene byte */
     int current_menu_index; /* census menu entry value */
     /* Anchor: clicked object rect / point the popup hangs from
      * (gene-row helper anchors at its anchor object [V]). */
@@ -1214,10 +1400,14 @@ typedef struct {
     uint32_t allele_counts[6];
     uint32_t allele_total;
     bool allele_present[6];
+    /* Session 41: continuous-gene slice rows; drawn only when
+     * genepool_slices_valid (caller filled from live state). */
+    CensusGenePoolSlices genepool_slices;
+    bool genepool_slices_valid;
     int attractor_tile_x, attractor_tile_y;
-    const CensusAttractorPoint *attractor_points;
-    size_t attractor_point_count;
-    CensusSpeciesGridData species_grid;
+    CensusAttractorData attractor;
+    CensusSpeciesGridData species_grid;   /* population */
+    CensusSpeciesGridData mortality_grid; /* mortality */
     CensusEvaluationData evaluation;
     const uint32_t *diversity_counts;
     size_t diversity_count_count;

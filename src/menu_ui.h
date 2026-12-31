@@ -101,6 +101,15 @@ bool MenuUi_on_mouse(MenuUi *self, const MenuBar *bar,
 
 /* Draw the engaged bar + dropdown/flyout.  ctx may be NULL
  * (embedded fallback font).  Returns false when not engaged. */
+/* Session 36: open dropdown `menu` directly (headless render
+ * hook --menu; same state open_dropdown reaches via Alt+mnemonic
+ * or a title click).  item >= 0 highlights that item and opens
+ * its flyout when it is a submenu.  False when menu is out of
+ * range (state unchanged). */
+bool MenuUi_open_dropdown(MenuUi *self, const MenuBar *bar,
+                          const MenuState *state,
+                          MenuUiPopupHook popups, int menu, int item);
+
 bool MenuUi_draw(MenuUi *self, const MenuBar *bar,
                  const MenuState *state, Framebuffer *fb,
                  DrawContext *ctx);

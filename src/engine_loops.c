@@ -3062,12 +3062,12 @@ void try_to_eat_animal(EngineLoopState *s, uint8_t* member,
         if (atk_health <= 0)
             attacker_dies = true;
         else
-            set_word_at(member, 0x0a, w16(atk_health));
+            set_word_at(member, 0x0a, w16((uint32_t)atk_health));
         int32_t prey_health =
             (int32_t)(word_at(prey, 0x0a)) -
             s->d_loss[idx];
         if (prey_health > 0) {
-            set_word_at(prey, 0x0a, w16(prey_health));
+            set_word_at(prey, 0x0a, w16((uint32_t)prey_health));
         } else {
             prey_dies = true;
         }
@@ -3165,7 +3165,7 @@ void share_food_transfer(uint8_t* member, uint8_t* mate,
                     (uint16_t)(member[0x1c] << 8));
         int32_t take = ldiv32(need_scaled, (int32_t)(ratio));
         set_word_at(mate, 0x0c,
-                    w16(word_at(mate, 0x0c) - w16(take)));
+                    w16((uint32_t)(word_at(mate, 0x0c) - w16((uint32_t)take))));
     } else {
         set_word_at(mate, 0x0c, word_at(mate_inner, 0x0a));
         add_word(member, 0x0c, w16((uint32_t)(scaled >> 5)));
@@ -3285,7 +3285,7 @@ bool do_animal_move_nrg(EngineLoopState *s, int32_t cell,
         nx = s->cols > 0 ? new_cell % s->cols : 0;
         ny = s->cols > 0 ? new_cell / s->cols : 0;
     }
-    set_word_at(inner, 0, w16(nx));
+    set_word_at(inner, 0, w16((uint32_t)nx));
     inner[2] = (uint8_t)(ny);
     CellLayerView_or_bits(&layers->cell_lo, new_cell, 6);
     if (hooks->frame_dirty.fn) hooks->frame_dirty.fn(hooks->frame_dirty.ctx, nx, ny);
@@ -3921,7 +3921,7 @@ int16_t try_birth(EngineLoopState *s, uint8_t* member,
     int32_t nx = s->cols > 0 ? new_cell % s->cols : 0;
     int32_t ny = s->cols > 0 ? new_cell / s->cols : 0;
     if (child_inner) {
-        set_word_at(child_inner, 0, w16(nx));
+        set_word_at(child_inner, 0, w16((uint32_t)nx));
         child_inner[2] = (uint8_t)(ny);
     }
     if (get_gender_gene_val(inner) == 2) {

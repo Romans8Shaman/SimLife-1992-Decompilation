@@ -163,8 +163,12 @@ static void test_palette(void) {
     Palette palette; Palette_init(&palette);
     default_palette(&palette);
     CHECK_EQ(sizeof palette.entries / sizeof palette.entries[0], 256);
+    /* Session 33: entries 32..63 are the readable-map palette
+     * (port addition over unused padding); every other entry
+     * still equals the lifted _InitPalette construction. */
     for (size_t i = 0; i < pal256.size; ++i)
-        CHECK(Rgb_equal(palette.entries[i], pal256.data[i]));
+        if (i < 32 || i >= 64)
+            CHECK(Rgb_equal(palette.entries[i], pal256.data[i]));
     {
         Palette t; Palette_init(&t);
         default_palette(&t);
