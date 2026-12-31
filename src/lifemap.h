@@ -260,7 +260,7 @@ int draw_the_map(const MapLayersView *layers, const MapModes *modes,
                  uint8_t* dirty_cell_lo);
 
 /* Session 33 readable map style (port addition, Steam-standard
- * graphical quality; Shaman: "the world map is visual
+ * graphical quality; Maintainer: "the world map is visual
  * gibberish").  The classic _GetMapColors rendering is faithful
  * but piles every default-on layer (hill/water/walls/toxins/
  * mutagens/bio/food, _InitMapLayerSels) into one saturated

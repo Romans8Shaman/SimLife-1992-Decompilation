@@ -110,7 +110,7 @@ void panel_outline_rect(Framebuffer *fb, RectI r, uint8_t color,
                         int thickness);
 /* Edit-viewport rectangle on the Map of World: red (palette
  * index 9 in the Windows _rgb table), per the oracle shot.
- * Index 12 is bright blue and was a port defect (Shaman's
+ * Index 12 is bright blue and was a port defect (the maintainer's
  * 2026-12-27 screenshot). */
 void draw_edit_viewport_rect(Framebuffer *fb, RectI r);
 void panel_draw_line(Framebuffer *fb, int x0, int y0, int x1, int y1,

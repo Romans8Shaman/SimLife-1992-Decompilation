@@ -1,5 +1,5 @@
 /* Session 25: main-screen visual regressions.
- * Shaman's screenshot showed the bare map bitmap with no menu,
+ * the maintainer's screenshot showed the bare map bitmap with no menu,
  * dashboard or status.  Pin: menu bar draws while disengaged,
  * main-screen composite honours its origin offset, terrain
  * palette indices resolve to the original land/water colours,

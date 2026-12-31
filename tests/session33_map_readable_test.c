@@ -1,4 +1,4 @@
-/* Session 33 readable-map regressions (Shaman: "the world map
+/* Session 33 readable-map regressions (Maintainer: "the world map
  * is visual gibberish").  The classic _GetMapColors dither is
  * faithful but unreadable as a first view; the readable style
  * must draw terrain first with life as inset markers, keep the

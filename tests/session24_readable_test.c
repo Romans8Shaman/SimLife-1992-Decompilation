@@ -1,5 +1,5 @@
 /* Session 24: readable-text regressions.
- * Shaman's real-run screenshot showed the save prompt as grey
+ * the maintainer's real-run screenshot showed the save prompt as grey
  * placeholder bars and black tick boxes.  These checks pin the
  * fix: embedded glyphs are distinct and non-solid, unresolved
  * fonts draw real text, and the modal dialog carries readable
