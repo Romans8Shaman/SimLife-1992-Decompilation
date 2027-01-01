@@ -265,6 +265,7 @@ static void test_synthetic_window_click(void) {
     GameInputHandler handler;
     GameInputHandler_init(&handler, &sim, &hooks);
     CHECK(register_drawn_objects(&handler, &hits, false) == 5);
+    GameInputHandler_set_edit_mode(&handler, true); /* session 49 */
     click_at(&handler, 40, 20);  /* button centre */
     CHECK(click.clicked_id == 0x401);
     bool button_selected = false;

@@ -1014,7 +1014,12 @@ typedef enum {
     MainModalPending_BuildSavePrompt,
     MainModalPending_BuildInfo,
     MainModalPending_BuildVerify,
-    MainModalPending_BuildWipeConfirm
+    MainModalPending_BuildWipeConfirm,
+    /* Session 50: Evaluation picture click _ShowMessage(itoa
+     * (value)); modal code carries the value.  The eval_values
+     * producer (_UpdateEvaluation group counts) is unlifted, so
+     * shipped values are still the zeroed defaults. */
+    MainModalPending_EvalMessage
 } MainModalPending;
 
 static inline bool MainLoop_save_prompt_proceeding(

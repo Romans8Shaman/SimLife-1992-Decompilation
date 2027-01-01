@@ -366,6 +366,18 @@ typedef struct {
 } PlatformTranslatedInput;
 PlatformTranslatedInput translate_event(const PlatformEvent *event,
                                         PlatformBackend backend);
+/* Session 52: parse a --key name ("esc", "f9", "ctrl+m",
+ * "alt+enter", "shift+tab", a single printable character)
+ * into a Win16 VK, kMod* modifiers, and the WM_CHAR character
+ * a real keyboard would also produce (0 = none; Ctrl/Alt
+ * chords produce none, matching SDL text-input behaviour the
+ * rename field relies on).  Case-insensitive; false on an
+ * unknown/empty name or a modifier with no key.  Pure and
+ * unit-tested; main.c --key injection uses it so the shipped
+ * path is the tested path. */
+bool platform_parse_key_name(const char *name, int *vk_out,
+                             int *modifiers_out,
+                             uint32_t *character_out);
 
 /* Sweep 3 input helpers (pure, unit-tested; main.c routing
  * uses them so the shipped path is the tested path).

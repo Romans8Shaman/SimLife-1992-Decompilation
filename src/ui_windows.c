@@ -316,8 +316,19 @@ size_t register_window_objects(GameInputHandler *handler,
         u.flags25 = o->flags25;
         u.group = o->group;
         u.selected = (o->flags24 & kFlagSelected) != 0;
-        u.visible = (o->flags24 & kFlagVisible) != 0 &&
-                    (all_objects || (o->flags24 & kFlagSelectable) != 0);
+        /* Session 49: three selectable objects carry no
+         * visible bit because their content is custom-drawn:
+         * the map area (0x102, click-to-centre) and the
+         * species strips (0x324/0x428).  Requiring the visible
+         * bit made all three dead clicks.  Frame objects
+         * (type 0x0f, also selectable-only in some windows)
+         * stay non-hit-testable: panel-background detection
+         * relies on them being invisible. */
+        const bool custom_drawn =
+            u.id == 0x102 || u.id == 0x324 || u.id == 0x428;
+        u.visible =
+            (all_objects || (o->flags24 & kFlagSelectable) != 0) &&
+            (((o->flags24 & kFlagVisible) != 0) || custom_drawn);
         GameInputHandler_add_object(handler, &u);
         ++n;
     }

@@ -421,10 +421,47 @@ int draw_the_map_readable(const MapLayersView *layers,
                 base = kReadableWater;
             } else if (modes->temp_on != 0 || modes->moist_on != 0 ||
                        modes->soil_on != 0 || modes->krill_on != 0) {
-                const MapCellColors c =
-                    get_map_colors(layers, &v, modes, cell, zoom);
-                base = (uint8_t)(kReadableSpeciesBase +
-                                 (c.colors1 & 0x0f));
+                /* Session 49: readable climate ramp.  The old
+                 * tint fed the classic dither nibble through
+                 * the species palette, so temperature read as
+                 * saturated red/purple/green patches with no
+                 * low-to-high order.  Each gradient layer now
+                 * maps its 8 levels onto a muted ordered ramp
+                 * (temp cold blue -> hot maroon, moist/krill
+                 * dry -> wet blue, soil poor -> rich), matching
+                 * the ribbon Low-High key.  Priority follows
+                 * get_map_colors (temp, moist, soil, krill). */
+                static const uint8_t kTempRamp[8] = {
+                    kReadableSpeciesBase + 12,
+                    kReadableSpeciesBase + 14,
+                    kReadableSpeciesBase + 2,
+                    kReadableSpeciesBase + 10,
+                    kReadableSpeciesBase + 11, kReadableMutagen,
+                    kReadableSpeciesBase + 9,
+                    kReadableSpeciesBase + 1};
+                static const uint8_t kWetRamp[8] = {
+                    kReadableLandDry, kReadableSpeciesBase + 3,
+                    kReadableSpeciesBase + 2,
+                    kReadableSpeciesBase + 6,
+                    kReadableSpeciesBase + 14,
+                    kReadableSpeciesBase + 12,
+                    kReadableSpeciesBase + 4, kReadableWaterDeep};
+                static const uint8_t kSoilRamp[8] = {
+                    kReadablePeak, kReadableLandDry,
+                    kReadableSpeciesBase + 3,
+                    kReadableSpeciesBase + 2,
+                    kReadableSpeciesBase + 10,
+                    kReadableSpeciesBase + 6,
+                    kReadableSpeciesBase + 14,
+                    kReadableSpeciesBase + 12};
+                if (modes->temp_on != 0)
+                    base = kTempRamp[(v.temp >> 3) & 7];
+                else if (modes->moist_on != 0)
+                    base = kWetRamp[(v.moist >> 3) & 7];
+                else if (modes->soil_on != 0)
+                    base = kSoilRamp[(v.soil >> 3) & 7];
+                else
+                    base = kWetRamp[(v.krill >> 3) & 7];
             } else if (v.alt >= 0x58) {
                 base = kReadablePeak;
             } else if (v.alt >= 0x38) {

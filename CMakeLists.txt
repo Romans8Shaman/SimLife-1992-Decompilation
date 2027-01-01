@@ -1368,3 +1368,79 @@ if(BUILD_TESTING)
   set_tests_properties(session48_dialog_test
       PROPERTIES TIMEOUT 300)
 endif()
+
+# Session 49: edit-window/map tools + ribbon layers regressions
+# (drawn==hit origins, foreground pair, custom-drawn objects,
+# tool deselect/caption columns, readable climate ramp,
+# painted-edit save/reload).
+if(BUILD_TESTING)
+  add_executable(session49_map_edit_test
+      tests/session49_map_edit_test.c)
+  target_link_libraries(session49_map_edit_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session49_map_edit_test)
+  if(SIMLIFE_DISC_DIR)
+    add_test(NAME session49_map_edit_test
+             COMMAND session49_map_edit_test ${SIMLIFE_DISC_DIR})
+  else()
+    add_test(NAME session49_map_edit_test
+             COMMAND session49_map_edit_test)
+  endif()
+  set_tests_properties(session49_map_edit_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 50: disasters menu + evaluation picture regressions
+# (disaster/news picture modal geometry + drawn==hit OK,
+# body below picture, evaluation _ShowMessage wiring,
+# MacRoman punctuation through the Gaia FON).
+if(BUILD_TESTING)
+  add_executable(session50_disaster_test
+      tests/session50_disaster_test.c)
+  target_link_libraries(session50_disaster_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session50_disaster_test)
+  add_test(NAME session50_disaster_test
+           COMMAND session50_disaster_test)
+  set_tests_properties(session50_disaster_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 51: Evaluation picture group-count producer
+# (10:0xea1e) lifted; picture clicks report real counts.
+if(BUILD_TESTING)
+  add_executable(session51_eval_counts_test
+      tests/session51_eval_counts_test.c)
+  target_link_libraries(session51_eval_counts_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session51_eval_counts_test)
+  add_test(NAME session51_eval_counts_test
+           COMMAND session51_eval_counts_test)
+  set_tests_properties(session51_eval_counts_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 52: --key injection hook + key-name parser, so
+# keyboard journeys are fuzzable like mouse journeys.
+if(BUILD_TESTING)
+  add_executable(session52_key_test tests/session52_key_test.c)
+  target_link_libraries(session52_key_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session52_key_test)
+  add_test(NAME session52_key_test COMMAND session52_key_test)
+  set_tests_properties(session52_key_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 53: --key-down/--key-up holds (bare modifiers) +
+# Evaluation selectable==visible gating (10:0xdb9a..).
+if(BUILD_TESTING)
+  add_executable(session53_hold_eval_test
+      tests/session53_hold_eval_test.c)
+  target_link_libraries(session53_hold_eval_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session53_hold_eval_test)
+  add_test(NAME session53_hold_eval_test
+      COMMAND session53_hold_eval_test)
+  set_tests_properties(session53_hold_eval_test
+      PROPERTIES TIMEOUT 300)
+endif()

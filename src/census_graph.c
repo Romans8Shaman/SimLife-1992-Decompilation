@@ -1572,11 +1572,15 @@ int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
     /* Object visibility states 0x1503..0x1512 [V] are kept in
      * data->object_visible, but session 39 removed the port's
      * magenta outline around every picture: it was invented
-     * [H] rendering (helper 10:0xef70 not lifted), main feeds
-     * all-true, and on screen it read as debug boxes over the
-     * Evaluation artwork.  The pictures themselves are the
-     * type-6 bitmap objects draw_window paints; whether the
-     * original hid absent groups remains unverified. */
+     * [H] rendering (helper 10:0xef70 not lifted) and on
+     * screen it read as debug boxes over the Evaluation
+     * artwork.  The pictures themselves are the type-6
+     * bitmap objects draw_window paints; session 53 proved
+     * from _UpdateEvaluation (10:0xdb9a..) that the original
+     * sets visible == selectable == ds:0x748a+2*i per
+     * picture, and shipped main now feeds that as a draw
+     * visible-override, so absent groups are neither drawn
+     * nor clickable. */
     for (int i = 0; i < 16; ++i) {
         RectI r;
         if (!census_object_rect(window, 0x1503 + i, origin_x, origin_y,
@@ -1620,10 +1624,13 @@ int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
          * score box bottom so none clip. */
         char buf[160];
         const ResolvedFont font = resolve_font(&ctx->fonts, 0);
+        /* Session 50: 58px clipped the fourth line's descenders
+         * (hint sat on the box bottom edge); 66px fits four
+         * 14px lines plus padding. */
         const RectI text_rect = RectI_make(
             best.left - 150 > origin_x ? best.left - 150
                                        : origin_x,
-            best.bottom - 58, best.right, best.bottom);
+            best.bottom - 66, best.right, best.bottom);
         panel_fill_rect(fb, text_rect, 7);
         panel_outline_rect(fb, text_rect, 0, 1);
         int ty = text_rect.top + 2;
@@ -2344,6 +2351,7 @@ void CensusProcState_init(CensusProcState *self, SimState *sim) {
         self->foodweb_other_kind[i] = 0;
     }
     self->foodweb_proto_species = -1;
+    for (int i = 0; i < 16; ++i) self->eval_visible[i] = true;
     self->num_animal_species = 32;
     self->num_plant_species = 32;
     CensusPopupState_init(&self->popup);
@@ -3482,6 +3490,11 @@ static void proc_evaluation(ProcCtx *c) {
                                    8, 10, 11, 12, 13, 15, 16, 17};
     const int obj = c->ev->object_id;
     if (obj < 0x1503 || obj > 0x1512) return;
+    /* Session 53: _UpdateEvaluation sets selectable ==
+     * visible == ds:0x748a+2*i for 0x1503+i (10:0xdb9a..,
+     * _win_SetObjVisibleState + _win_SetObjSelectableState),
+     * so a hidden picture never dispatches here. */
+    if (!c->st->eval_visible[obj - 0x1503]) return;
     c->r.handled = true;
     int idx = kIndex[obj - 0x1503];
     /* DAT_74b0==0 && DAT_74ae<2 -> DAT_74e2 [V]. */

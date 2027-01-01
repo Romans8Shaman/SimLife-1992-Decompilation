@@ -1261,6 +1261,8 @@ int main(int argc, char** argv) {
         ADD_OBJ(0x415, UiWindowKind_EditRibbon, 40, 0, 20, 20,
                 kObjSelectable);
 #undef ADD_OBJ
+        /* Session 49: foreground pair follows edit mode. */
+        GameInputHandler_set_edit_mode(&handler, true);
         HandlerCtx handler_ctx; handler_ctx.handler = &handler;
         ShimGameInputHandler game_handler;
         game_handler.fn = forward_to_handler;
@@ -1557,6 +1559,7 @@ int main(int argc, char** argv) {
         GameInputHandler handler;
         GameInputHandler_init(&handler, &sim, &hooks);
         CHECK(register_window_objects(&handler, w, false) == 3);
+        GameInputHandler_set_edit_mode(&handler, true);
         HandlerCtx handler_ctx; handler_ctx.handler = &handler;
         ShimGameInputHandler game_handler;
         game_handler.fn = forward_to_handler;

@@ -103,7 +103,15 @@ typedef struct {
      * path, one per frame after the first drawn frame, so panel
      * origins/hit rects exist and popups can be picked by a
      * following click.  Coordinates are framebuffer pixels. */
-    struct { int x, y, kind; } *clicks_data; /* 0 click 1 dbl 2 press 3 release 4 move */
+    /* kind 5 = --key, 6 = --key-down, 7 = --key-up:
+     * x = VK, y = kMod* modifiers, character = WM_CHAR to
+     * follow on down (0 = none).  Keys share the click queue
+     * so mixed journeys keep CLI order.  Session 53: a
+     * key-down holds its modifiers for later mouse/key
+     * injections until the matching key-up; repeating
+     * --key-down is key repeat. */
+    struct { int x, y, kind; uint32_t character; } *clicks_data;
+    /* 0 click 1 dbl 2 press 3 release 4 move 5 key 6/7 down/up */
     size_t clicks_size, clicks_cap;
     bool no_options;          /* argc == 1: bare double-click
                                  launch (session 35) */
@@ -221,6 +229,19 @@ static void print_help(const char *argv0) {
         "                      press-hold-release popups)\n"
         "  --release X,Y       inject mouse-up only\n"
         "  --move X,Y          inject mouse-move (hover/drag)\n"
+        "  --key NAME          inject a key press (headless;\n"
+        "                      repeatable, interleaved with\n"
+        "                      --click in CLI order): esc,\n"
+        "                      enter, tab, space, f1-f12,\n"
+        "                      arrows, a letter/digit, or a\n"
+        "                      chord like ctrl+m, alt+enter,\n"
+        "                      shift+tab\n"
+        "  --key-down NAME     inject key-down only and hold\n"
+        "                      its modifiers (shift/ctrl/alt)\n"
+        "                      for later clicks/keys; repeat\n"
+        "                      for key repeat\n"
+        "  --key-up NAME       inject key-up, releasing the\n"
+        "                      hold\n"
         "  --dialog NAME       open a dialog: datalog | saveas |\n"
         "                      species (session 28)\n"
         "  --help-file PATH    load WinHelp/MediaView file\n"
@@ -482,6 +503,41 @@ static bool parse_options(int argc, char **argv, CliOptions *options) {
             options->clicks_data[options->clicks_size].y = (int)cy;
             options->clicks_data[options->clicks_size].kind =
                 click_kind;
+            options->clicks_data[options->clicks_size].character =
+                0;
+            ++options->clicks_size;
+        } else if (strcmp(arg, "--key") == 0 ||
+                   strcmp(arg, "--key-down") == 0 ||
+                   strcmp(arg, "--key-up") == 0) {
+            const char *value = need_value(argc, argv, &i, arg);
+            int vk = 0, modifiers = 0;
+            uint32_t character = 0;
+            if (value == NULL) return false;
+            if (!platform_parse_key_name(value, &vk, &modifiers,
+                                         &character)) {
+                fprintf(stderr,
+                        "simlife_port: %s needs a key name "
+                        "(esc, enter, f9, ctrl+m, a, ...), "
+                        "got '%s'\n", arg, value);
+                return false;
+            }
+            if (options->clicks_size == options->clicks_cap) {
+                const size_t cap =
+                    options->clicks_cap ? options->clicks_cap * 2 : 8;
+                void *grown = realloc(
+                    options->clicks_data,
+                    cap * sizeof *options->clicks_data);
+                if (!grown) return false;
+                options->clicks_data = grown;
+                options->clicks_cap = cap;
+            }
+            options->clicks_data[options->clicks_size].x = vk;
+            options->clicks_data[options->clicks_size].y =
+                modifiers;
+            options->clicks_data[options->clicks_size].kind =
+                arg[5] == '-' ? (arg[6] == 'd' ? 6 : 7) : 5;
+            options->clicks_data[options->clicks_size].character =
+                character;
             ++options->clicks_size;
         } else if (strcmp(arg, "--audio-wav") == 0) {
             const char *value = need_value(argc, argv, &i, "--audio-wav");
@@ -2920,6 +2976,25 @@ static void sync_panel_data(MainLoop *loop, World *world) {
     if (world->has_bio)
         loop->panel.census_state.history_events =
             world->bio.gHistEvent;
+    /* Session 51: Evaluation picture counts (10:0xea1e) from
+     * the world's diversity tables, fed to the census proc
+     * state so picture clicks report real numbers instead of
+     * the zeroed defaults.  eval_flag_74b0 is the high word
+     * of eval_values[1] (ds:0x74b0). */
+    evaluation_group_counts(world->plant_diversity,
+                            world->animal_move_diversity,
+                            world->animal_food_diversity,
+                            world->eval_values,
+                            world->eval_visible);
+    memcpy(loop->panel.census_state.eval_values,
+           world->eval_values,
+           sizeof loop->panel.census_state.eval_values);
+    loop->panel.census_state.eval_flag_74b0 =
+        (int)((uint32_t)world->eval_values[1] >> 16);
+    /* Session 53: selectable == visible (10:0xdb9a..). */
+    for (int i = 0; i < 16; ++i)
+        loop->panel.census_state.eval_visible[i] =
+            world->eval_visible[i] != 0;
     CensusOverlayData overlay;
     CensusOverlayData_init(&overlay);
     for (int i = 0; i < CENSUS_GRAPH_SLOTS; ++i)
@@ -2976,7 +3051,8 @@ static void sync_panel_data(MainLoop *loop, World *world) {
         overlay.evaluation.percent_change =
             world->evaluation_pct_change;
         for (int i = 0; i < 16; ++i)
-            overlay.evaluation.object_visible[i] = true;
+            overlay.evaluation.object_visible[i] =
+                world->eval_visible[i] != 0;
         overlay.eco_label_values[0] =
             (uint32_t)World_animal_alive(world);
         overlay.eco_label_values[1] =
@@ -3011,6 +3087,24 @@ static void sync_panel_data(MainLoop *loop, World *world) {
                 &slices->total, slices->marker_value,
                 &slices->marker_valid, overlay.allele_counts,
                 &overlay.allele_total, overlay.allele_present);
+            /* Session 52: World_genepool_panel can realloc
+             * the proto arrays (DailyIoOwner_init reserves
+             * species storage), which frees the buffers
+             * live.zoo/live.leaf point into; the Attractor
+             * read below then used freed memory (ASan
+             * heap-use-after-free, keyboard journey seed
+             * 24 after a picker load).  Rebind before any
+             * further live.* use. */
+            for (int i = 0; i < 32; ++i) {
+                live.zoo[i] = (size_t)i < world->zoo_protos.size
+                                  ? world->zoo_protos.data[i]
+                                        .bytes
+                                  : NULL;
+                live.leaf[i] =
+                    (size_t)i < world->leaf_protos.size
+                        ? world->leaf_protos.data[i].bytes
+                        : NULL;
+            }
             slices->data_valid =
                 slices->total != 0 &&
                 (all || (species_num >= 0 &&
@@ -3204,6 +3298,45 @@ enum {
     kStatusY = 474
 };
 
+/* Session 49: edit drag-paint target.  With WINGALF, painting
+ * happens on the drawn edit-window tiles (16px cells at the
+ * tile-area rect); pre-fix it used the Map of World area
+ * behind/right of the edit window, so a click on a drawn tile
+ * painted a different cell and tiles left of the map area
+ * painted nothing.  Without WINGALF the edit view is the
+ * whole map (session 37), keeping the map-area mapping.
+ * Returns false outside the paint surface. */
+static bool main_edit_paint_target(const WindowDef *edit_win,
+                                   int x, int y, int view_x,
+                                   int view_y, int *cx, int *cy,
+                                   RectI *surface) {
+    RectI tiles;
+    if (edit_win &&
+        edit_window_tile_rect(edit_win, edit_win->rect[0],
+                              edit_win->rect[1] + kMenuH, &tiles)) {
+        if (x < tiles.left || x > tiles.right || y < tiles.top ||
+            y > tiles.bottom)
+            return false;
+        *cx = view_x + (x - tiles.left) / 16;
+        *cy = view_y + (y - tiles.top) / 16;
+        if (surface) *surface = tiles;
+        return true;
+    }
+    if (x < kMapX || x >= kMapX + kMapW || y < kMapY ||
+        y >= kMapY + kMapH)
+        return false;
+    *cx = view_x + (x - kMapX) * kEditViewW / kMapW;
+    *cy = view_y + (y - kMapY) * kEditViewH / kMapH;
+    if (surface)
+        *surface = RectI_make(kMapX, kMapY, kMapX + kMapW - 1,
+                              kMapY + kMapH - 1);
+    return true;
+}
+static bool main_is_paint_tool(int tool) {
+    return is_terrain_tool(tool) || is_water_tool(tool) ||
+           edit_tool_artifact_type(tool) != 0;
+}
+
 static void main_draw_text(Framebuffer *fb, DrawContext *ctx,
                            int x, int y, const char *text,
                            uint8_t fg, uint8_t bg) {
@@ -3376,6 +3509,29 @@ static void main_feed_panel_overrides(DrawContext *ctx,
         sel_name = loop->panel.lab_species_name;
     if (have_world) {
         const SimState *st = &world->state;
+        /* Session 53: Evaluation pictures 0x1503..0x1512
+         * visible == selectable == ds:0x748a+2*i
+         * (_UpdateEvaluation 10:0xdb9a.., both
+         * _win_SetObjVisibleState and
+         * _win_SetObjSelectableState).  Recomputed here
+         * because this feed runs before sync_panel_data;
+         * the override removes the bitmap and its hit rect
+         * together, so absent groups are neither drawn nor
+         * clickable. */
+        {
+            int32_t values[18];
+            int16_t visible[16];
+            memcpy(visible, world->eval_visible,
+                   sizeof visible);
+            evaluation_group_counts(
+                (int16_t (*)[8])world->plant_diversity,
+                (int16_t *)world->animal_move_diversity,
+                (int16_t *)world->animal_food_diversity,
+                values, visible);
+            for (int i = 0; i < 16; ++i)
+                DrawOptions_set_visible_override(
+                    o, 0x1503 + i, visible[i] != 0);
+        }
         /* Map ribbon ON/OFF captions (session 26 ribbon map):
          * gradient five 0x310-0x314, independent seven
          * 0x30b,0x30c,0x309,0x30a,0x30d,0x30e,0x30f. */
@@ -3391,6 +3547,11 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                 {0x405, st->gTempEditOnBool},
                 {0x406, st->gMoistEditOnBool},
                 {0x407, st->gHillEditOnBool},
+                /* Session 49: bio/water captions were never
+                 * fed, so they read OFF while their bools
+                 * default on. */
+                {0x408, st->gBioSelectEditOnBool},
+                {0x409, st->gWaterEditOnBool},
             };
             for (size_t i = 0; i < sizeof kCaps / sizeof kCaps[0];
                  ++i)
@@ -3411,6 +3572,18 @@ static void main_feed_panel_overrides(DrawContext *ctx,
                                      : -1;
                 DrawOptions_set_bitmap_override(o, 0x31b, legend);
             }
+        }
+        /* Session 49: edit-ribbon tool name object 0x431
+         * (_gToolStringPtrs[_editToolStrIndex], table 1021;
+         * 22 = No Tool).  It was never fed, so the ribbon
+         * showed a blank where the tool name belongs; the
+         * status line already showed it. */
+        if (loop->input) {
+            int idx = loop->input->state.edit_tool_str_index;
+            if (idx < 1 || idx > 22) idx = 22;
+            const char *tn = main_table_string(ctx, 1021, idx);
+            DrawOptions_set_text_override(
+                o, 0x431, tn && tn[0] ? tn : "No Tool");
         }
         /* Biology Lab (win 12) + Species Lab (win 13). */
         /* _OpenBiologyLab title/goto kind words are
@@ -5294,6 +5467,31 @@ static int run(CliOptions *options) {
             load_wingalf_ui(options, &world, &input_handler,
                             &wingalf_windows, &wingalf_archive,
                             &draw_ctx, &tile_set, tiles_early) > 0;
+        if (have_wingalf_ui) {
+            /* Session 49: drawn origins of the always-open
+             * windows, so hit-testing matches drawing (see
+             * input_handlers.h).  Edit tile origin is the
+             * tile-area object's client origin. */
+            static const UiWindowKind kAlwaysOpen[4] = {
+                UiWindowKind_Edit, UiWindowKind_Map,
+                UiWindowKind_MapRibbon, UiWindowKind_EditRibbon};
+            for (int i = 0; i < 4; ++i) {
+                const WindowDef *w = WingalfWindows_find(
+                    &wingalf_windows, (int)kAlwaysOpen[i]);
+                if (w)
+                    GameInputHandler_set_kind_origin(
+                        &input_handler, kAlwaysOpen[i], w->rect[0],
+                        w->rect[1]);
+            }
+            const WindowDef *edit_win =
+                WingalfWindows_find(&wingalf_windows, 0);
+            RectI tiles;
+            if (edit_win &&
+                edit_window_tile_rect(edit_win, 0, 0, &tiles)) {
+                input_handler.edit_view.tile_origin_x = tiles.left;
+                input_handler.edit_view.tile_origin_y = tiles.top;
+            }
+        }
         if (!tiles_early && TileSet_loaded(&tile_set))
             main_supply_tile_bank(&run_ctx);
         if (have_wingalf_ui)
@@ -5584,7 +5782,20 @@ static int run(CliOptions *options) {
     bool pending_input_draw = false;
     uint64_t last_input_draw_ms = 0;
     size_t clicks_injected = 0; /* session 44 --click queue */
+    int held_modifiers = 0; /* session 53 --key-down holds */
     while (!quit && (frame_limit == 0 || frames_done < frame_limit)) {
+        /* Session 49: foreground ribbon/main-window pair
+         * follows the loop's edit mode every frame (covers
+         * --edit-window, menu, ribbon and tutor routes). */
+        GameInputHandler_set_edit_mode(&input_handler,
+                                       main_loop.edit_mode);
+        /* Session 49: species presence/selection sync ran only
+         * at load and while a panel was drawn, so on the main
+         * screen the ribbon species strip/arrows saw a stale
+         * presence table (only slot 0 present after a .LIF
+         * load) and strip clicks did nothing.  Sync every
+         * frame before events dispatch. */
+        if (have_world) sync_panel_data(&main_loop, &world);
         if (headless) {
             /* Deterministic manual clock: one timer interval/frame. */
             HeadlessPlatform *headless_platform =
@@ -5605,6 +5816,58 @@ static int run(CliOptions *options) {
                     const int click_kind =
                         options->clicks_data[clicks_injected].kind;
                     ++clicks_injected;
+                    if (click_kind >= 5) {
+                        /* Session 52 --key: KeyDown, the
+                         * WM_CHAR a real keyboard follows
+                         * with (rename typing needs it), then
+                         * KeyUp -- same order SDL/Win32
+                         * deliver.  Headless key codes are
+                         * VKs, so no backend translation. */
+                        PlatformEvent key_event;
+                        PlatformEvent_init(&key_event);
+                        key_event.key = cx;
+                        if (click_kind == 6)
+                            held_modifiers |= cy;
+                        else if (click_kind == 7)
+                            held_modifiers &= ~cy;
+                        key_event.modifiers =
+                            click_kind == 5
+                                ? (cy | held_modifiers)
+                                : held_modifiers;
+                        if (click_kind != 7) {
+                            key_event.type =
+                                PlatformEventType_KeyDown;
+                            HeadlessPlatform_inject_event(
+                                headless_platform, &key_event);
+                        }
+                        if (click_kind != 7 &&
+                            options->clicks_data
+                                [clicks_injected - 1]
+                                .character != 0) {
+                            key_event.type =
+                                PlatformEventType_Char;
+                            key_event.character =
+                                options->clicks_data
+                                    [clicks_injected - 1]
+                                    .character;
+                            HeadlessPlatform_inject_event(
+                                headless_platform, &key_event);
+                        }
+                        if (click_kind != 6) {
+                            key_event.type =
+                                PlatformEventType_KeyUp;
+                            key_event.character = 0;
+                            HeadlessPlatform_inject_event(
+                                headless_platform, &key_event);
+                        }
+                        printf("simlife_port: injected %s "
+                               "vk=0x%02x modifiers=%d "
+                               "held=%d\n",
+                               click_kind == 6 ? "key-down"
+                               : click_kind == 7 ? "key-up"
+                                                 : "key",
+                               cx, cy, held_modifiers);
+                    } else {
                     PlatformEvent click;
                     PlatformEvent_init(&click);
                     /* --click is framebuffer coords; the event
@@ -5630,6 +5893,8 @@ static int run(CliOptions *options) {
                         click.y = cy;
                     }
                     click.button = 1;
+                    /* Session 53: modifier-held mouse chords. */
+                    click.modifiers = held_modifiers;
                     if (click_kind == 1) {
                         click.type =
                             PlatformEventType_MouseDoubleClick;
@@ -5667,10 +5932,13 @@ static int run(CliOptions *options) {
                            : click_kind == 3 ? "release"
                            : click_kind == 4 ? "move" : "click",
                            cx, cy);
+                    }
                 }
             }
         }
         PlatformEvent event;
+        int paint_cx = 0, paint_cy = 0;
+        RectI paint_surface = RectI_make(0, 0, 0, 0);
         bool saw_timer = false;
         bool saw_input = false;
         int events_this_frame = 0;
@@ -6187,34 +6455,42 @@ static int run(CliOptions *options) {
                        mouse_left_down &&
                        (event.type == PlatformEventType_MouseDown ||
                         event.type == PlatformEventType_MouseMove) &&
-                       event.x >= kMapX && event.x < kMapX + kMapW &&
-                       event.y >= kMapY && event.y < kMapY + kMapH) {
-                /* Drag painting in the edit viewport: cell
-                 * from view origin (22x18 cells across the
-                 * map area).  _AutoScrollTest 8:0x72c8: at
-                 * the viewport edge with gAutoscrollOn, scroll
-                 * one cell toward the edge. */
+                       main_is_paint_tool(
+                           world.state.gBioEditTool) &&
+                       main_edit_paint_target(
+                           have_wingalf_ui
+                               ? WingalfWindows_find(
+                                     &wingalf_windows, 0)
+                               : NULL,
+                           event.x, event.y,
+                           input_handler.edit_view.view_cell_x,
+                           input_handler.edit_view.view_cell_y,
+                           &paint_cx, &paint_cy, &paint_surface)) {
+                /* Drag painting on the drawn edit tiles
+                 * (session 49; main_edit_paint_target).
+                 * _AutoScrollTest 8:0x72c8: at the viewport
+                 * edge with gAutoscrollOn, scroll one cell
+                 * toward the edge.  Non-paint tools (bio-select
+                 * inspect, no tool) fall through to the shim
+                 * object path instead of applying here. */
                 if (world.state.gAutoscrollOn != 0) {
-                    if (event.x < kMapX + 8)
+                    if (event.x < paint_surface.left + 8)
                         hook_edit_scroll(&run_ctx, -1, 0);
-                    else if (event.x >= kMapX + kMapW - 8)
+                    else if (event.x > paint_surface.right - 8)
                         hook_edit_scroll(&run_ctx, 1, 0);
-                    if (event.y < kMapY + 8)
+                    if (event.y < paint_surface.top + 8)
                         hook_edit_scroll(&run_ctx, 0, -1);
-                    else if (event.y >= kMapY + kMapH - 8)
+                    else if (event.y > paint_surface.bottom - 8)
                         hook_edit_scroll(&run_ctx, 0, 1);
                 }
-                const int cx =
-                    input_handler.edit_view.view_cell_x +
-                    (event.x - kMapX) * kEditViewW / kMapW;
-                const int cy =
-                    input_handler.edit_view.view_cell_y +
-                    (event.y - kMapY) * kEditViewH / kMapH;
-                if (cx >= 0 && cy >= 0 && cx < world.cols &&
-                    cy < world.rows)
+                if (paint_cx >= 0 && paint_cy >= 0 &&
+                    paint_cx < world.cols &&
+                    paint_cy < world.rows)
                     hook_apply_tool(&run_ctx,
-                                    world.state.gBioEditTool, cx,
-                                    cy, cy * world.cols + cx);
+                                    world.state.gBioEditTool,
+                                    paint_cx, paint_cy,
+                                    paint_cy * world.cols +
+                                        paint_cx);
             } else if ((event.type == PlatformEventType_MouseMove ||
                         event.type == PlatformEventType_MouseDown ||
                         event.type == PlatformEventType_MouseUp) &&

@@ -1205,6 +1205,13 @@ typedef struct {
     const uint8_t *history_events; /* 200 bytes, for scroll count */
     int32_t eval_values[18];  /* ds:0x74aa + 4*i */
     int eval_flag_74b0;       /* ds:0x74b0 word */
+    /* ds:0x748a + 2*i: _UpdateEvaluation (10:0xdb9a..)
+     * passes each word to BOTH _win_SetObjVisibleState and
+     * _win_SetObjSelectableState for object 0x1503+i, so a
+     * hidden picture is also unselectable (session 53,
+     * disassembly-proven).  Init all-true for callers that
+     * never feed it; shipped main feeds the real words. */
+    bool eval_visible[16];
     int foodweb_rank_index[CENSUS_FOODWEB_TOP]; /* ds:0x70ba i32[8]:
                                                    ranked species A */
     int foodweb_other_index[CENSUS_FOODWEB_TOP]; /* ds:0x70fa i32[8]:

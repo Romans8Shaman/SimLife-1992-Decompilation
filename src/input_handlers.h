@@ -522,6 +522,23 @@ typedef struct {
      * cursor off-surface and eventually wrapped int16 to a
      * negative teleport to 0. */
     int cursor_surface_w, cursor_surface_h;
+    /* Session 49: drawn origins of the always-open windows
+     * (Edit 0, Map 1, MapRibbon 3, EditRibbon 4) in authoring
+     * coords (surface minus menu bar).  Their objects are
+     * registered at client_rect but drawn at window rect +
+     * client_rect, so hit-testing must translate by the window
+     * rect or every ribbon/layer/tool click lands one window
+     * origin above/left of the drawn control.  edit_mode picks
+     * the foreground pair (Edit+EditRibbon vs Map+MapRibbon);
+     * the hidden pair is not hit-testable at all (pre-fix the
+     * edit ribbon shadowed every map layer column and the
+     * Edit/Map window object shadowed the ribbon). */
+    int kind_origin_x[5], kind_origin_y[5];
+    bool edit_mode;
+    /* Was the clicked object already selected before this
+     * press toggled it?  _ProcRibbonEvent re-clicking the
+     * selected edit tool deselects it (tool 9999). */
+    bool press_was_selected;
 } GameInputHandler;
 
 /* hooks may be NULL (all unset); copied by value otherwise.
@@ -557,6 +574,17 @@ static inline void GameInputHandler_set_active_origin(
     self->active_origin_y = y;
 }
 
+static inline void GameInputHandler_set_kind_origin(
+    GameInputHandler *self, UiWindowKind kind, int x, int y) {
+    if ((int)kind >= 0 && (int)kind < 5) {
+        self->kind_origin_x[(int)kind] = x;
+        self->kind_origin_y[(int)kind] = y;
+    }
+}
+static inline void GameInputHandler_set_edit_mode(
+    GameInputHandler *self, bool edit_mode) {
+    self->edit_mode = edit_mode;
+}
 static inline void GameInputHandler_set_cursor_surface(
     GameInputHandler *self, int w, int h) {
     self->cursor_surface_w = w > 0 ? w : 0;

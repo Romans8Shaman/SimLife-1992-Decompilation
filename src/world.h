@@ -192,6 +192,8 @@ typedef struct {
     int16_t animal_food_diversity[6];
     int32_t evaluation_score;
     int32_t evaluation_pct_change;
+    int32_t eval_values[18];   /* ds:0x74aa, session 51 */
+    int16_t eval_visible[16];  /* ds:0x748a */
     bool data_log_on;
     FILE *data_log_file;
     uint32_t data_log_options; /* 24-bit DUMP_OPT_* word; 0 = ALL sentinel */

@@ -1453,9 +1453,10 @@ void draw_species_lab_window_editor(
     }
 }
 
-int modal_dialog_geometry(int surface_w, int surface_h,
-                          const int results[3], int result_count,
-                          RectI *out_box, RectI buttons[3]) {
+int modal_dialog_geometry_h(int surface_w, int surface_h,
+                            const int results[3], int result_count,
+                            int box_h, RectI *out_box,
+                            RectI buttons[3]) {
     if (surface_w <= 0 || surface_h <= 0 || !out_box) return 0;
     if (result_count < 1) result_count = 1;
     if (result_count > 3) result_count = 3;
@@ -1464,7 +1465,8 @@ int modal_dialog_geometry(int surface_w, int surface_h,
     if (w > 320) w = 320;
     if (w < 96) w = surface_w < 96 ? surface_w : 96;
     int h = surface_h - 32;
-    if (h > 200) h = 200;
+    const int cap = box_h > 0 ? box_h : 200;
+    if (h > cap) h = cap;
     if (h < 80) h = surface_h < 80 ? surface_h : 80;
     const int left = (surface_w - w) / 2;
     const int top = (surface_h - h) / 2;
@@ -1482,6 +1484,14 @@ int modal_dialog_geometry(int surface_w, int surface_h,
         bx += bw + gap;
     }
     return result_count;
+}
+
+int modal_dialog_geometry(int surface_w, int surface_h,
+                          const int results[3], int result_count,
+                          RectI *out_box, RectI buttons[3]) {
+    return modal_dialog_geometry_h(surface_w, surface_h, results,
+                                   result_count, 0, out_box,
+                                   buttons);
 }
 
 const char *modal_button_label(int result_id) {
@@ -1561,16 +1571,20 @@ static int draw_modal_body(Framebuffer *fb, RectI box, int top,
     return lines;
 }
 
-void draw_modal_dialog_ex(Framebuffer *fb, int bitmap_id,
-                          const int results[3], int result_count,
-                          const char *title, const char *body,
-                          const ResolvedFont *font, int focus,
-                          PanelStats *stats) {
-    (void)bitmap_id; /* icon art is user data; text carries meaning */
+void draw_modal_dialog_layout(Framebuffer *fb, int bitmap_id,
+                              const int results[3],
+                              int result_count, const char *title,
+                              const char *body,
+                              const ResolvedFont *font, int focus,
+                              PanelStats *stats, int box_h,
+                              int body_reserve) {
+    (void)bitmap_id; /* icon art is user data; caller blits it */
     if (!fb) return;
+    if (body_reserve < 0) body_reserve = 0;
     RectI box, buttons[3];
-    const int count = modal_dialog_geometry(
-        fb->width, fb->height, results, result_count, &box, buttons);
+    const int count = modal_dialog_geometry_h(
+        fb->width, fb->height, results, result_count, box_h, &box,
+        buttons);
     if (count == 0) return;
     ResolvedFont fallback = embedded_font();
     if (!font || !ResolvedFont_ok(font)) font = &fallback;
@@ -1598,8 +1612,9 @@ void draw_modal_dialog_ex(Framebuffer *fb, int bitmap_id,
             x, box.top + 2 + (caption_h - font_h) / 2, view, font, 15,
             sl_optional_u8_some(1));
     }
-    /* Body text between caption and buttons. */
-    draw_modal_body(fb, box, box.top + caption_h + 14,
+    /* Body text between caption (plus any picture reserve the
+     * caller blits into) and buttons. */
+    draw_modal_body(fb, box, box.top + caption_h + 14 + body_reserve,
                     buttons[0].top - 8, body, font);
     for (int i = 0; i < count; ++i) {
         panel_fill_rect(fb, buttons[i], 7);
@@ -1623,6 +1638,15 @@ void draw_modal_dialog_ex(Framebuffer *fb, int bitmap_id,
     if (stats) stats->objects_overlaid++;
 }
 
+void draw_modal_dialog_ex(Framebuffer *fb, int bitmap_id,
+                          const int results[3], int result_count,
+                          const char *title, const char *body,
+                          const ResolvedFont *font, int focus,
+                          PanelStats *stats) {
+    draw_modal_dialog_layout(fb, bitmap_id, results, result_count,
+                             title, body, font, focus, stats, 0, 0);
+}
+
 void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
                        const int results[3], int result_count,
                        PanelStats *stats) {
@@ -1631,14 +1655,22 @@ void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
                          stats);
 }
 
-int modal_dialog_hit(int surface_w, int surface_h,
-                     const int results[3], int result_count, int px,
-                     int py) {
+int modal_dialog_hit_h(int surface_w, int surface_h,
+                       const int results[3], int result_count,
+                       int box_h, int px, int py) {
     RectI box, buttons[3];
-    const int count = modal_dialog_geometry(
-        surface_w, surface_h, results, result_count, &box, buttons);
+    const int count = modal_dialog_geometry_h(
+        surface_w, surface_h, results, result_count, box_h, &box,
+        buttons);
     for (int i = 0; i < count; ++i)
         if (RectI_contains(buttons[i], px, py))
             return results ? results[i] : 1;
     return 0;
+}
+
+int modal_dialog_hit(int surface_w, int surface_h,
+                     const int results[3], int result_count, int px,
+                     int py) {
+    return modal_dialog_hit_h(surface_w, surface_h, results,
+                              result_count, 0, px, py);
 }

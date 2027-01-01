@@ -158,6 +158,7 @@ static void test_panel_background_no_fallthrough(void) {
     GameInputHandler_set_active_kind(&h, UiWindowKind_Populate,
                                      true);
     GameInputHandler_set_active_origin(&h, 123, 88);
+    GameInputHandler_set_edit_mode(&h, true); /* session 49: panel over edit */
     g_apply_tools = 0;
     /* Blank panel background (surface 320,150): no map tool. */
     press(&h, 320, 150);

@@ -501,6 +501,7 @@ static void test_game_keyboard(void) {
     obj.kind = UiWindowKind_EditRibbon;
     obj.rect.left=16; obj.rect.top=16; obj.rect.right=48; obj.rect.bottom=48;
     GameInputHandler_add_object(&f.input, &obj);
+    GameInputHandler_set_edit_mode(&f.input, true); /* session 49 */
     GameInputHandler_set_cursor_surface(&f.input, 640, 480);
     Win16_SetCursorPos(24, 24);
     const int speed0 = f.input.state.sim_speed;

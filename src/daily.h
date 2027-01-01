@@ -738,6 +738,12 @@ typedef struct DailyWorldIO {
     // 0x7500 percent change); gLastScore itself is in SimState.
     int32_t evaluation_score;
     int32_t evaluation_pct_change;
+    // Evaluation picture group counts ds:0x74aa + 4*i (18
+    // dwords) and picture visibility words ds:0x748a + 2*i
+    // (16 words, objects 0x1503..0x1512), filled by
+    // evaluation_group_counts (10:0xea1e, session 51).
+    int32_t eval_values[18];
+    int16_t eval_visible[16];
     // _gLeafMutantNum 14:0xa912 / _gMeatMutantNum 14:0xb338
     // (dwords, not in SimState; wrap at 0x5f5e0ff in randomize).
     int32_t leaf_mutant_num;
@@ -1056,6 +1062,21 @@ int32_t get_eco_score_year(DailyWorldIO *io, int16_t offset);
 // window id 0x1500 when redraw and the window is open).
 void update_evaluation(DailyWorldIO *io, int16_t redraw,
                        int16_t previous);
+// 10:0xea1e (called by _UpdateEvaluation after the diversity
+// stats): fill eval_values[18] (ds:0x74aa) and eval_visible[16]
+// (ds:0x748a) from the plant diversity table (8x8), animal
+// move diversity (4) and animal food diversity (6).  A
+// picture is visible only when its count exceeds 1; some
+// counts gate a second picture.  Original quirks preserved:
+// eval_values[1] sums plant row 1 twice, and the gated
+// counts (9, 14, 16) stay zero unless their gate count
+// exceeds 1.  Returns whether visibility changed vs the
+// incoming eval_visible (the original's return value).
+bool evaluation_group_counts(int16_t plant[8][8],
+                             int16_t move_div[4],
+                             int16_t food_div[6],
+                             int32_t values[18],
+                             int16_t visible[16]);
 
 // ---- Population -> prototype --------------------------------------
 // _GetSingleContinueSpeciesGenePool 3:0x678a (563 B) /

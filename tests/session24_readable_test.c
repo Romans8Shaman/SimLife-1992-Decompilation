@@ -184,7 +184,10 @@ static void test_modal(void) {
     {
         RectI box, buttons[3];
         const int ok[3] = {1, 0, 0};
-        modal_dialog_geometry(640, 480, ok, 1, &box, buttons);
+        /* Session 50: disaster boxes are 248px tall so the
+         * 180x148 WINGALF picture fits. */
+        modal_dialog_geometry_h(640, 480, ok, 1, 248, &box,
+                                buttons);
         const RectI body = RectI_make(box.left + 8, box.top + 30,
                                       box.right - 8,
                                       buttons[0].top - 8);

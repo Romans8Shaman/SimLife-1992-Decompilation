@@ -40,6 +40,7 @@ static int main_loop_lab_gauge_value(RectI rect, int px, int py);
 static void main_loop_close_window(MainLoop *self, int window_id);
 static void main_loop_on_menu_event(MainLoop *self, const MenuEvent *ev);
 static void main_loop_census_tutor(void *ctx, int tutor_id, int arg);
+static void main_loop_census_show_message(void *ctx, int32_t value);
 /* Session 15 helpers (defined with the panel/modal code below). */
 static bool main_loop_lab_resolve(MainLoop *self, uint8_t **proto,
                                   uint8_t **inner);
@@ -410,6 +411,9 @@ void MainLoop_init(MainLoop *self, SimState *sim, PcmSink *sink,
     self->species_popup_open = false;
     self->panel.census_hooks.tutor.fn = main_loop_census_tutor;
     self->panel.census_hooks.tutor.ctx = self;
+    self->panel.census_hooks.show_message.fn =
+        main_loop_census_show_message;
+    self->panel.census_hooks.show_message.ctx = self;
     self->panel.census_state.sim = sim;
     memset(&self->modal, 0, sizeof self->modal);
     self->modal.news_index = self->modal.news_event = -1;
@@ -491,6 +495,15 @@ static void main_loop_input_help_topic(void *ctx, int topic) {
 static void main_loop_census_tutor(void *ctx, int tutor_id, int arg) {
     MainLoop_tutor_response((MainLoop *)ctx, tutor_id,
                             (uint32_t)arg);
+}
+/* Session 50: Evaluation picture clicks called _ShowMessage
+ * (itoa(value)) into an unset hook, so every picture was a
+ * dead click despite the "Click on pictures" hint.  Present
+ * it as the OK-only general modal _ShowMessage uses. */
+static void main_loop_census_show_message(void *ctx, int32_t value) {
+    main_loop_modal_present((MainLoop *)ctx, MainModal_General,
+                            (int)value, -1, -1, 0x40,
+                            MainModalPending_EvalMessage);
 }
 static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev);
 static void main_loop_input_ui_event(void *ctx, const UiEvent *ev) {
@@ -1810,6 +1823,11 @@ void MainLoop_set_census_hooks(MainLoop *self,
     if (!self->panel.census_hooks.tutor.fn) {
         self->panel.census_hooks.tutor.fn = main_loop_census_tutor;
         self->panel.census_hooks.tutor.ctx = self;
+    }
+    if (!self->panel.census_hooks.show_message.fn) {
+        self->panel.census_hooks.show_message.fn =
+            main_loop_census_show_message;
+        self->panel.census_hooks.show_message.ctx = self;
     }
 }
 void MainLoop_set_census_overlay_data(MainLoop *self,
@@ -3135,6 +3153,18 @@ int MainLoop_dismiss_modal(MainLoop *self, int box_result) {
     }
     return return_value;
 }
+/* Session 50: disaster/news boxes are taller so the WINGALF
+ * picture (180x148 disaster art, 118x73 news) plus caption,
+ * body and OK button all fit; the 200px box rejected the
+ * disaster art outright (blank dialog) and the news picture
+ * was blitted over its body text.  Single source for draw +
+ * hit-test so the drawn OK button is the clicked one. */
+static int main_loop_modal_box_h(int kind) {
+    return (kind == MainModal_Disaster ||
+            kind == MainModal_DisasterOver)
+               ? 248
+               : 0;
+}
 static int main_loop_modal_results(const MainLoop *self,
                                    int results[3]) {
     if (self->modal.kind == MainModal_Disaster ||
@@ -3149,8 +3179,9 @@ bool MainLoop_on_modal_click(MainLoop *self, int x, int y,
     if (!self->modal.open) return false;
     int results[3];
     const int count = main_loop_modal_results(self, results);
-    const int hit =
-        modal_dialog_hit(surface_w, surface_h, results, count, x, y);
+    const int hit = modal_dialog_hit_h(
+        surface_w, surface_h, results, count,
+        main_loop_modal_box_h(self->modal.kind), x, y);
     if (hit == 0) {
         ++self->modal.blocked_inputs;
         return false;
@@ -4124,6 +4155,14 @@ static void modal_resolve_text(MainLoop *self, DrawContext *ctx,
             break;
         case MainModal_General:
             if (self->modal.pending ==
+                MainModalPending_EvalMessage) {
+                /* _ShowMessage(itoa(value)): the number is the
+                 * whole message in the lifted proc. */
+                char buf[32];
+                snprintf(buf, sizeof buf, "%d", self->modal.code);
+                sl_string_assign(title, "Evaluation");
+                sl_string_assign(body, buf);
+            } else if (self->modal.pending ==
                     MainModalPending_BuildInfo ||
                 self->modal.pending ==
                     MainModalPending_BuildVerify ||
@@ -4250,27 +4289,47 @@ bool MainLoop_draw_modal_ex(MainLoop *self, Framebuffer *fb,
     }
     PanelStats stats;
     PanelStats_init(&stats);
-    draw_modal_dialog_ex(fb, self->modal.bitmap_id, results, count,
-                         sl_string_cstr(&title),
-                         sl_string_cstr(&body), &font,
-                         self->modal.focus, &stats);
-    if (ctx && self->modal.bitmap_id > 0) {
-        /* Session 26: dialog bitmap art from user's WINGALF
-         * (DISASTERDLG WM_PAINT blits DGROUP paint bitmap). */
-        const Picture *pic =
+    const int box_h = main_loop_modal_box_h(self->modal.kind);
+    /* Session 26/50: dialog bitmap art from user's WINGALF
+     * (DISASTERDLG WM_PAINT blits DGROUP paint bitmap centred
+     * near the top, styled text below).  Resolve the picture
+     * before drawing so the body can start below it; the old
+     * 200x120 size guard rejected every 180x148 disaster
+     * picture, leaving a blank white dialog. */
+    const Picture *pic = NULL;
+    RectI box, btns[3];
+    const bool have_box =
+        modal_dialog_geometry_h(fb->width, fb->height, results,
+                                count, box_h, &box, btns) > 0;
+    if (ctx && self->modal.bitmap_id > 0 && have_box) {
+        const Picture *found =
             DrawContext_picture(ctx, self->modal.bitmap_id);
-        if (pic && pic->width <= 200 && pic->height <= 120) {
-            RectI box, btns[3];
-            if (modal_dialog_geometry(fb->width, fb->height, results,
-                                      count, &box, btns) > 0)
-                blit_picture(fb, pic, box.left + 12, box.top + 36,
-                             sl_optional_recti_some(RectI_make(
-                                 box.left + 4, box.top + 30,
-                                 box.right - 4, btns[0].top - 8)),
-                             pic->byte3 == 13
-                                 ? sl_optional_u8_some(13)
-                                 : sl_optional_u8_none());
-        }
+        if (found && found->width <= RectI_width(box) - 8 &&
+            found->height <= RectI_height(box) - 64)
+            pic = found;
+    }
+    const int font_h = font.height > 0 ? font.height
+                                       : EMBEDDED_FONT_CHAR_HEIGHT;
+    const int caption_h = font_h + 6;
+    const int pic_y = box.top + caption_h + 8;
+    const int body_reserve =
+        pic ? (pic_y + pic->height + 6) -
+                  (box.top + caption_h + 14)
+            : 0;
+    draw_modal_dialog_layout(fb, self->modal.bitmap_id, results,
+                             count, sl_string_cstr(&title),
+                             sl_string_cstr(&body), &font,
+                             self->modal.focus, &stats, box_h,
+                             body_reserve > 0 ? body_reserve : 0);
+    if (pic) {
+        const int pic_x =
+            box.left + (RectI_width(box) - pic->width) / 2;
+        blit_picture(fb, pic, pic_x, pic_y,
+                     sl_optional_recti_some(RectI_make(
+                         box.left + 4, box.top + caption_h + 2,
+                         box.right - 4, btns[0].top - 8)),
+                     pic->byte3 == 13 ? sl_optional_u8_some(13)
+                                      : sl_optional_u8_none());
     }
     sl_string_free(&title);
     sl_string_free(&body);
@@ -5953,6 +6012,8 @@ static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev) {
             MainLoop_tutor_response(self, 0x525, 0x96);
             MainLoop_close_panel(self);
             self->edit_mode = true;
+            if (self->input)
+                GameInputHandler_set_edit_mode(self->input, true);
             main_loop_open_window(self, window_id(UiWindowKind_Edit));
             return true;
         case 0x305: case 0x40b: /* _OpenMapWindow */
@@ -5963,6 +6024,8 @@ static bool main_loop_ribbon_event(MainLoop *self, const UiEvent *ev) {
             MainLoop_tutor_response(self, 0x4f2, 0x96);
             MainLoop_close_panel(self);
             self->edit_mode = false;
+            if (self->input)
+                GameInputHandler_set_edit_mode(self->input, false);
             main_loop_open_window(self, window_id(UiWindowKind_Map));
             return true;
         case 0x306: case 0x40c: /* _OpenBiologyLab */
@@ -6894,9 +6957,14 @@ static void main_loop_on_menu_event(MainLoop *self, const MenuEvent *ev) {
             MainLoop_tutor_response(self, 0x525, 0x96);
             MainLoop_close_panel(self);
             self->edit_mode = true;
-            if (self->input)
+            if (self->input) {
+                /* Session 49: Edit/Map are not panels; setting
+                 * them as the active kind shadowed the ribbon.
+                 * Foreground pair follows edit_mode instead. */
+                GameInputHandler_set_edit_mode(self->input, true);
                 GameInputHandler_set_active_kind(
-                    self->input, UiWindowKind_Edit, true);
+                    self->input, UiWindowKind_Edit, false);
+            }
             main_loop_open_window(self, window_id(UiWindowKind_Edit));
             break;
         case MenuAction_MapWindow:
@@ -6907,9 +6975,11 @@ static void main_loop_on_menu_event(MainLoop *self, const MenuEvent *ev) {
             MainLoop_tutor_response(self, 0x4f2, 0x96);
             MainLoop_close_panel(self);
             self->edit_mode = false;
-            if (self->input)
+            if (self->input) {
+                GameInputHandler_set_edit_mode(self->input, false);
                 GameInputHandler_set_active_kind(
-                    self->input, UiWindowKind_Map, true);
+                    self->input, UiWindowKind_Map, false);
+            }
             main_loop_open_window(self, window_id(UiWindowKind_Map));
             break;
         case MenuAction_ClimateLab:

@@ -279,8 +279,27 @@ void parse_fon(SlConstByteSpan bytes, FonFaceVec *out) {
     }
 }
 
+/* Session 50: WINGALF strings are MacRoman, the Gaia FON faces
+ * are Windows-charset.  MacRoman punctuation bytes rendered as
+ * unrelated accented letters (the Evaluation hint ended
+ * "info" + 0xc9, drawn as an e-acute instead of an ellipsis).
+ * Map the proven punctuation bytes to ASCII equivalents, as
+ * the embedded font already does.  NFNT faces are Mac fonts
+ * and keep their native glyphs. */
+static uint8_t fon_map_char(uint8_t ch) {
+    switch (ch) {
+        case 0xa5: return '*'; /* bullet */
+        case 0xaa: return 'T'; /* trademark */
+        case 0xc9: return '.'; /* ellipsis */
+        case 0xd0: case 0xd1: return '-'; /* en/em dash */
+        case 0xd2: case 0xd3: return '"'; /* curly quotes */
+        case 0xd4: case 0xd5: return '\''; /* curly apostrophes */
+        default: return ch;
+    }
+}
+
 static int fon_glyph_index(const FonFace *face, uint8_t ch) {
-    int index = (int)ch - face->first_char;
+    int index = (int)fon_map_char(ch) - face->first_char;
     if (index < 0 || index > face->last_char - face->first_char)
         index = (int)face->default_char - face->first_char;
     if (index < 0 || index >= (int)face->widths.size) return -1;

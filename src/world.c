@@ -2648,6 +2648,10 @@ static void DailyIoOwner_init(DailyIoOwner *owner, World *world) {
            sizeof owner->io.animal_food_diversity);
     owner->io.evaluation_score = w->evaluation_score;
     owner->io.evaluation_pct_change = w->evaluation_pct_change;
+    memcpy(owner->io.eval_values, w->eval_values,
+           sizeof owner->io.eval_values);
+    memcpy(owner->io.eval_visible, w->eval_visible,
+           sizeof owner->io.eval_visible);
     if (w->state.gAllStatsOn != 0 &&
         !census_buffer_alloc_all(
             &w->census_buffers,
@@ -2673,6 +2677,10 @@ static void DailyIoOwner_free(DailyIoOwner *owner) {
                sizeof w->animal_food_diversity);
         w->evaluation_score = owner->io.evaluation_score;
         w->evaluation_pct_change = owner->io.evaluation_pct_change;
+        memcpy(w->eval_values, owner->io.eval_values,
+               sizeof w->eval_values);
+        memcpy(w->eval_visible, owner->io.eval_visible,
+               sizeof w->eval_visible);
     }
     free(owner->plant_ptrs);
     owner->plant_ptrs = NULL;

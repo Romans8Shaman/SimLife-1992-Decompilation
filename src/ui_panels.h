@@ -667,12 +667,31 @@ bool species_lab_canvas_hit(RectI rect, int px, int py, int *out_x,
 int modal_dialog_geometry(int surface_w, int surface_h,
                           const int results[3], int result_count,
                           RectI *out_box, RectI buttons[3]);
+/* Session 50: box_h > 0 requests a taller box (disaster/news
+ * picture dialogs: the WINGALF art is 180x148 and did not fit
+ * the 200px box, so it was never drawn).  Draw, hit-test and
+ * geometry must all use the same box_h or drawn != clicked. */
+int modal_dialog_geometry_h(int surface_w, int surface_h,
+                            const int results[3], int result_count,
+                            int box_h, RectI *out_box,
+                            RectI buttons[3]);
 const char *modal_button_label(int result_id);
 void draw_modal_dialog_ex(Framebuffer *fb, int bitmap_id,
                           const int results[3], int result_count,
                           const char *title, const char *body,
                           const ResolvedFont *font, int focus,
                           PanelStats *stats);
+/* Session 50: as draw_modal_dialog_ex, with an explicit box
+ * height and a picture reserve: body text starts body_reserve
+ * px lower, below the picture the caller blits (pre-fix the
+ * news picture was blitted over the body text). */
+void draw_modal_dialog_layout(Framebuffer *fb, int bitmap_id,
+                              const int results[3],
+                              int result_count, const char *title,
+                              const char *body,
+                              const ResolvedFont *font, int focus,
+                              PanelStats *stats, int box_h,
+                              int body_reserve);
 void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
                        const int results[3], int result_count,
                        PanelStats *stats);
@@ -680,5 +699,8 @@ void draw_modal_dialog(Framebuffer *fb, int bitmap_id,
 int modal_dialog_hit(int surface_w, int surface_h,
                      const int results[3], int result_count, int px,
                      int py);
+int modal_dialog_hit_h(int surface_w, int surface_h,
+                       const int results[3], int result_count,
+                       int box_h, int px, int py);
 
 #endif /* SIMLIFE_UI_PANELS_H */

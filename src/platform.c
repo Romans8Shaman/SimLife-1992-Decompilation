@@ -2029,6 +2029,130 @@ int vk_from_backend_key(PlatformBackend backend, int key) {
     }
 }
 
+
+/* Session 52: --key name parser (see platform.h). */
+static bool key_name_eq(const char *a, size_t len, const char *b) {
+    size_t i;
+    if (strlen(b) != len) return false;
+    for (i = 0; i < len; ++i) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+bool platform_parse_key_name(const char *name, int *vk_out,
+                             int *modifiers_out,
+                             uint32_t *character_out) {
+    static const struct { const char *name; int vk; uint32_t ch; }
+    kNamed[] = {
+        {"esc", 0x1b, 0x1b}, {"escape", 0x1b, 0x1b},
+        {"enter", 0x0d, 0x0d}, {"return", 0x0d, 0x0d},
+        {"tab", 0x09, 0x09}, {"space", 0x20, ' '},
+        {"backspace", 0x08, 0x08}, {"delete", 0x2e, 0},
+        {"del", 0x2e, 0}, {"insert", 0x2d, 0}, {"ins", 0x2d, 0},
+        {"home", 0x24, 0}, {"end", 0x23, 0},
+        {"pageup", 0x21, 0}, {"pagedown", 0x22, 0},
+        {"pgup", 0x21, 0}, {"pgdn", 0x22, 0},
+        {"left", 0x25, 0}, {"right", 0x27, 0},
+        {"up", 0x26, 0}, {"down", 0x28, 0},
+        {"capslock", 0x14, 0}, {"numlock", 0x90, 0},
+        /* Session 53: bare modifiers, for --key-down shift
+         * holds.  The modifier bit itself is added below. */
+        {"shift", 0x10, 0}, {"ctrl", 0x11, 0},
+        {"control", 0x11, 0}, {"alt", 0x12, 0},
+        {"pause", 0x13, 0}, {"printscreen", 0x2c, 0},
+        {"menu", 0x5d, 0},
+        {"f1", 0x70, 0}, {"f2", 0x71, 0}, {"f3", 0x72, 0},
+        {"f4", 0x73, 0}, {"f5", 0x74, 0}, {"f6", 0x75, 0},
+        {"f7", 0x76, 0}, {"f8", 0x77, 0}, {"f9", 0x78, 0},
+        {"f10", 0x79, 0}, {"f11", 0x7a, 0}, {"f12", 0x7b, 0},
+        {"kp0", 0x60, 0}, {"kp1", 0x61, 0}, {"kp2", 0x62, 0},
+        {"kp3", 0x63, 0}, {"kp4", 0x64, 0}, {"kp5", 0x65, 0},
+        {"kp6", 0x66, 0}, {"kp7", 0x67, 0}, {"kp8", 0x68, 0},
+        {"kp9", 0x69, 0},
+        {"minus", 0xbd, '-'}, {"plus", 0xbb, '+'},
+        {"comma", 0xbc, ','}, {"period", 0xbe, '.'},
+        {"slash", 0xbf, '/'},
+    };
+    int modifiers = 0;
+    const char *p;
+    size_t len, i;
+    if (!name || !*name) return false;
+    /* Modifier prefixes, any order, each at most once. */
+    for (;;) {
+        const char *plus = strchr(name, '+');
+        size_t tok;
+        if (!plus || plus == name) break;
+        /* A trailing single '+' is the plus key itself. */
+        if (plus[1] == '\0') break;
+        tok = (size_t)(plus - name);
+        if (key_name_eq(name, tok, "ctrl") ||
+            key_name_eq(name, tok, "control")) {
+            if (modifiers & kModControl) return false;
+            modifiers |= kModControl;
+        } else if (key_name_eq(name, tok, "alt")) {
+            if (modifiers & kModAlt) return false;
+            modifiers |= kModAlt;
+        } else if (key_name_eq(name, tok, "shift")) {
+            if (modifiers & kModShift) return false;
+            modifiers |= kModShift;
+        } else {
+            break;
+        }
+        name = plus + 1;
+        if (!*name) return false;
+    }
+    p = name;
+    len = strlen(p);
+    for (i = 0; i < sizeof kNamed / sizeof kNamed[0]; ++i) {
+        if (key_name_eq(p, len, kNamed[i].name)) {
+            if (vk_out) *vk_out = kNamed[i].vk;
+            /* Bare modifier key: its own bit is down. */
+            if (kNamed[i].vk == 0x10) modifiers |= kModShift;
+            else if (kNamed[i].vk == 0x11)
+                modifiers |= kModControl;
+            else if (kNamed[i].vk == 0x12) modifiers |= kModAlt;
+            if (modifiers_out) *modifiers_out = modifiers;
+            if (character_out)
+                *character_out =
+                    (modifiers & (kModControl | kModAlt))
+                        ? 0 : kNamed[i].ch;
+            return true;
+        }
+    }
+    if (len == 1) {
+        unsigned char ch = (unsigned char)p[0];
+        int vk;
+        uint32_t character = ch;
+        if (ch >= 'a' && ch <= 'z') vk = ch - 'a' + 'A';
+        else if (ch >= 'A' && ch <= 'Z') {
+            vk = ch;
+            /* Typed capital implies Shift -- but not in a
+             * Ctrl/Alt chord, where "ctrl+M" is how the chord
+             * is written, not Ctrl+Shift+M. */
+            if (!(modifiers & (kModControl | kModAlt)))
+                modifiers |= kModShift;
+        } else if (ch >= '0' && ch <= '9') vk = ch;
+        else {
+            /* Punctuation: reuse the SDL->VK OEM mapping. */
+            vk = vk_from_backend_key(PlatformBackend_Sdl, ch);
+            if (vk == ch && ch != ' ') return false;
+            if (strchr("!@#$%^&*()_+{}|:\"<>?~", ch) &&
+                !(modifiers & (kModControl | kModAlt)))
+                modifiers |= kModShift;
+        }
+        if (modifiers & (kModControl | kModAlt)) character = 0;
+        else if ((modifiers & kModShift) && ch >= 'a' && ch <= 'z')
+            character = (uint32_t)(ch - 'a' + 'A');
+        if (vk_out) *vk_out = vk;
+        if (modifiers_out) *modifiers_out = modifiers;
+        if (character_out) *character_out = character;
+        return true;
+    }
+    return false;
+}
+
 static void pack_xy(PlatformTranslatedInput *out,
                     const PlatformEvent *event) {
     out->l_param = (intptr_t)(((uint32_t)(uint16_t)event->y << 16) |

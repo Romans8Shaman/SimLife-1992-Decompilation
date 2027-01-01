@@ -2844,11 +2844,116 @@ int32_t get_eco_score_year(DailyWorldIO *io, int16_t offset) {
                                               offset));
 }
 
+/* 10:0xea1e: evaluation picture group counts.  Plant rows are
+ * _gPlantDiversity 14:0xddd2 (8 rows x 8 words), move counts
+ * _gAnimalMoveDiversity 14:0xd316, food counts
+ * _gAnimalFoodDiversity 14:0xb496.  All sums are unsigned
+ * 16-bit words accumulated into 32-bit dwords (dx zeroed). */
+static int32_t eval_plant_row(int16_t plant[8][8], int row) {
+    uint32_t sum = 0;
+    for (int col = 0; col < 8; ++col)
+        sum += (uint16_t)plant[row][col];
+    return (int32_t)sum;
+}
+static int32_t eval_plant_col(int16_t plant[8][8], int col) {
+    uint32_t sum = 0;
+    for (int row = 0; row < 8; ++row)
+        sum += (uint16_t)plant[row][col];
+    return (int32_t)sum;
+}
+bool evaluation_group_counts(int16_t plant[8][8],
+                             int16_t move_div[4],
+                             int16_t food_div[6],
+                             int32_t values[18],
+                             int16_t visible[16]) {
+    if (!plant || !move_div || !food_div || !values || !visible)
+        return false;
+    int16_t prev[16];
+    memcpy(prev, visible, sizeof prev);
+    for (int i = 0; i < 18; ++i) values[i] = 0;
+    for (int i = 0; i < 16; ++i) visible[i] = 0;
+    /* Plant-row groups; visible[i] follows values[i] > 1 for
+     * i in 0..4 (ds:0x748a..0x7492).  values[1] counts plant
+     * row 1 twice in the original (two identical loops at
+     * 10:0xeb31 and 10:0xeb48); preserved. */
+    values[0] = eval_plant_row(plant, 2) + eval_plant_row(plant, 6);
+    values[1] = 2 * eval_plant_row(plant, 1);
+    values[2] = eval_plant_row(plant, 0);
+    values[3] = eval_plant_row(plant, 4);
+    values[4] = eval_plant_row(plant, 3) + eval_plant_row(plant, 7);
+    for (int i = 0; i < 5; ++i)
+        if ((uint32_t)values[i] > 1) visible[i] = 1;
+    /* Move groups: values[5]=move[1], [7]=move[0],
+     * [6]=move[2], [8]=move[3] (object order swaps 6/7). */
+    values[5] = (uint16_t)move_div[1];
+    if ((uint32_t)values[5] > 1) visible[5] = 1;
+    values[7] = (uint16_t)move_div[0];
+    if ((uint32_t)values[7] > 1) visible[6] = 1;
+    values[6] = (uint16_t)move_div[2];
+    if ((uint32_t)values[6] > 1) {
+        /* Gated count: plant rows 0 + 4; lights pictures 2
+         * and 7 (ds:0x748e and ds:0x7498). */
+        values[9] = eval_plant_row(plant, 0) +
+                    eval_plant_row(plant, 4);
+        if ((uint32_t)values[9] > 1) {
+            visible[2] = 1;
+            visible[7] = 1;
+        }
+    }
+    values[8] = (uint16_t)move_div[3];
+    if ((uint32_t)values[8] > 1) visible[8] = 1;
+    /* Food groups: [10]=food[5], [11]=food[4], [12]=food[0],
+     * [13]=food[1], [15]=food[2], [17]=food[3]. */
+    values[10] = (uint16_t)food_div[5];
+    if ((uint32_t)values[10] > 1) visible[9] = 1;
+    values[11] = (uint16_t)food_div[4];
+    if ((uint32_t)values[11] > 1) visible[10] = 1;
+    values[12] = (uint16_t)food_div[0];
+    if ((uint32_t)values[12] > 1) visible[11] = 1;
+    values[13] = (uint16_t)food_div[1];
+    if ((uint32_t)values[13] > 1) {
+        /* Gated count: plant columns 3 + 7; lights pictures
+         * 1 and 12 (ds:0x748c and ds:0x74a2).  This is the
+         * alternate value _ProcEvaluation shows for object
+         * 0x1504 when values[1] < 2. */
+        values[14] = eval_plant_col(plant, 3) +
+                     eval_plant_col(plant, 7);
+        if ((uint32_t)values[14] > 1) {
+            visible[1] = 1;
+            visible[12] = 1;
+        }
+    }
+    values[15] = (uint16_t)food_div[2];
+    if ((uint32_t)values[15] > 1) {
+        /* Gated count: plant columns 0..3; lights pictures
+         * 13 and 14 (ds:0x74a4 and ds:0x74a6). */
+        values[16] = eval_plant_col(plant, 0) +
+                     eval_plant_col(plant, 1) +
+                     eval_plant_col(plant, 2) +
+                     eval_plant_col(plant, 3);
+        if ((uint32_t)values[16] > 1) {
+            visible[13] = 1;
+            visible[14] = 1;
+        }
+    }
+    values[17] = (uint16_t)food_div[3];
+    if ((uint32_t)values[17] > 1) visible[15] = 1;
+    for (int i = 0; i < 16; ++i)
+        if (visible[i] != prev[i]) return true;
+    return false;
+}
+
 void update_evaluation(DailyWorldIO *io, int16_t redraw,
                        int16_t previous) {
     if (!io) return;
     get_animal_diversity_stats(io);
     get_plant_diversity_stats(io);
+    /* 10:0xea1e group counts, after the diversity stats and
+     * before the score (original call order at 10:0xd9f0). */
+    evaluation_group_counts(io->plant_diversity,
+                            io->animal_move_diversity,
+                            io->animal_food_diversity,
+                            io->eval_values, io->eval_visible);
     uint32_t animal_nz = 0, plant_nz = 0;
     for (int r = 0; r < 4; ++r)
         for (int col = 0; col < 6; ++col)

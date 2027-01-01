@@ -47,6 +47,10 @@ void GameInputHandler_init(GameInputHandler *self, SimState *sim,
     self->active_origin_y = 0;
     self->cursor_surface_w = 0;
     self->cursor_surface_h = 0;
+    memset(self->kind_origin_x, 0, sizeof self->kind_origin_x);
+    memset(self->kind_origin_y, 0, sizeof self->kind_origin_y);
+    self->edit_mode = false;
+    self->press_was_selected = false;
 }
 
 void GameInputHandler_free(GameInputHandler *self) {
@@ -65,6 +69,10 @@ void GameInputHandler_free(GameInputHandler *self) {
     self->active_origin_y = 0;
     self->cursor_surface_w = 0;
     self->cursor_surface_h = 0;
+    memset(self->kind_origin_x, 0, sizeof self->kind_origin_x);
+    memset(self->kind_origin_y, 0, sizeof self->kind_origin_y);
+    self->edit_mode = false;
+    self->press_was_selected = false;
 }
 
 void GameInputHandler_set_cheat_codes(GameInputHandler *self,
@@ -103,14 +111,48 @@ UiObject *GameInputHandler_find_object(GameInputHandler *self, int x, int y,
  * client coords).  With no panel, only the always-open
  * Edit/Map/ribbon kinds (0,1,3,4) are hit-testable; kinds
  * outside the known window enum (drawn-object registration
- * encodes resource ids there) pass through. */
+ * encodes resource ids there) pass through.
+ *
+ * Session 49: the always-open kinds are drawn at their window
+ * rect + client_rect but were hit-tested at client_rect, so
+ * every ribbon button/layer/tool click landed a window origin
+ * (20px up, plus 7px left on the edit ribbon) from the drawn
+ * control; and both ribbon pairs plus both main windows were
+ * hit-testable at once, so the hidden edit ribbon shadowed
+ * every map layer column and the Edit/Map window object (set
+ * as the "active panel" by menu opens) shadowed the ribbon.
+ * Now: only the foreground pair for edit_mode is hit-testable,
+ * translated by its drawn origin, ribbon before main window;
+ * emitted coords are client coords for every kind. */
+static UiObject *input_find_kind_translated(GameInputHandler *self,
+                                            UiWindowKind kind,
+                                            int x, int y,
+                                            int *out_x, int *out_y) {
+    const int cx = x - self->kind_origin_x[(int)kind];
+    const int cy = y - self->kind_origin_y[(int)kind];
+    UiObject *obj = GameInputHandler_find_object(self, cx, cy, &kind);
+    if (obj) { *out_x = cx; *out_y = cy; }
+    return obj;
+}
 static UiObject *input_find_object_preferred(GameInputHandler *self,
                                              int *x, int *y) {
-    if (self->has_active_kind) {
+    const UiWindowKind ribbon = self->edit_mode
+                                    ? UiWindowKind_EditRibbon
+                                    : UiWindowKind_MapRibbon;
+    const UiWindowKind main_win = self->edit_mode
+                                      ? UiWindowKind_Edit
+                                      : UiWindowKind_Map;
+    const bool panel_active =
+        self->has_active_kind &&
+        self->active_kind != UiWindowKind_Edit &&
+        self->active_kind != UiWindowKind_Map &&
+        self->active_kind != UiWindowKind_MapRibbon &&
+        self->active_kind != UiWindowKind_EditRibbon;
+    if (panel_active) {
         /* Session 27: panel first (translated), then the
-         * always-open ribbon/edit/map kinds at surface coords.
-         * The old exclusive filter killed the ribbon whenever
-         * a panel (or Map/Edit via menu) was active. */
+         * foreground ribbon/main window.  The old exclusive
+         * filter killed the ribbon whenever a panel was
+         * active. */
         int px = *x - self->active_origin_x;
         int py = *y - self->active_origin_y;
         UiObject *obj = GameInputHandler_find_object(
@@ -121,8 +163,8 @@ static UiObject *input_find_object_preferred(GameInputHandler *self,
          * no selectable object) must not fall through to the
          * Edit/Map window behind it -- live-driving Populate
          * showed blank-area clicks applying the map tool
-         * through the dialog.  Ribbon kinds stay reachable
-         * (they sit above the panels).  The frame object is
+         * through the dialog.  The ribbon stays reachable
+         * (it sits above the panels).  The frame object is
          * registered invisible (not selectable), so test its
          * rect directly. */
         bool inside_panel = false;
@@ -134,22 +176,21 @@ static UiObject *input_find_object_preferred(GameInputHandler *self,
                 py < o->rect.bottom)
                 inside_panel = true;
         }
-        for (size_t i = self->objects.size; i > 0; --i) {
-            UiObject *o = &self->objects.data[i - 1];
-            if (o->kind != UiWindowKind_Edit &&
-                o->kind != UiWindowKind_Map &&
-                o->kind != UiWindowKind_MapRibbon &&
-                o->kind != UiWindowKind_EditRibbon)
-                continue;
-            if (inside_panel &&
-                (o->kind == UiWindowKind_Edit ||
-                 o->kind == UiWindowKind_Map))
-                continue;
-            if (UiObject_contains(o, *x, *y)) return o;
+        obj = input_find_kind_translated(self, ribbon, *x, *y, x, y);
+        if (obj) return obj;
+        if (!inside_panel) {
+            obj = input_find_kind_translated(self, main_win, *x, *y,
+                                             x, y);
+            if (obj) return obj;
         }
         *x = px; *y = py;
         return NULL;
     }
+    UiObject *obj =
+        input_find_kind_translated(self, ribbon, *x, *y, x, y);
+    if (obj) return obj;
+    obj = input_find_kind_translated(self, main_win, *x, *y, x, y);
+    if (obj) return obj;
     for (size_t i = self->objects.size; i > 0; --i) {
         UiObject *o = &self->objects.data[i - 1];
         if (((o->kind >= UiWindowKind_Edit &&
@@ -160,6 +201,11 @@ static UiObject *input_find_object_preferred(GameInputHandler *self,
             o->kind != UiWindowKind_MapRibbon &&
             o->kind != UiWindowKind_EditRibbon)
             continue; /* closed panel/lab/census window */
+        if (o->kind == UiWindowKind_Edit ||
+            o->kind == UiWindowKind_Map ||
+            o->kind == UiWindowKind_MapRibbon ||
+            o->kind == UiWindowKind_EditRibbon)
+            continue; /* hidden pair member, handled above */
         if (UiObject_contains(o, *x, *y)) return o;
     }
     return NULL;
@@ -214,15 +260,38 @@ static void input_apply_tool_selection(GameInputHandler *self, int object_id,
             self->sim->gBioSelectEditOnBool =
                 self->sim->gBioSelectEditOnBool == 0 ? -1 : 0;
             if (self->sim->gBioSelectEditOnBool == 0 &&
-                self->sim->gBioEditTool == 1)
+                self->sim->gBioEditTool == 1) {
                 self->sim->gBioEditTool = 9999;
+                self->state.edit_tool_str_index = 0x16;
+                for (size_t i = 0; i < self->objects.size; ++i)
+                    if (self->objects.data[i].id == 0x415)
+                        self->objects.data[i].selected = false;
+            }
         } else {
             self->sim->gWaterEditOnBool =
                 self->sim->gWaterEditOnBool == 0 ? -1 : 0;
             if (self->sim->gWaterEditOnBool == 0 &&
-                self->sim->gBioEditTool == 0x16)
+                self->sim->gBioEditTool == 0x16) {
                 self->sim->gBioEditTool = 9999;
+                self->state.edit_tool_str_index = 0x16;
+                for (size_t i = 0; i < self->objects.size; ++i)
+                    if (self->objects.data[i].id == 0x416)
+                        self->objects.data[i].selected = false;
+            }
         }
+        return;
+    }
+    /* Session 49 (_ProcRibbonEvent, session-26 ribbon map):
+     * re-clicking the selected tool button deselects it --
+     * tool 9999 (no tool), str index 0x16, cursor 0.  The
+     * bio-select button (0x415) is the exception: it pops up
+     * its submode menu instead.  press_was_selected is the
+     * button state before this press toggled it. */
+    if (self->press_was_selected && object_id != 0x415 &&
+        self->sim->gBioEditTool == (int16_t)t->tool) {
+        self->sim->gBioEditTool = 9999;
+        self->state.edit_tool_str_index = 0x16;
+        self->state.cursor_num = 0;
         return;
     }
     self->sim->gBioEditTool = (int16_t)t->tool;
@@ -273,6 +342,39 @@ static void input_route_object_event(GameInputHandler *self,
                 GameInputHandler_toggle_pause(self);
                 self->sim->gLastDawdleTime =
                     (int32_t)Win16_GetTickCount() / 55;
+            }
+            return;
+        }
+        if (ev->object_id >= 0x42e && ev->object_id <= 0x430) {
+            /* Session 49: terrain caption columns toggle the
+             * pair's edit-on bool; turning it off while its
+             * tool is active deselects the tool (9999).
+             * 0x42e temp, 0x42f moist, 0x430 hill
+             * (session-26 ribbon map).  Pre-fix these drawn
+             * columns were dead clicks. */
+            int16_t *boolp =
+                ev->object_id == 0x42e ? &self->sim->gTempEditOnBool
+                : ev->object_id == 0x42f
+                    ? &self->sim->gMoistEditOnBool
+                    : &self->sim->gHillEditOnBool;
+            *boolp = *boolp == 0 ? -1 : 0;
+            const int tool = self->sim->gBioEditTool;
+            const bool pair_tool =
+                (ev->object_id == 0x42e &&
+                 (tool == 0x7d5 || tool == 0x7d7)) ||
+                (ev->object_id == 0x42f &&
+                 (tool == 0x7d1 || tool == 0x7d3)) ||
+                (ev->object_id == 0x430 &&
+                 (tool == 0x7d9 || tool == 0x7db));
+            if (*boolp == 0 && pair_tool) {
+                self->sim->gBioEditTool = 9999;
+                self->state.edit_tool_str_index = 0x16;
+                self->state.cursor_num = 0;
+                for (size_t i = 0; i < self->objects.size; ++i)
+                    if (self->objects.data[i].kind ==
+                            UiWindowKind_EditRibbon &&
+                        self->objects.data[i].group == 4)
+                        self->objects.data[i].selected = false;
             }
             return;
         }
@@ -451,6 +553,7 @@ static Win16_Long input_on_mouse_button(GameInputHandler *self, const Win16Msg *
      * +0x20 group (re-clicking a selected radio object toggles it
      * off unless the +0x25 bit2 guard is set); flash objects pulse;
      * hold objects stay selected until button-up. */
+    self->press_was_selected = obj->selected;
     if (msg->message == kWmLButtonDown && (obj->flags24 & kObjSelectable)) {
         if (obj->flags24 & kObjAutoToggle) {
             if ((obj->flags24 & kObjRadio) &&
@@ -600,6 +703,7 @@ static Win16_Long input_on_key_down(GameInputHandler *self, const Win16Msg *msg,
                                    cx, cy);
         return 0;
     }
+    self->press_was_selected = obj->selected;
     if (obj->flags24 & kObjSelectable) obj->selected = true;
     input_emit_event(self, obj, cx, cy, kEventLeftDown, vk);
     return 0;

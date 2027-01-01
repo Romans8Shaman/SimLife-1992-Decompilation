@@ -491,6 +491,11 @@ static void test_mainloop_census_clicks(void) {
     CHECK(click_obj(&f, UiWindowKind_Evaluation, 0x1503, 0, 0,
                     false, false, false));
     CHECK(f.loop.panel.last_census_result.message_value == 42);
+    /* Session 50: the picture click now presents the
+     * _ShowMessage modal (was a dead click); dismiss it before
+     * driving further panels. */
+    CHECK(f.loop.modal.open);
+    MainLoop_dismiss_modal(&f.loop, 1);
     CHECK(MainLoop_open_panel(&f.loop, MainPanel_CensusMortality));
     f.sim.gMortAllDeathsUp = 0;
     CHECK(click_obj(&f, UiWindowKind_CensusMortality, 0x1803, 0, 0,
