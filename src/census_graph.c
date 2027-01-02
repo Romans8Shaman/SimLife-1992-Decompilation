@@ -1551,15 +1551,26 @@ uint32_t census_evaluation_score(int animal_diversity,
 
 int census_evaluation_rating_ptr(uint32_t score,
                                  int32_t percent_change) {
+    /* Helper 10:0xf2c6 [V, session 54]: thresholds compare
+     * the u32 score at ds:0x74f2; 80000 is 0x13880 (hi 1,
+     * lo 0x3880), not 100000. */
     static const uint32_t kThresholds[6] = {500, 2000, 20000,
-                                            100000, 200000,
+                                            80000, 200000,
                                             400000};
     int band = 0;
     while (band < 6 && score >= kThresholds[band]) ++band;
     const int base = percent_change >= 1    ? 15
-                     : percent_change <= -4 ? 8
-                                            : 1;
+                     : percent_change <= -3 ? 1
+                                            : 8;
     return base + band;
+}
+
+int census_evaluation_arrow_pic(int32_t percent_change) {
+    /* 10:0xef70 [V]: >= 1 loads picture 0x1cc2, <= -3 loads
+     * 0x1cc1 (db_LoadObject(id, 2, 1)), -2..0 draws none. */
+    if (percent_change >= 1) return 0x1cc2;
+    if (percent_change <= -3) return 0x1cc1;
+    return 0;
 }
 
 int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
@@ -1589,83 +1600,74 @@ int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
         if (data->object_visible[i]) drawn++;
         if (stats) stats->objects_overlaid++;
     }
-    /* Score/diversity bars in the largest type-1 custom object
-     * [H], following the edit-window selection precedent. */
-    RectI best = RectI_make(0, 0, -1, -1);
-    for (size_t i = 0; i < window->objects.size; ++i) {
-        const ObjectDef *o = &window->objects.data[i];
-        if (o->type != 1) continue;
-        const RectI r = RectI_make(origin_x + o->client_rect[0],
-                                   origin_y + o->client_rect[1],
-                                   origin_x + o->client_rect[2],
-                                   origin_y + o->client_rect[3]);
-        if (RectI_width(r) * RectI_height(r) >
-            RectI_width(best) * RectI_height(best))
-            best = r;
-    }
-    if (!RectI_empty(best)) {
-        panel_fill_rect(fb, best, 8);
-        panel_outline_rect(fb, best, 0, 1);
-        const int w = RectI_width(best) - 2;
-        const int aw = census_proportion_width(
-            (uint32_t)data->animal_diversity, 24, w);
-        const int pw = census_proportion_width(
-            (uint32_t)data->plant_diversity, 64, w);
-        panel_fill_rect(fb,
-                        RectI_make(best.left + 1, best.top + 2,
-                                   best.left + aw, best.top + 9),
-                        1);
-        panel_fill_rect(fb,
-                        RectI_make(best.left + 1, best.top + 12,
-                                   best.left + pw, best.top + 19),
-                        2);
-        /* Table-1020 text block [H geometry; draw helper
-         * 10:0xef70 unlifted]: four lines ending at the
-         * score box bottom so none clip. */
-        char buf[160];
-        const ResolvedFont font = resolve_font(&ctx->fonts, 0);
-        /* Session 50: 58px clipped the fourth line's descenders
-         * (hint sat on the box bottom edge); 66px fits four
-         * 14px lines plus padding. */
-        const RectI text_rect = RectI_make(
-            best.left - 150 > origin_x ? best.left - 150
-                                       : origin_x,
-            best.bottom - 66, best.right, best.bottom);
-        panel_fill_rect(fb, text_rect, 7);
-        panel_outline_rect(fb, text_rect, 0, 1);
-        int ty = text_rect.top + 2;
-        snprintf(buf, sizeof buf, "%s %lu (%ld)",
-                 data->score_label ? data->score_label : "Score:",
-                 (unsigned long)data->score,
-                 (long)data->percent_change);
-        draw_text_clipped(fb, text_rect, text_rect.left + 2, ty,
-                          sl_string_view(buf), &font, 0,
+    /* Draw helper 10:0xef70 lifted (session 54): the text
+     * block is object 0x1513's rect, font 2, fore colour 4.
+     * Each of the first three lines prints its label at the
+     * rect left, clears [left+label_width+4, right] x
+     * [y, y+12] to colour 8, then prints the value there.
+     * Lines are 12px apart.  The fourth line is the hint in
+     * colour 13, or a colour-8 clear of [value_x, right] x
+     * [y, y+10] when there is no life (hint NULL).  The
+     * background fill of the whole rect to colour 8 stands
+     * in for the group-object background the original draws
+     * under the helper (its clears are colour 8); the score
+     * format literal at ds:0x2b52 is unrecovered, plain
+     * decimal is used. */
+    RectI rect;
+    if (!census_object_rect(window, 0x1513, origin_x, origin_y,
+                            &rect))
+        return drawn;
+    panel_fill_rect(fb, rect, 8);
+    const ResolvedFont font = resolve_font(&ctx->fonts, 2);
+    char buf[64];
+    snprintf(buf, sizeof buf, "%lu", (unsigned long)data->score);
+    const char *labels[3] = {
+        data->score_label ? data->score_label : "Score:",
+        data->rating_label ? data->rating_label : "Rating:",
+        data->status_label ? data->status_label : "Status:"};
+    const char *values[3] = {buf, data->rating_title,
+                             data->status_text};
+    int value_x = rect.left;
+    for (int line = 0; line < 3; ++line) {
+        const int y = rect.top + line * 12;
+        draw_text_clipped(fb, rect, rect.left, y,
+                          sl_string_view(labels[line]), &font, 4,
                           sl_optional_u8_none());
-        ty += 14;
-        if (data->rating_title) {
-            snprintf(buf, sizeof buf, "%s %s",
-                     data->rating_label ? data->rating_label
-                                        : "Rating:",
-                     data->rating_title);
-            draw_text_clipped(fb, text_rect, text_rect.left + 2,
-                              ty, sl_string_view(buf), &font, 0,
-                              sl_optional_u8_none());
-            ty += 14;
-        }
-        if (data->status_label) {
-            draw_text_clipped(fb, text_rect, text_rect.left + 2,
-                              ty, sl_string_view(data->status_label),
-                              &font, 0, sl_optional_u8_none());
-            ty += 14;
-        }
-        if (data->hint) {
-            draw_text_clipped(fb, text_rect, text_rect.left + 2,
-                              ty, sl_string_view(data->hint),
-                              &font, 0, sl_optional_u8_none());
-        }
-        if (stats) stats->objects_overlaid++;
-        drawn++;
+        value_x = rect.left +
+                  text_width(&font, sl_string_view(labels[line])) +
+                  4;
+        if (value_x < rect.right)
+            panel_fill_rect(
+                fb, RectI_make(value_x, y, rect.right, y + 12), 8);
+        if (values[line])
+            draw_text_clipped(fb, rect, value_x, y,
+                              sl_string_view(values[line]), &font,
+                              4, sl_optional_u8_none());
     }
+    /* Trend arrow right-aligned on the score line [V]:
+     * x = rect.right - picture width, y = rect.top. */
+    const int arrow = census_evaluation_arrow_pic(
+        data->percent_change);
+    if (arrow != 0) {
+        const Picture *pic = DrawContext_picture(ctx, arrow);
+        if (pic && !Picture_empty(pic))
+            blit_picture(fb, pic, rect.right - pic->width,
+                         rect.top, sl_optional_recti_some(rect),
+                         sl_optional_u8_some(13));
+    }
+    const int hint_y = rect.top + 36;
+    if (data->hint) {
+        draw_text_clipped(fb, rect, rect.left, hint_y,
+                          sl_string_view(data->hint), &font, 13,
+                          sl_optional_u8_none());
+    } else if (value_x < rect.right) {
+        panel_fill_rect(
+            fb,
+            RectI_make(value_x, hint_y, rect.right, hint_y + 10),
+            8);
+    }
+    if (stats) stats->objects_overlaid++;
+    drawn++;
     return drawn;
 }
 
@@ -3497,15 +3499,24 @@ static void proc_evaluation(ProcCtx *c) {
     if (!c->st->eval_visible[obj - 0x1503]) return;
     c->r.handled = true;
     int idx = kIndex[obj - 0x1503];
-    /* DAT_74b0==0 && DAT_74ae<2 -> DAT_74e2 [V]. */
+    /* DAT_74b0==0 && DAT_74ae<2 -> DAT_74e2 [V].  Session 55:
+     * each case also pushes its table-1020 group phrase --
+     * ptr25+i for object 0x1503+i, ptr43 for the alternate
+     * above -- and the shared tail at 10:0xe197 calls
+     * _ShowMessage(ptr41, itoa(value), group ptr, seg14:
+     * 0xca88 empty string). */
+    int ptr = 25 + (obj - 0x1503);
     if (obj == 0x1504 && c->st->eval_flag_74b0 == 0 &&
-        c->st->eval_values[1] < 2)
+        c->st->eval_values[1] < 2) {
         idx = 14; /* 0x74e2 */
+        ptr = 43;
+    }
     c->r.has_message = true;
     c->r.message_value = c->st->eval_values[idx];
+    c->r.message_ptr = ptr;
     if (c->hooks && c->hooks->show_message.fn)
         c->hooks->show_message.fn(c->hooks->show_message.ctx,
-                                  c->r.message_value);
+                                  c->r.message_value, ptr);
     if (c->hooks && c->hooks->tutor.fn)
         c->hooks->tutor.fn(c->hooks->tutor.ctx, 0x4cf, 400);
 }

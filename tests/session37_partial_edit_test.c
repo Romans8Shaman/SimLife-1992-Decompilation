@@ -82,15 +82,15 @@ int main(void) {
      * edit tile width (372px), colours are the tile fallback's. */
     CHECK(contains(edit_window_title(), "Edit Window"),
           "edit title present");
-    CHECK(contains(edit_window_title(), "port legend"),
-          "edit chrome labelled as port addition");
+    CHECK(!contains(edit_window_title(), "port legend"),
+          "session60: real tile art, legend is plain chrome");
     CHECK((int)strlen(edit_window_title()) * 7 + 16 <= 372,
           "edit title fits tile width");
     CHECK(edit_legend_count() == 4, "four legend items");
     int legend_w = 8;
     static const char *const kLabels[4] = {"Land", "Water",
                                            "Living", "Artifact"};
-    static const uint8_t kColors[4] = {2, 4, 15, 5};
+    static const uint8_t kColors[4] = {3, 12, 15, 5};
     for (int i = 0; i < edit_legend_count(); ++i) {
         const EditLegendItem *item = edit_legend_item(i);
         CHECK(item != NULL, "legend item present");
@@ -98,7 +98,7 @@ int main(void) {
         CHECK(strcmp(item->label, kLabels[i]) == 0,
               "legend label");
         CHECK(item->color == kColors[i],
-              "legend colour matches tile fallback");
+              "legend colour matches tile art");
         legend_w += 15 + (int)strlen(item->label) * 7 + 14;
     }
     CHECK(legend_w <= 372, "legend fits tile width");

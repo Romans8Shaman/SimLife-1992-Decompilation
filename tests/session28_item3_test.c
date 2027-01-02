@@ -513,12 +513,20 @@ static void relation_populate(World *base, const char *label) {
                  mode == 10 ? 0x603 : 0x602, 0, 0, 0);
         fx_click(&f, MainPanel_Populate,
                  placement == 0x12 ? 0x605 : 0x607, 0, 0, 0);
-        if (plant) { /* Shift+species toggles kind, resets to 0 */
-            fx_click(&f, MainPanel_Populate, 0x60c, 0, 0, 1);
-            fx_sync_species(&f, true, 0);
+        /* Session 59: species arrow opens the two-grid
+         * popup; release on the target cell (press-hold-
+         * release, All enabled). */
+        fx_click(&f, MainPanel_Populate, 0x60c, 0, 0, 0);
+        {
+            CensusPopupState *popup =
+                &f.loop.panel.census_state.popup;
+            const RectI grid =
+                plant ? popup->plant_rect : popup->animal_rect;
+            MainLoop_on_census_release(
+                &f.loop,
+                grid.left + (species % 4) * 18 + 9,
+                grid.top + (species / 4) * 18 + 9);
         }
-        for (int i = 0; i < species; ++i)
-            fx_click(&f, MainPanel_Populate, 0x60c, 0, 0, 0);
         f.loop.panel.populate_count = 1;
         int want = count;
         while (want > 11) {
@@ -746,9 +754,24 @@ static void relation_physics(World *base, const char *label) {
             s->gPlantNumFactor = (int16_t)kVals[idx];
             make_physics_consistent(s, NULL);
         }
-        if (s->gDaysPerYearExp < 8) ++s->gDaysPerYearExp;
-        make_physics_consistent(s, NULL);
-        make_physics_consistent(s, NULL); /* Make It So */
+        {
+            const int32_t old_days = s->gDaysPerYearExp;
+            if (s->gDaysPerYearExp < 8) ++s->gDaysPerYearExp;
+            make_physics_consistent(s, NULL);
+            make_physics_consistent(s, NULL); /* Make It So */
+            /* Session 58 _ClosePhysicsDlg accept: days/year
+             * change rescales gTime; swim/walk cost changes
+             * mark difficulty custom (0x83e).  History event
+             * goes through the physics_accept hook, not
+             * installed in this fixture. */
+            if (s->gDaysPerYearExp != old_days) {
+                s->gTime = (int32_t)(((uint32_t)s->gTime
+                                       << (s->gDaysPerYearExp & 0xff))
+                                      >> (old_days & 0xff));
+                do_day_calculation(s);
+            }
+            s->gDifficultyLevel = 0x83e;
+        }
         check_digest_eq(&f.world, &b, "R4 physics arrows");
         fx_free(&f);
         World_free(&b);

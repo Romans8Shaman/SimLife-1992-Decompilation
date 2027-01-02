@@ -398,10 +398,69 @@ typedef struct {
     SlByteSpan plant_cell;  /* bit 0x80 = plant present */
     int cols;
     int rows;
+    /* Session 60: _DrawEditTiles 6:0x5532 tile composite.
+     * tiles NULL (or bank not loaded) keeps the solid-colour
+     * fallback.  The edit-on bools are the original int16
+     * globals (SIMINIT defaults -1 = on); alt/wet/orgot use
+     * the low byte as a mask exactly as the original, so
+     * only -1 passes those, while artifact gates are word
+     * ANDs (-1 or 1 both pass). */
+    const TileSet *tiles;
+    int16_t hill_on;   /* _gHillEditOnBool */
+    int16_t water_on;  /* _gWaterEditOnBool */
+    int16_t bio_on;    /* _gBioSelectEditOnBool */
+    int16_t rocks_on;  /* _gRocksEditOnBool */
+    int16_t food_on;   /* _gFoodEditOnBool */
+    int16_t mutagen_on;/* _gMutagenEditOnBool */
+    int16_t poison_on; /* _gPoisonEditOnBool */
+    int16_t temp_on;   /* _gTempEditOnBool */
+    int16_t moist_on;  /* _gMoistEditOnBool */
+    int16_t can_edit_soil; /* _gCanEditSoil */
+    int16_t tall_walls;    /* _gTallWalls */
+    int16_t fire_in_progress;   /* _gFireInProgress */
+    int16_t poacher_in_progress;/* _gPoacherInProgress */
+    int16_t shifted_temp; /* _gShiftedTempFactor */
+    int16_t shifted_rain; /* _gShiftedRainFactor */
+    int32_t g_time;       /* _gTime (hilite tile parity) */
+    int dozer_cell;       /* _GetXYfromCellNum(_gDozerCellnum),
+                             as a cell index; -1 = none */
+    int dozer_dir;        /* _gDozerDir byte 0..7 */
+    int hilite_cell;      /* _gHiliteOrgotX/Y as index; -1 none */
+    bool hilite_invert;   /* _TickCount() & 0x10 blink phase */
+    /* proto+0x3e9 per slot; a slot with no record at all is
+     * treated as inactive (original null-proto draws the
+     * blank species tile and suppresses artifacts; the port
+     * cannot distinguish that from absent -- documented). */
+    bool animal_active[32];
+    bool plant_active[32];
+    /* Fire tile variant seed.  The original consumes
+     * _Random() from the shared sim stream per redrawn fire
+     * cell; the port redraws every frame, so it derives the
+     * variant deterministically from this seed + cell index
+     * instead of advancing the sim stream (labelled
+     * deviation, same ruling family as the session-55
+     * status pick; shared-stream is the maintainer's call). */
+    uint32_t fire_seed;
 } EditLayers;
 static inline void EditLayers_init(EditLayers *self) {
     memset(self, 0, sizeof *self);
+    self->dozer_cell = -1;
+    self->hilite_cell = -1;
 }
+
+/* Pure _DrawEditTiles tile choice (session 60), exposed for
+ * tests.  wet_nabe: shoreline mask north=8 south=4 east=2
+ * west=1 from neighbour cellLo bit 0x40.  Base: wet -> 0,
+ * alt==0 -> 0x230+shore[mask], else ((pres&0x78)*2)+
+ * shore[mask] with shore = DGROUP 0x32e table. */
+int edit_tile_shore_index(int wet_nabe);
+int edit_tile_base_id(int pres, int alt, bool wet, int wet_nabe);
+/* Wall connectivity mask (west=1 south=2 east=4 north=8)
+ * -> tall-wall tile id, or 4 when tall walls are off. */
+int edit_tile_wall_id(bool tall_walls, int wall_mask);
+/* Dozer direction 0..7 -> tile id; -1 out of range (the
+ * original reuses a stale local there; port draws none). */
+int edit_tile_dozer_id(int dir);
 
 /* Per-cell fallback colour when no tile hook draws the cell. */
 typedef struct {

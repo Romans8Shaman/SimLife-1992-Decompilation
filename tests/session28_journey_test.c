@@ -570,7 +570,13 @@ static bool invariants(Fx *f, const char **why) {
     if (loop->panel.lab_icon_popup_open && panel != MainPanel_SpeciesLab) {
         *why = "icon popup open outside SpeciesLab"; return false;
     }
-    if (loop->panel.census_state.popup.open && !is_census_panel(panel)) {
+    if (loop->panel.census_state.popup.open &&
+        !is_census_panel(panel) &&
+        /* Session 59: the species popup is also the
+         * Animal Genome preference-tile popup and the
+         * Populate species popup. */
+        panel != MainPanel_AnimalGenome &&
+        panel != MainPanel_Populate) {
         *why = "census popup open off census panel"; return false;
     }
     if (loop->panel.populate_count < 1 ||

@@ -2702,7 +2702,10 @@ static void bring_orgot_to_life(EngineLoopState *s, uint8_t* member,
     }
 }
 // _ComputeBaselineEnergy 2:0x6f24: inner+0x14 word.
-static void compute_baseline_energy(uint8_t* member,
+// Session 58: exported for the Animal Genome Energy bar
+// (_win_DrawAnimalGenomeWindow 8:0x642e recomputes it on the
+// scratch member every draw).
+void compute_baseline_energy(uint8_t* member,
                              uint8_t* inner) {
     uint32_t base =
         ((uint32_t)(inner[0x1f]) + inner[0x2a] +

@@ -789,6 +789,8 @@ void compute_tick_health(EngineLoopState *s, uint8_t* member,
 // Factor 14:0xaf76, initialised by _InitializeMoveWeightArray).
 uint32_t compute_weight(uint8_t* member, uint8_t* inner,
                              int16_t mode, uint8_t stage_arg);
+// _ComputeBaselineEnergy 2:0x6f24: writes the inner+0x14 word.
+void compute_baseline_energy(uint8_t* member, uint8_t* inner);
 
 // _GetAnimalNeighborhood 4:0x172e (10312 B, unrolled x2 in the
 // original: interior fast path + edge path; collapsed here to one

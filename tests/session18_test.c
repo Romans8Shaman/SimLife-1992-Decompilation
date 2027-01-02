@@ -601,7 +601,15 @@ static bool fire_producer(Fixture *f, int msg) {
         case 0x4c1: case 0x4c9:
             ribbon(f, 0x31f); return true;
         case 0x4b8: case 0x4d2: case 0x4ca: case 0x4db:
-        case 0x4e2: ribbon(f, 0x415); return true;
+        case 0x4e2:
+            /* Session 60: LifeOps tutor producers are
+             * conditional on the submode picked in the
+             * popup; preset it as the pick would. */
+            f->sim.gLifeOpsTool = msg == 0x4e2 ? 2
+                                  : msg == 0x4db ? 9
+                                  : msg == 0x4d2 ? 10 : 1;
+            ribbon(f, 0x415);
+            return true;
         case 0x4b9: case 0x4c2: case 0x4cb: case 0x4dc:
         case 0x4df: case 0x4d3:
             MainLoop_on_edit_tool_use(&f->loop, 1); return true;
@@ -634,7 +642,10 @@ static bool fire_producer(Fixture *f, int msg) {
             MainLoop_tutor_response(&f->loop, 0x4d5, 400);
             return true;
         case 0x4d6:
-            f->sim.gHiliteOrgot = 1; /* phenotype hilites */
+            /* Session 58: menu Phenotype gates on a real
+             * hilite (_ProcMenu 6:0x4484); simulate the
+             * tutorial user hilighting an orgot first. */
+            MainLoop_set_hilite(&f->loop, false, 0, 0, 1);
             MainLoop_dispatch_command(&f->loop, 0xfd42);
             return true;
         case 0x4e0: case 0x4e1:
@@ -700,6 +711,17 @@ static bool fire_producer(Fixture *f, int msg) {
                             : msg == 0x522 ? 0x606
                                            : 0x608;
             panel_click(f, obj);
+            if (obj == 0x60c) {
+                /* Session 59: tutor producer fires on the
+                 * popup pick, not the press. */
+                CensusPopupState *popup =
+                    &f->loop.panel.census_state.popup;
+                const RectI grid = msg == 0x51d
+                                       ? popup->plant_rect
+                                       : popup->animal_rect;
+                MainLoop_on_census_release(
+                    &f->loop, grid.left + 9, grid.top + 9);
+            }
             if (MainLoop_modal_open(&f->loop))
                 MainLoop_dismiss_modal(&f->loop, 7 /* IDNO */);
             return true;

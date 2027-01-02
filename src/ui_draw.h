@@ -349,6 +349,25 @@ typedef struct {
         struct { int key; int value; } *data;
         size_t size, cap;
     } gauge_values;
+    /* Session 59: gauge colour overrides by object id
+     * (_win_SetObjColor 13:0x3aaa writes the unselected
+     * colour index tail[0]; the Variables draw body
+     * recolours health/food/water/age by threshold).
+     * Value is a WinColors table index, not a palette
+     * index.  Applied only when not selected. */
+    struct {
+        struct { int key; int value; } *data;
+        size_t size, cap;
+    } gauge_color_overrides;
+    /* Session 59: Variables threshold-marker strip
+     * (helper 9:0x6f22): marker bitmaps 7365 (hi) and
+     * 7366 (lo) above the gauge at hi/max and lo/max.
+     * A zero threshold draws no marker; both zero draws
+     * no strip. */
+    struct {
+        struct { int key; int hi; int lo; int max; } *data;
+        size_t size, cap;
+    } gauge_markers;
     /* Selected-state overrides by object id. */
     struct {
         struct { int key; bool value; } *data;
@@ -389,6 +408,40 @@ void DrawOptions_set_text_override(DrawOptions *self, int object_id,
                                    const char *text);
 void DrawOptions_set_gauge_value(DrawOptions *self, int object_id,
                                  int value);
+void DrawOptions_set_gauge_color(DrawOptions *self, int object_id,
+                                 int color_index);
+void DrawOptions_set_gauge_markers(DrawOptions *self, int object_id,
+                                   int hi, int lo, int max);
+/* Variables gauge threshold colours (draw body
+ * 9:0x746c, _win_SetObjColor index): health/food/water
+ * value > hi -> 16 (green), value <= lo -> 10 (dark
+ * red), else 4 (yellow).  Boundaries exact: v==hi -> 4,
+ * v==lo -> 10. */
+static inline int variables_gauge_color(int value, int lo,
+                                        int hi) {
+    if (value > hi) return 16;
+    if (value <= lo) return 10;
+    return 4;
+}
+/* Age gauge: age < fertile -> 16, age < old -> 4, else
+ * 10 (age==fertile -> 4, age==old -> 10). */
+static inline int variables_age_gauge_color(int age, int fertile,
+                                            int old) {
+    if (age < fertile) return 16;
+    if (age < old) return 4;
+    return 10;
+}
+/* _GetStatusString temperature bits (9:0x72bf..0x72e7):
+ * temp = ((cellLo[base|1] & 0x38) >> 3) +
+ * _gShiftedTempFactor, unclamped; temp > 5 sets mask bit
+ * 11, temp < 2 sets bit 12, else neither.  Returns the
+ * bit to set, or -1. */
+static inline int status_temperature_bit(int temp) {
+    if (temp > 5) return 11;
+    if (temp < 2) return 12;
+    return -1;
+}
+
 void DrawOptions_set_selected_override(DrawOptions *self, int object_id,
                                        bool selected);
 void DrawOptions_set_visible_override(DrawOptions *self, int object_id,

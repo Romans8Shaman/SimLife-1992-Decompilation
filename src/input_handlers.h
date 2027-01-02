@@ -48,6 +48,9 @@ typedef enum {
     UiWindowKind_EditRibbon = 4,
     UiWindowKind_PhenotypeAnimal = 7,
     UiWindowKind_PhenotypePlant = 8,
+    UiWindowKind_Speciate = 9, /* _ShowSpeciateDLOG 0x900 */
+    UiWindowKind_Fund = 38,    /* _ShowFundDialog 0x2600 */
+    UiWindowKind_Rodney = 53,  /* _ShowAboutRodDLOG 0x3500 */
     UiWindowKind_BiologyLab = 12,
     UiWindowKind_SpeciesLab = 13,
     UiWindowKind_AnimalGenome = 14,
@@ -64,6 +67,11 @@ typedef enum {
     UiWindowKind_CensusFoodWeb = 26,
     UiWindowKind_CensusHistory = 28,
     UiWindowKind_ShowVariables = 30,
+    /* Session 58: plant Orgot Variables window 0x2700
+     * (_ShowOrgotVariablesDLOG plant arm; _DoEvent kind 39
+     * has no _Proc* in the original, gauge editing goes
+     * through the global gauge hook). */
+    UiWindowKind_ShowPVariables = 39,
     UiWindowKind_Rename = 41,
     UiWindowKind_GeneOrder = 43,
     UiWindowKind_WorldBuildingOptions = 32 /* _DoWorldBuildingOptionDLOG 0x2000 */

@@ -2943,6 +2943,202 @@ bool evaluation_group_counts(int16_t plant[8][8],
     return false;
 }
 
+/* ---- Evaluation status producer 10:0xe1be (session 55) ---- */
+
+void evaluation_status_flags(const EvaluationStatusInputs *in,
+                             uint16_t *bad, uint16_t *good) {
+    uint16_t di = 0;       /* bad flags */
+    uint16_t si = 0x100;   /* good flags, seeded [bp-0x50] */
+    if (!in) {
+        if (bad) *bad = 0;
+        if (good) *good = si;
+        return;
+    }
+    /* Animal block (10:0xe464): only with counted species and
+     * a nonzero animal population.  Averages below are the
+     * __aFNauldiv/__aFuldiv quotients (sum / species count);
+     * low is quotient < 0x4a, high is quotient > 0xbe. */
+    if (in->animal_species != 0 && in->animal_population != 0) {
+        const uint32_t n = in->animal_species;
+        uint32_t q = in->animal_byte_174 / n;
+        if (q < 0x4a) di = 1;            /* mov di,1 */
+        else if (q > 0xbe) si = 0x500;   /* mov si,0x500 */
+        q = in->animal_byte_178 / n;
+        if (q < 0x4a) di |= 2;
+        else if (q > 0xbe) si |= 0x1000;
+        q = in->animal_byte_17c / n;
+        if (q < 0x4a) di |= 4;
+        else if (q > 0xbe) si |= 0x4000;
+        if (in->animal_byte_168 / n > 0xbe) si |= 0x10;
+        if (in->animal_byte_164 / n < 0x37) di |= 0x1000;
+        if (in->animal_nz < 4) di |= 0x100;
+        else if (in->animal_nz > 16) si |= 1;
+    }
+    /* Plant block (10:0xe571), same shape. */
+    if (in->plant_species != 0 && in->plant_population != 0) {
+        const uint32_t n = in->plant_species;
+        uint32_t q = in->plant_byte_174 / n;
+        if (q < 0x4a) di |= 8;
+        else if (q > 0xbe) si |= 0x800;
+        q = in->plant_byte_178 / n;
+        if (q < 0x4a) di |= 0x10;
+        else if (q > 0xbe) si |= 0x2000;
+        q = in->plant_byte_17c / n;
+        if (q < 0x4a) di |= 0x20;
+        else if (q > 0xbe) si |= 0x8000;
+        if (in->plant_byte_168 / n > 0xbe) si |= 0x20;
+        if (in->plant_byte_164 / n < 0x37) di |= 0x2000;
+        if (in->plant_nz < 4) di |= 0x800;
+        else if (in->plant_nz > 24) si |= 0x200;
+    }
+    /* Population / largest-species checks (10:0xe67e). */
+    if (in->animal_population == 0) di |= 0x8000;
+    else if (in->animal_max_pop < 5) di |= 0x40;
+    else if (in->animal_max_pop > 50) si |= 4;
+    if (in->plant_population == 0) di |= 0x4000;
+    else if (in->plant_max_diff < 8) di |= 0x80;
+    else if (in->plant_max_diff > 100) si |= 2;
+    /* Population per word-sum unit (10:0xe6fb). */
+    if (in->animal_word_250 != 0 &&
+        in->animal_population / in->animal_word_250 < 6)
+        di |= 0x200;
+    if (in->plant_word_250 != 0 &&
+        in->plant_population / in->plant_word_250 < 6)
+        di |= 0x400;
+    if (in->score_factor != 0 &&
+        in->score / in->score_factor > 1600)
+        si |= 8;
+    if (in->animal_word_1ec != 0) si |= 0x40;
+    if (in->plant_word_1ec != 0) si |= 0x80;
+    if (bad) *bad = di;
+    if (good) *good = si;
+}
+
+int16_t evaluation_status_pick(uint16_t bad, uint16_t good,
+                               SimRng *rng, int16_t previous) {
+    /* Bad-bit -> ptr (bits 14/15 have no case: unchanged);
+     * good-bit -> ptr.  Tables read off the switch bodies at
+     * 10:0xe852..0xe8d4 (bad) and 10:0xe990..0xea14 (good). */
+    static const int16_t kBadPtr[16] = {
+        45, 46, 47, 48, 49, 50, 51, 52,
+        53, 54, 55, 66, 74, 75, 0, 0};
+    static const int16_t kGoodPtr[16] = {
+        56, 57, 58, 59, 60, 61, 62, 63,
+        64, 67, 68, 69, 70, 71, 72, 73};
+    if (!rng) return previous;
+    uint16_t flags = good;
+    const int16_t *table = kGoodPtr;
+    if (bad != 0) {
+        /* 10:0xe79a: good == 0x40 exactly always picks bad;
+         * otherwise _Random() & 0x7f < 0x20 (25%) picks good
+         * despite the bad flags. */
+        bool pick_bad = good == 0x40;
+        if (!pick_bad)
+            pick_bad =
+                ((uint16_t)SimRng_random(rng) & 0x7f) >= 0x20;
+        if (pick_bad) {
+            flags = bad;
+            table = kBadPtr;
+        }
+    }
+    if (flags == 0) return previous;  /* unreachable: good
+                                       * is seeded 0x100 */
+    int start = (uint16_t)SimRng_q_random(rng) & 0xf;
+    for (int i = 0; i < 16; ++i) {
+        const int bit = (start + i) & 0xf;
+        if (flags & (uint16_t)(1u << bit)) {
+            const int16_t ptr = table[bit];
+            return ptr != 0 ? ptr : previous;
+        }
+    }
+    return previous;
+}
+
+int16_t evaluation_status_ptr(const EvaluationStatusInputs *in,
+                              SimRng *rng, int16_t previous) {
+    uint16_t bad = 0, good = 0;
+    evaluation_status_flags(in, &bad, &good);
+    return evaluation_status_pick(bad, good, rng, previous);
+}
+
+/* Gather the producer inputs from the live protos exactly as
+ * 10:0xe234..0xe45c does, then run it.  A proto contributes
+ * census sums only when its buffer pointer dword+0x148 is
+ * non-null; in the port that is a resolvable census buffer
+ * (stats_buffer).  Unresolvable buffers read as zero, the
+ * established null-resolver deviation. */
+static void evaluation_status_producer(DailyWorldIO *io,
+                                       uint32_t animal_nz,
+                                       uint32_t plant_nz) {
+    if (!io->rng) return;  /* no stream, no draw (labelled) */
+    EvaluationStatusInputs in;
+    memset(&in, 0, sizeof in);
+    for (int i = 0; i < 32; ++i) {
+        uint8_t *proto = io->zoo[i];
+        if (!proto || proto_dword(proto, 4) == 0) continue;
+        const uint8_t cl = proto[0x3e1];
+        const uint8_t al = proto[0x3e0];
+        if (stats_buffer(io, proto, 0x148)) {
+            in.animal_byte_174 += stats_byte(io, proto, 0x174, cl);
+            in.animal_byte_178 += stats_byte(io, proto, 0x178, cl);
+            in.animal_byte_17c += stats_byte(io, proto, 0x17c, cl);
+            in.animal_byte_168 += stats_byte(io, proto, 0x168, cl);
+            in.animal_byte_164 += stats_byte(io, proto, 0x164, cl);
+            in.animal_word_250 +=
+                proto_word(proto, 0x250 + (size_t)al * 2);
+            in.animal_word_1ec +=
+                proto_word(proto, 0x1ec + (size_t)al * 2);
+        }
+        const uint32_t pop = (uint32_t)proto_dword(proto, 4);
+        if (pop > in.animal_max_pop) in.animal_max_pop = pop;
+        ++in.animal_species;
+    }
+    for (int i = 0; i < 32; ++i) {
+        uint8_t *proto = io->leaf[i];
+        if (!proto) continue;
+        const uint32_t pop = (uint32_t)proto_dword(proto, 4);
+        const uint32_t base = (uint32_t)proto_dword(proto, 8);
+        if (pop == base) continue;
+        const uint8_t cl = proto[0x3e1];
+        const uint8_t al = proto[0x3e0];
+        if (stats_buffer(io, proto, 0x148)) {
+            in.plant_byte_174 += stats_byte(io, proto, 0x174, cl);
+            in.plant_byte_178 += stats_byte(io, proto, 0x178, cl);
+            in.plant_byte_17c += stats_byte(io, proto, 0x17c, cl);
+            in.plant_byte_164 += stats_byte(io, proto, 0x164, cl);
+            in.plant_word_250 +=
+                proto_word(proto, 0x250 + (size_t)al * 2);
+            in.plant_word_1ec +=
+                proto_word(proto, 0x1ec + (size_t)al * 2);
+            in.plant_byte_168 += stats_byte(io, proto, 0x168, cl);
+        }
+        const uint32_t diff = pop - base;
+        if (diff > in.plant_max_diff) in.plant_max_diff = diff;
+        ++in.plant_species;
+    }
+    in.animal_population =
+        (uint32_t)io->state->gAnimalPopulation;
+    in.plant_population = (uint32_t)io->state->gPlantPopulation;
+    in.animal_nz = animal_nz;
+    in.plant_nz = plant_nz;
+    in.score = (uint32_t)io->evaluation_score;
+    in.score_factor = (uint32_t)io->state->gScoreFactor;
+    /* RNG stream: the original draws _Random/_QRandom from
+     * the shared stream here (daily _Dawdle -> census ->
+     * evaluation), which would shift every later simulation
+     * draw and change the BREMSBIZ checksum trajectory.
+     * Like the QRand pitch jitter, whether to plumb a
+     * presentation draw into the sim stream is the maintainer's
+     * call, so the pick runs on a cloned stream state: the
+     * phrase is the one the original's draws would select
+     * at this moment, but the sim stream does not advance.
+     * Labelled deviation; flip to io->rng if he rules
+     * faithful-stream. */
+    SimRng peek = *io->rng;
+    io->eval_status_ptr = evaluation_status_ptr(
+        &in, &peek, io->eval_status_ptr);
+}
+
 void update_evaluation(DailyWorldIO *io, int16_t redraw,
                        int16_t previous) {
     if (!io) return;
@@ -2983,6 +3179,10 @@ void update_evaluation(DailyWorldIO *io, int16_t redraw,
     io->evaluation_score = new_score;
     io->evaluation_pct_change = pct;
     io->state->gLastScore = new_score;
+    /* 10:0xe1be status-phrase producer (session 55), called
+     * by _UpdateEvaluation at 10:0xdd8b after the score and
+     * picture visibility, before the draw helper. */
+    evaluation_status_producer(io, animal_nz, plant_nz);
     if (redraw && io->census_window_open.fn &&
         io->census_window_open.fn(io->census_window_open.ctx,
                                   0x1500) &&

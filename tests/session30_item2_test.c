@@ -28,23 +28,25 @@ static int g_checks = 0, g_failures = 0;
     printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static void test_rating(void) {
-    /* Bands: change >=1 -> 15.., -3..0 -> 1.., <=-4 -> 8..;
-     * thresholds 500/2000/20000/100000/200000/400000. */
-    CHECK(census_evaluation_rating_ptr(0, 0) == 1, "rating low");
-    CHECK(census_evaluation_rating_ptr(499, 0) == 1, "rating 499");
-    CHECK(census_evaluation_rating_ptr(500, 0) == 2, "rating 500");
+    /* Helper 10:0xf2c6 lifted session 54 (supersedes the
+     * session-30 bands): change >=1 -> 15.., <=-3 -> 1..,
+     * -2..0 -> 8..; thresholds
+     * 500/2000/20000/80000/200000/400000. */
+    CHECK(census_evaluation_rating_ptr(0, 0) == 8, "rating low");
+    CHECK(census_evaluation_rating_ptr(499, 0) == 8, "rating 499");
+    CHECK(census_evaluation_rating_ptr(500, 0) == 9, "rating 500");
     CHECK(census_evaluation_rating_ptr(1999, -3) == 2, "rating b2");
     CHECK(census_evaluation_rating_ptr(2000, -3) == 3, "rating b3");
-    CHECK(census_evaluation_rating_ptr(20000, 0) == 4, "rating b4");
-    CHECK(census_evaluation_rating_ptr(100000, 0) == 5, "rating b5");
-    CHECK(census_evaluation_rating_ptr(200000, 0) == 6, "rating b6");
-    CHECK(census_evaluation_rating_ptr(400000, 0) == 7, "rating top");
-    CHECK(census_evaluation_rating_ptr(999999, 0) == 7, "rating cap");
+    CHECK(census_evaluation_rating_ptr(20000, 0) == 11, "rating b4");
+    CHECK(census_evaluation_rating_ptr(100000, 0) == 12, "rating b5");
+    CHECK(census_evaluation_rating_ptr(200000, 0) == 13, "rating b6");
+    CHECK(census_evaluation_rating_ptr(400000, 0) == 14, "rating top");
+    CHECK(census_evaluation_rating_ptr(999999, 0) == 14, "rating cap");
     CHECK(census_evaluation_rating_ptr(0, 1) == 15, "rising low");
     CHECK(census_evaluation_rating_ptr(400000, 5) == 21,
           "rising top");
-    CHECK(census_evaluation_rating_ptr(0, -4) == 8, "falling low");
-    CHECK(census_evaluation_rating_ptr(400000, -9) == 14,
+    CHECK(census_evaluation_rating_ptr(0, -4) == 1, "falling low");
+    CHECK(census_evaluation_rating_ptr(400000, -9) == 7,
           "falling top");
 }
 

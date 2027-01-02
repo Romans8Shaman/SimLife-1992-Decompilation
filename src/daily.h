@@ -744,6 +744,10 @@ typedef struct DailyWorldIO {
     // evaluation_group_counts (10:0xea1e, session 51).
     int32_t eval_values[18];
     int16_t eval_visible[16];
+    // Evaluation status-phrase table-1020 ptr index
+    // (DGROUP ds:0x74f6), filled by the 10:0xe1be producer
+    // inside update_evaluation (session 55).
+    int16_t eval_status_ptr;
     // _gLeafMutantNum 14:0xa912 / _gMeatMutantNum 14:0xb338
     // (dwords, not in SimState; wrap at 0x5f5e0ff in randomize).
     int32_t leaf_mutant_num;
@@ -1077,6 +1081,52 @@ bool evaluation_group_counts(int16_t plant[8][8],
                              int16_t food_div[6],
                              int32_t values[18],
                              int16_t visible[16]);
+// 10:0xe1be (called by _UpdateEvaluation at 10:0xdd8b, after
+// the score/visibility and before the 10:0xef70 draw helper;
+// session 55): Evaluation status-phrase producer.  It sums
+// per-species census bytes/words over the live animal protos
+// (seg14 0xd638, proto dword+4 != 0) and plant protos (seg14
+// 0xd76e, dword+4 != dword+8), only for protos whose census
+// buffer pointer dword+0x148 is non-null, indexed by
+// proto[0x3e1] (bytes) and proto[0x3e0] (words), then sets
+// two 16-bit flag words: "bad" (di) and "good" (si, seeded
+// 0x100).  Averages are unsigned dword divisions by the
+// species count.  Selection: no bad flags -> pick a good
+// phrase; bad flags -> 25% (_Random() & 0x7f < 0x20) pick
+// good anyway, unless good == 0x40 exactly, which always
+// picks bad.  The pick scans cyclically from _QRandom() & 0xf
+// for the first set bit.  Bad bits 0..13 map to table-1020
+// ptr45..55,66,74,75; bad bits 14/15 (no animals/plants)
+// have NO case and leave ds:0x74f6 unchanged (preserved).
+// Good bits 0..15 map to ptr56..64,67..73.  Consumes one
+// _Random (only on the bad path with good != 0x40) plus one
+// _QRandom per call, from the shared stream, as the original.
+typedef struct EvaluationStatusInputs {
+    uint32_t animal_species;  // live animal protos counted
+    uint32_t plant_species;   // live plant protos counted
+    // Byte sums at proto census buffers, index proto[0x3e1].
+    uint32_t animal_byte_174, animal_byte_178, animal_byte_17c;
+    uint32_t animal_byte_168, animal_byte_164;
+    uint32_t plant_byte_174, plant_byte_178, plant_byte_17c;
+    uint32_t plant_byte_168, plant_byte_164;
+    // Word sums at proto+0x250 / proto+0x1ec, index proto[0x3e0].
+    uint32_t animal_word_250, animal_word_1ec;
+    uint32_t plant_word_250, plant_word_1ec;
+    uint32_t animal_max_pop;   // max proto dword+4 (animals)
+    uint32_t plant_max_diff;   // max dword+4 - dword+8 (plants)
+    uint32_t animal_population;  // _gAnimalPopulation
+    uint32_t plant_population;   // _gPlantPopulation
+    uint32_t animal_nz;  // ds:0x74f8 nonzero animal diversity
+    uint32_t plant_nz;   // ds:0x74fc nonzero plant diversity
+    uint32_t score;      // ds:0x74f2
+    uint32_t score_factor;  // _gScoreFactor
+} EvaluationStatusInputs;
+void evaluation_status_flags(const EvaluationStatusInputs *in,
+                             uint16_t *bad, uint16_t *good);
+int16_t evaluation_status_pick(uint16_t bad, uint16_t good,
+                               SimRng *rng, int16_t previous);
+int16_t evaluation_status_ptr(const EvaluationStatusInputs *in,
+                              SimRng *rng, int16_t previous);
 
 // ---- Population -> prototype --------------------------------------
 // _GetSingleContinueSpeciesGenePool 3:0x678a (563 B) /

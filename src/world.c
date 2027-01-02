@@ -2652,6 +2652,7 @@ static void DailyIoOwner_init(DailyIoOwner *owner, World *world) {
            sizeof owner->io.eval_values);
     memcpy(owner->io.eval_visible, w->eval_visible,
            sizeof owner->io.eval_visible);
+    owner->io.eval_status_ptr = w->eval_status_ptr;
     if (w->state.gAllStatsOn != 0 &&
         !census_buffer_alloc_all(
             &w->census_buffers,
@@ -2681,6 +2682,7 @@ static void DailyIoOwner_free(DailyIoOwner *owner) {
                sizeof w->eval_values);
         memcpy(w->eval_visible, owner->io.eval_visible,
                sizeof w->eval_visible);
+        w->eval_status_ptr = owner->io.eval_status_ptr;
     }
     free(owner->plant_ptrs);
     owner->plant_ptrs = NULL;
@@ -3192,6 +3194,43 @@ static void tick_share_food(void *ctx, uint8_t *member, uint8_t *mate,
     ++w->stub_share;
     share_food_transfer(member, mate, tc->hooks);
 }
+
+void World_set_carrot_input(World *self, bool still_down,
+                            bool option_key, int mouse_x,
+                            int mouse_y, int edit_origin_x,
+                            int edit_origin_y, int tile_left,
+                            int tile_top, bool dashboard_plant,
+                            int dashboard_species,
+                            bool hilite_valid, bool hilite_plant,
+                            int hilite_species,
+                            int32_t hilite_number) {
+    if (!self) return;
+    self->carrot.still_down = still_down;
+    self->carrot.option_key = option_key;
+    self->carrot.mouse_x = mouse_x;
+    self->carrot.mouse_y = mouse_y;
+    self->carrot.edit_origin_x = edit_origin_x;
+    self->carrot.edit_origin_y = edit_origin_y;
+    self->carrot.tile_left = tile_left;
+    self->carrot.tile_top = tile_top;
+    self->carrot.dashboard_plant = dashboard_plant;
+    self->carrot.dashboard_species = dashboard_species;
+    self->carrot.hilite_valid = hilite_valid;
+    self->carrot.hilite_plant = hilite_plant;
+    self->carrot.hilite_species = hilite_species;
+    self->carrot.hilite_number = hilite_number;
+}
+/* Session 61: _ComputeTickEnergy carrot block 2:0x97ba.
+ * While a button (or Insert/Space/Delete) is held, eligible
+ * animals step toward the mouse instead of wander/approach/
+ * flee.  Default target = dashboard-selected species (whole
+ * species); Option/Ctrl = highlighted individual only.
+ * Geometry: sign of mouse minus animal tile origin, with
+ * only the positive in-tile range zeroed (asymmetry exact).
+ * Returns true whenever the branch is entered (incl.
+ * stand-still same-tile), so engine clears move flags. */
+static bool tick_mouse_override(void *ctx, uint8_t *member,
+                                uint8_t *inner, uint8_t *species);
 static void tick_do_animal_move_nrg(void *ctx, int32_t cell,
                                     uint8_t *member, int32_t x, int32_t y,
                                     int16_t species_index) {
@@ -3216,6 +3255,57 @@ static void tick_do_animal_move_nrg(void *ctx, int32_t cell,
         }
     }
 }
+
+static bool tick_mouse_override(void *ctx, uint8_t *member,
+                                uint8_t *inner, uint8_t *species) {
+    TickCtx *tc = (TickCtx *)ctx;
+    World *w = tc->w;
+    if (!w->carrot.still_down || !member || !inner) return false;
+    int species_index = -1;
+    for (size_t i = 0; i < w->zoo_protos.size; ++i)
+        if (w->zoo_protos.data[i].bytes == species)
+            species_index = (int)i;
+    if (species_index < 0) return false;
+    if (w->carrot.option_key) {
+        if (!w->carrot.hilite_valid || w->carrot.hilite_plant ||
+            w->carrot.hilite_species != species_index)
+            return false;
+        const int32_t number =
+            (int32_t)((uint32_t)member[4] |
+                      ((uint32_t)member[5] << 8) |
+                      ((uint32_t)member[6] << 16) |
+                      ((uint32_t)member[7] << 24));
+        if (number != w->carrot.hilite_number) return false;
+    } else {
+        if (w->carrot.dashboard_plant ||
+            w->carrot.dashboard_species != species_index)
+            return false;
+    }
+    const int ax = inner[0] | (inner[1] << 8);
+    const int ay = inner[2];
+    int dx = w->carrot.mouse_x -
+             ((ax - w->carrot.edit_origin_x) * 16 +
+              w->carrot.tile_left);
+    int dy = w->carrot.mouse_y -
+             ((ay - w->carrot.edit_origin_y) * 16 +
+              w->carrot.tile_top);
+    if (dx >= 0 && dx < 16) dx = 0;
+    if (dy >= 0 && dy < 16) dy = 0;
+    if (dx == 0 && dy == 0) {
+        inner[0x36] = 0;
+        return true;
+    }
+    static const uint8_t kDir[3][3] = {
+        {0, 7, 6}, {1, 0, 5}, {2, 3, 4}};
+    const int sx = (dx > 0) - (dx < 0);
+    const int sy = (dy > 0) - (dy < 0);
+    inner[0x38] = kDir[sx + 1][sy + 1];
+    inner[0x36] = 0x0c;
+    tick_do_animal_move_nrg(tc, ay * w->cols + ax, member, ax, ay,
+                            (int16_t)species_index);
+    return true;
+}
+
 static void tick_set_turn_direction(void *ctx, uint8_t *member,
                                     uint8_t *inner) {
     TickCtx *tc = (TickCtx *)ctx;
@@ -3686,7 +3776,8 @@ void World_run_tick(World *self) {
     TICK_HOOK(do_animal_move_nrg, tick_do_animal_move_nrg);
     TICK_HOOK(set_turn_direction, tick_set_turn_direction);
 #undef TICK_HOOK
-    // mouse_override intentionally unset (headless).
+    hooks.mouse_override.fn = tick_mouse_override;
+    hooks.mouse_override.ctx = &tc;
 
     EngineHooks_init(&engine_hooks);
     engine_hooks.cell_loop.fn = tick_cell_loop;
@@ -4038,6 +4129,116 @@ int World_kill_species(World *self, bool is_animal, int species,
     DailyIoOwner_sync_populations(&owner);
     DailyIoOwner_free(&owner);
     return killed;
+}
+/* Session 60: LifeOps exact-cell placement/removal/move.
+ * Placement gate is the caller's (artifact-free, same-kind
+ * empty, species selected -- _ProcEditEvent Populate/Clone
+ * gate); this is _AddOrgotWithStorage's observable core via
+ * owner_add_one.  Capacity growth differs from the original
+ * (port appends one slot, original grows storage by
+ * _gMinOrgotStoreAlloc 30/40/80 when full) -- documented
+ * remainder, proto+0 can differ after placement into a full
+ * species.  Returns member slot or -1. */
+int World_add_orgot_at_cell(World *self, bool is_animal,
+                            int species, int cell) {
+    if (!self || cell < 0 || cell >= World_num_cells(self) ||
+        self->cols <= 0)
+        return -1;
+    Proto1012Vec *protos = is_animal ? &self->zoo_protos
+                                     : &self->leaf_protos;
+    if (species < 0 || (size_t)species >= protos->size) return -1;
+    world_reserve_species_storage(self);
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    uint8_t *member = owner_add_one(&owner, is_animal,
+                                    (int16_t)species, cell,
+                                    cell % self->cols,
+                                    cell / self->cols);
+    int slot = -1;
+    if (member) {
+        const SlBytes *model = is_animal
+                                   ? &self->animal_member_model
+                                   : &self->plant_member_model;
+        slot = (int)((member - model->data) / 0x26);
+        SlBytes *lo = World_layer(self, kCellLo);
+        if ((size_t)cell < lo->size) lo->data[cell] |= 4;
+    }
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    return slot;
+}
+/* Smite core: _KillOffOrgotWithCellStuff(make_bones=1,
+ * sound=1) with death-cause-5 statistics, via
+ * owner_kill_orgot (seed-stage plants skip the death
+ * increment there).  Species is read from the cell layer. */
+bool World_kill_orgot_at_cell(World *self, bool is_animal,
+                              int cell) {
+    if (!self || cell < 0 || cell >= World_num_cells(self))
+        return false;
+    const SlBytes *layer = World_layer(
+        self, is_animal ? kAnimalCell : kPlantCell);
+    if ((size_t)cell >= layer->size ||
+        !(layer->data[cell] & 0x80))
+        return false;
+    const int species = layer->data[cell] & 0x1f;
+    world_reserve_species_storage(self);
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, self);
+    owner_kill_orgot(&owner, is_animal, (int16_t)species, cell);
+    DailyIoOwner_sync_populations(&owner);
+    DailyIoOwner_free(&owner);
+    const SlBytes *after = World_layer(
+        self, is_animal ? kAnimalCell : kPlantCell);
+    return (size_t)cell < after->size &&
+           !(after->data[cell] & 0x80);
+}
+/* Move tool bookkeeping: cell layers, animal index/inner
+ * x/y, plant member cell, cellLo dirty bits.  Occupancy
+ * gate is the caller's. */
+bool World_move_orgot_cell(World *self, bool is_animal, int src,
+                           int dst) {
+    if (!self || src < 0 || dst < 0 ||
+        src >= World_num_cells(self) ||
+        dst >= World_num_cells(self) || self->cols <= 0)
+        return false;
+    SlBytes *layer = World_layer(self, is_animal ? kAnimalCell
+                                                 : kPlantCell);
+    if ((size_t)src >= layer->size || (size_t)dst >= layer->size ||
+        !(layer->data[src] & 0x80) || (layer->data[dst] & 0x80))
+        return false;
+    layer->data[dst] = layer->data[src];
+    layer->data[src] = 0;
+    if (is_animal) {
+        if ((size_t)src < self->animal_cell_index.size &&
+            (size_t)dst < self->animal_cell_index.size) {
+            const int32_t slot =
+                self->animal_cell_index.data[src];
+            self->animal_cell_index.data[dst] = slot;
+            self->animal_cell_index.data[src] = -1;
+            if (slot >= 0 &&
+                (size_t)(slot + 1) * 58 <=
+                    self->animal_inner_model.size) {
+                uint8_t *inner =
+                    self->animal_inner_model.data +
+                    (size_t)slot * 58;
+                const int dx = dst % self->cols;
+                const int dy = dst / self->cols;
+                inner[0] = (uint8_t)dx;
+                inner[1] = (uint8_t)(dx >> 8);
+                inner[2] = (uint8_t)dy;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < self->plant_member_cell.size; ++i)
+            if (self->plant_member_cell.data[i] == src) {
+                self->plant_member_cell.data[i] = dst;
+                break;
+            }
+    }
+    SlBytes *lo = World_layer(self, kCellLo);
+    if ((size_t)src < lo->size) lo->data[src] |= 4;
+    if ((size_t)dst < lo->size) lo->data[dst] |= 4;
+    return true;
 }
 /* ---- Session 29 item 4: Build World (_BuildAWorld chain) ----
  * Lifted from the decompilation/disassembly (Ghidra work/ local,
@@ -5336,11 +5537,13 @@ static void lab_set_consistent_state(DailyIoOwner *owner,
             ((uint32_t)inner[0x26] + 1) * 2;
         if (gest_cap < lab_word(inner, 4))
             put_word(inner, 4, (uint16_t)gest_cap);
-        uint32_t base = (uint32_t)member[0x21]
-                        << (ls->life_span_exp & 0x1f);
-        if (base == 0)
-            base = (1u << (ls->life_span_exp & 0x1f)) + 4;
-        const uint32_t max_age = base * 14 / 10;
+        /* Session 60: exact 16-bit-shift age base via
+         * _GetAnimalAgeParams (the old 32-bit shift diverged
+         * when bit 15 set or exp >= 16). */
+        int32_t age_a = 0, age_b = 0, age_c = 0;
+        get_animal_age_params(member, inner, ls->life_span_exp,
+                              &age_a, &age_b, &age_c);
+        const uint32_t max_age = (uint32_t)age_a;
         if (max_age < lab_word(member, 0x16))
             put_word(member, 0x16, (uint16_t)max_age);
         const int gender = inner[0x28] & 3;
@@ -5361,6 +5564,63 @@ static void lab_set_consistent_state(DailyIoOwner *owner,
         put_word(member, 0x14, (uint16_t)(member[0x1f] << 8));
     set_common_state(ls, member, inner, cell, layers, &w->rng,
                      hooks);
+}
+/* Session 60: _UpdateAllSpeciesTimeStuff 4:0x5c30, called on
+ * Physics accept when ticks/pre-gestation/pre-growth/
+ * lifespan changed.  Cells ascending; presence bit 0x80;
+ * member resolved by cell index with species check (port
+ * equivalent of _FindOrgotXYSpecies; NULL member guarded --
+ * the original dereferences it, labelled deviation).
+ * _SetConsistentState per animal (thresholds, clamps,
+ * _SetCommonState with its QRand draw, in cell order), then
+ * age rescale iff lifespan exponent changed.  Entry
+ * _SZ_ServiceSong has no port counterpart here (presentation
+ * no-op).  Returns animals processed. */
+int World_update_all_species_time_stuff(World *w, int old_exp,
+                                        int new_exp) {
+    if (!w) return 0;
+    const int32_t n = World_num_cells(w);
+    if (n <= 0) return 0;
+    DailyIoOwner owner;
+    DailyIoOwner_init(&owner, w);
+    CellLayers layers;
+    DailyIoOwner_layers(&owner, &layers);
+    EngineLoopHooks hooks;
+    DailyIoOwner_kill_hooks(&owner, &hooks);
+    const SlBytes *animal_layer = World_layer(w, kAnimalCell);
+    int processed = 0;
+    for (int32_t cell = 0; cell < n; ++cell) {
+        if ((size_t)cell >= animal_layer->size) break;
+        const uint8_t b = animal_layer->data[cell];
+        if (!(b & 0x80)) continue;
+        if ((size_t)cell >= w->animal_cell_index.size) continue;
+        const int32_t slot = w->animal_cell_index.data[cell];
+        if (slot < 0 ||
+            (size_t)slot >= w->animal_member_species.size ||
+            w->animal_member_species.data[slot] != (b & 0x1f) ||
+            (size_t)(slot + 1) * 0x26 >
+                w->animal_member_model.size)
+            continue;
+        uint8_t *member =
+            w->animal_member_model.data + (size_t)slot * 0x26;
+        uint8_t *inner =
+            (size_t)(slot + 1) * 58 <= w->animal_inner_model.size
+                ? w->animal_inner_model.data + (size_t)slot * 58
+                : NULL;
+        lab_set_consistent_state(&owner, member, inner, cell,
+                                 &layers, &hooks);
+        if (new_exp != old_exp) {
+            unsigned nn = (unsigned)new_exp & 0xffu;
+            unsigned oo = (unsigned)old_exp & 0xffu;
+            uint32_t age = lab_word(member, 0x16);
+            uint32_t v = nn >= 32 ? 0u : (age << nn);
+            v = oo >= 32 ? 0u : (v >> oo);
+            put_word(member, 0x16, (uint16_t)(v + 1));
+        }
+        ++processed;
+    }
+    DailyIoOwner_free(&owner);
+    return processed;
 }
 /* _ModifyOneInPopulation 4:0x6b4c: _gMutationExp saved, set
  * to 6, restored; asexual genetics from the proto genome;
@@ -5555,6 +5815,163 @@ bool World_create_species(World *self, bool is_animal) {
     (void)daily_data_log_species_created(&owner.io, proto,
                                          is_animal);
     DailyIoOwner_free(&owner);
+    return true;
+}
+
+bool World_speciate_action(World *self, int action, bool plant,
+                           int source, int target,
+                           int32_t member_number,
+                           int *out_target,
+                           int32_t *out_number) {
+    if (!self || source < 0 || source >= 32) return false;
+    const bool is_animal = !plant;
+    Proto1012Vec *protos =
+        is_animal ? &self->zoo_protos : &self->leaf_protos;
+    if ((size_t)source >= protos->size) return false;
+    /* Resolve member by species + number (hilite identity). */
+    SlBytes *model = is_animal ? &self->animal_member_model
+                               : &self->plant_member_model;
+    const U16Vec *mspec = is_animal ? &self->animal_member_species
+                                    : &self->plant_member_species;
+    uint8_t *member = NULL;
+    size_t slot = 0;
+    for (size_t i = 0; i < mspec->size; ++i) {
+        if (mspec->data[i] != (uint16_t)source) continue;
+        if ((i + 1) * 0x26 > model->size) break;
+        uint8_t *m = model->data + i * 0x26;
+        if (!(m[8] & 1)) continue;
+        const int32_t num =
+            (int32_t)((uint32_t)m[4] | ((uint32_t)m[5] << 8) |
+                      ((uint32_t)m[6] << 16) |
+                      ((uint32_t)m[7] << 24));
+        if (num == member_number) { member = m; slot = i; break; }
+    }
+    if (!member) return false;
+    int cell = -1;
+    if (is_animal) {
+        if ((slot + 1) * 58 <= self->animal_inner_model.size) {
+            const uint8_t *in =
+                self->animal_inner_model.data + slot * 58;
+            cell = in[2] * self->cols + (in[0] | (in[1] << 8));
+        }
+    } else if (slot < self->plant_member_cell.size) {
+        cell = self->plant_member_cell.data[slot];
+    }
+    if (action == 0) {
+        uint8_t *proto = protos->data[source].bytes;
+        SlBytes *inners = is_animal ? &self->zoo_proto_inner
+                                    : &self->leaf_proto_inner;
+        uint8_t *pinner =
+            is_animal && (size_t)(source + 1) * 58 <= inners->size
+                ? inners->data + (size_t)source * 58 : NULL;
+        uint8_t *minner =
+            is_animal && (slot + 1) * 58 <=
+                             self->animal_inner_model.size
+                ? self->animal_inner_model.data + slot * 58
+                : NULL;
+        copy_orgot_genome(proto + 0x28, member, pinner, minner);
+        if (out_target) *out_target = source;
+        if (out_number) *out_number = member_number;
+        return true;
+    }
+    if (action == 2) {
+        if (target < 0 || target >= 32 || target == source ||
+            (size_t)target >= protos->size || cell < 0)
+            return false;
+        DailyIoOwner owner;
+        DailyIoOwner_init(&owner, self);
+        owner_change_species(&owner, is_animal, member, cell,
+                             (int16_t)source, (int16_t)target);
+        DailyIoOwner_free(&owner);
+        if (out_target) *out_target = target;
+        if (out_number)
+            *out_number =
+                (int32_t)((uint32_t)member[4] |
+                          ((uint32_t)member[5] << 8) |
+                          ((uint32_t)member[6] << 16) |
+                          ((uint32_t)member[7] << 24));
+        return true;
+    }
+    if (action != 1 || cell < 0 || protos->size >= 32)
+        return false;
+    /* New species: _CreateNewSpecies (name from blab table
+     * in original; port fallback label here, renamed by
+     * user in SpeciesLab), history, change, genome, icons. */
+    const int index = (int)protos->size;
+    uint8_t *proto = World_initialize_species(
+        self, is_animal, (int16_t)index,
+        is_animal ? "New Animal" : "New Plant");
+    if (!proto) return false;
+    SpeciesRecordVec *records =
+        is_animal ? &self->animal_records : &self->plant_records;
+    if (records->size == (size_t)index) {
+        SpeciesRecord blank;
+        SpeciesRecord_init(&blank);
+        SL_VEC_PUSH(*records, blank);
+    }
+    if (self->has_bio) {
+        record_history(&self->bio, &self->state, true,
+                       (uint8_t)source, plant ? 1 : 0, 0x3c,
+                       NULL);
+        record_history(&self->bio, &self->state, true,
+                       (uint8_t)index, plant ? 1 : 0, 0x19,
+                       NULL);
+    }
+    /* Member pointer may have moved if initialize reserved
+     * model capacity: re-resolve by slot (slot identity is
+     * stable; models only grow). */
+    member = model->data + slot * 0x26;
+    {
+        DailyIoOwner owner;
+        DailyIoOwner_init(&owner, self);
+        owner_change_species(&owner, is_animal, member, cell,
+                             (int16_t)source, (int16_t)index);
+        proto = protos->data[index].bytes;
+        SlBytes *inners = is_animal ? &self->zoo_proto_inner
+                                    : &self->leaf_proto_inner;
+        uint8_t *pinner =
+            is_animal && (size_t)(index + 1) * 58 <= inners->size
+                ? inners->data + (size_t)index * 58 : NULL;
+        uint8_t *minner =
+            is_animal && (slot + 1) * 58 <=
+                             self->animal_inner_model.size
+                ? self->animal_inner_model.data + slot * 58
+                : NULL;
+        copy_orgot_genome(proto + 0x28, member, pinner, minner);
+        (void)daily_data_log_species_created(&owner.io, proto,
+                                             is_animal);
+        DailyIoOwner_free(&owner);
+    }
+    if (self->species_tile_bank.data) {
+        const int src_base =
+            (source + (is_animal ? 0x40 : 0xc0)) * 4;
+        const int dst_base =
+            (index + (is_animal ? 0x40 : 0xc0)) * 4;
+        if (src_base + 4 <= self->species_tile_bank_tiles &&
+            dst_base + 4 <= self->species_tile_bank_tiles) {
+            memcpy(self->species_tile_bank.data +
+                       (size_t)dst_base * 128,
+                   self->species_tile_bank.data +
+                       (size_t)src_base * 128,
+                   512);
+            genome_modify_icons(self->species_tile_bank.data,
+                                self->species_tile_bank_tiles,
+                                is_animal,
+                                protos->data[index].bytes,
+                                self->fix_icon_recolour,
+                                &self->rng);
+        }
+    }
+    self->state.gSelectedOrgot = (int16_t)index;
+    self->state.gMeatLeafSelect = plant ? 2 : 1;
+    self->state.gRedrawDashboard = 1;
+    if (out_target) *out_target = index;
+    if (out_number)
+        *out_number =
+            (int32_t)((uint32_t)member[4] |
+                      ((uint32_t)member[5] << 8) |
+                      ((uint32_t)member[6] << 16) |
+                      ((uint32_t)member[7] << 24));
     return true;
 }
 bool World_copy_species(World *self, bool is_animal,

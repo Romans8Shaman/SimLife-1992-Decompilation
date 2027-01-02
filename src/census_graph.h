@@ -776,15 +776,27 @@ typedef struct {
     const char *rating_label; /* ptr23 */
     const char *status_label; /* ptr24 */
     const char *rating_title; /* ptr1-21 via rating_ptr */
-    const char *hint;         /* ptr42/44/65 by condition */
+    /* Session 54 (draw helper 10:0xef70 lifted): status_text
+     * is the value after the ptr24 label -- ptr44 when stats
+     * recording is off, else ptr65 when no life, else the
+     * ds:0x74f6 phrase (producer 10:0xe1be lifted session
+     * 55; NULL only before the first update / no table).
+     * hint is ptr42, drawn only when life is present; NULL
+     * blanks the fourth line exactly as the original. */
+    const char *status_text;
+    const char *hint; /* ptr42 or NULL */
 } CensusEvaluationData;
-/* Rating title ptr (1-21) from score thresholds
- * 500/2000/20000/100000/200000/400000 and percent-change
- * bands (seg10 draw helper + rating fn, session 30 item 2):
- * change >= 1 -> ptr15-21, -3..0 -> ptr1-7, <= -4 -> ptr8-14,
- * ascending with score inside each band. */
+/* Rating title ptr (1-21), helper 10:0xf2c6 lifted session
+ * 54: score thresholds 500/2000/20000/80000/200000/400000;
+ * percent change >= 1 -> ptr15-21, <= -3 -> ptr1-7, else
+ * (-2..0) -> ptr8-14, ascending with score in each band.
+ * (Session 30 had the falling/flat bases swapped, <= -4,
+ * and 100000; all three corrected from disassembly.) */
 int census_evaluation_rating_ptr(uint32_t score,
                                  int32_t percent_change);
+/* Score-trend arrow picture (10:0xef70): percent change
+ * >= 1 -> 0x1cc2, <= -3 -> 0x1cc1, else 0 (no picture). */
+int census_evaluation_arrow_pic(int32_t percent_change);
 void CensusEvaluationData_init(CensusEvaluationData *self);
 int census_diversity_nonzero(const int16_t *table, int count);
 int32_t census_evaluation_percent_change(uint32_t score,
@@ -794,9 +806,13 @@ int32_t census_evaluation_percent_change(uint32_t score,
 uint32_t census_evaluation_score(int animal_diversity,
                                  int plant_diversity, uint32_t eco_score,
                                  uint32_t log_factor);
-/* Overlay [H geometry; draw helper 10:0xef70 not lifted]: score
- * bar + diversity bars inside the window's largest custom
- * object, honouring object_visible for 0x1503..0x1512 outlines. */
+/* Overlay: draw helper 10:0xef70 lifted session 54.  Four
+ * 12px-pitch lines inside object 0x1513, font 2, fore colour
+ * 4, value areas cleared to colour 8 from label-width+4 to
+ * the rect right edge: score value (+ trend arrow picture
+ * right-aligned), rating title, status text, hint in colour
+ * 13 (blanked when NULL).  No diversity bars: the original
+ * draws none. */
 int draw_census_evaluation_overlay(Framebuffer *fb, DrawContext *ctx,
                                    const WindowDef *window, int origin_x,
                                    int origin_y,
@@ -1262,8 +1278,11 @@ typedef struct {
     struct { void (*fn)(void *ctx, int tutor_id, int arg); void *ctx; }
         tutor;
     struct { void (*fn)(void *ctx, int help_id); void *ctx; } help;
-    struct { void (*fn)(void *ctx, int32_t value); void *ctx; }
-        show_message; /* evaluation _ShowMessage(itoa(value)) */
+    struct { void (*fn)(void *ctx, int32_t value, int ptr);
+             void *ctx; }
+        show_message; /* evaluation _ShowMessage(ptr41,
+                       * itoa(value), ptr25..40/43, empty):
+                       * value + group-phrase ptr index */
     struct { void (*fn)(void *ctx, CensusWindowKind kind); void *ctx; }
         redraw;
     struct { void (*fn)(void *ctx, int group, int index); void *ctx; }
@@ -1289,6 +1308,7 @@ typedef struct {
     int tile_id;         /* history selected tile, -1 none */
     bool has_message;    /* evaluation message value present */
     int32_t message_value;
+    int message_ptr;     /* table-1020 group phrase ptr */
     int gene_index;      /* gene-pool row 0..8, -1 none */
     int foodweb_group;   /* 0 = 1a17.., 1 = 1a20.., -1 none */
     int foodweb_index;

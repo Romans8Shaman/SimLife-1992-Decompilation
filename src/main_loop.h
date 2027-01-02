@@ -207,6 +207,30 @@ typedef struct {
     MainLoopVoidHook beep;
     /* Session 27: HELP buttons / label help -> WinHelp topic. */
     MainLoopIntHook help_topic;
+    /* Session 58: Orgot Variables gauge writeback.  The
+     * caller owns the live member records; MainLoop reports
+     * the gauge object id and the clicked fraction
+     * (0..1024 of the authored gauge rect).  The caller
+     * converts through the gauge's original min/max and
+     * writes the member field (_win_ShowVarsGaugeHandler
+     * 9:0x692e / _ProcShowVariables 9:0x7cca scaling). */
+    struct {
+        void (*fn)(void *ctx, int object_id, int fraction1024);
+        void *ctx;
+    } variables_gauge;
+    /* Session 58: Physics accept side-effects that need the
+     * world (_ClosePhysicsDlg 9:0x2dcc steps 4+6):
+     * _UpdateAllSpeciesTimeStuff when time_stuff is true
+     * (age rescale old_lifespan_exp -> new_lifespan_exp),
+     * and the unconditional _RecordHistory(0xff,0xff,0x2c).
+     * Fired at the original point in the accept sequence,
+     * after the gTime rescales and before the difficulty
+     * custom marking is observable to the caller. */
+    struct {
+        void (*fn)(void *ctx, bool time_stuff,
+                   int old_lifespan_exp, int new_lifespan_exp);
+        void *ctx;
+    } physics_accept;
 } MainLoopHooks;
 void MainLoopHooks_init(MainLoopHooks *self);
 
@@ -257,7 +281,19 @@ typedef enum {
     MainPanel_AnimalGenome,     /* win 14, _ProcAnimalGenome */
     MainPanel_PlantGenome,      /* win 15, _ProcPlantGenome */
     /* Session 30 item 1: World Building Options dialog. */
-    MainPanel_WorldOptions      /* win 32, _DoWorldBuildingOptionDLOG */
+    MainPanel_WorldOptions,     /* win 32, _DoWorldBuildingOptionDLOG */
+    /* Session 58: orgot inspectors + Gene Order cheat panel.
+     * Phenotype windows have no _Proc* in the original;
+     * Variables animal has _ProcShowVariables, plant kind 39
+     * has none (gauge hook only); Gene Order _ProcGeneOrder. */
+    MainPanel_PhenotypeAnimal,  /* win 7, _ShowAnimalPhenotypeDLOG */
+    MainPanel_PhenotypePlant,   /* win 8, _ShowPlantPhenotypeDLOG */
+    MainPanel_VariablesAnimal,  /* win 30, _ProcShowVariables */
+    MainPanel_VariablesPlant,   /* win 39, plant variables */
+    MainPanel_GeneOrder,        /* win 43, _ProcGeneOrder (EGAD) */
+    MainPanel_Speciate,         /* win 9, _ShowSpeciateDLOG */
+    MainPanel_Fund,             /* win 38, _ShowFundDialog */
+    MainPanel_Rodney            /* win 53, _ShowAboutRodDLOG */
 } MainPanel;
 const char *MainPanel_name(MainPanel panel);
 /* win_ id for a panel, -1 for MainPanel_None. */
@@ -445,6 +481,15 @@ typedef struct {
     /* Build World pending gauge values 0..0x40 by object order
      * 0x21c..0x224; -1 = untouched (use live field). */
     int build_gauges[9];
+    /* Session 56: World Design "New World Name" edit field
+     * (object 0x226; original overlays a Win16 edit control
+     * seeded from _gWorldNameStr, kept on OK, restored on
+     * cancel).  Pending text only: main.c seeds it from
+     * World.world_name on open and commits it in the build
+     * hook; editing is click-to-focus text entry. */
+    char world_name_text[64];
+    bool world_name_editing;
+    bool world_name_seeded;
     /* Session 30 item 1: World Building Options pending state
      * (_DoWorldBuildingOptionDLOG locals: gShowWorldSteps,
      * gMakeLakes, gThingsToCreate normalised 1..5).  Committed
@@ -462,6 +507,66 @@ typedef struct {
     int value_popup_field;
     uint64_t value_popup_opens;
     uint64_t value_popup_choices;
+    /* Session 59: Animal Genome preference-tile species
+     * popup (_ProcAnimalGenome 8:0x881e+i*0x8a ->
+     * _SpeciesSelectPopUp 5:0x8242, All disabled).  The
+     * popup itself is the census species popup in
+     * census_state; pref_popup_tile is the preference
+     * slot 0..7 it will write on a pick, -1 = none. */
+    int pref_popup_tile;
+    uint64_t pref_popup_opens;
+    uint64_t pref_popup_choices;
+    /* Session 59: Populate species popup
+     * (_DoPopulateDialog case 0x60c at 9:0x0734:
+     * _gSpeciesSelAllEnable=1, _SpeciesSelectPopUp at
+     * event point +4,+4; replaces cycle-on-click). */
+    bool populate_popup_pending;
+    /* Session 61: Speciate dialog (_ShowSpeciateDLOG
+     * 6:0x6aca, win 0x900).  Source/target species indices
+     * (DGROUP ds:0x60d8/0x60d6), kind fixed at open. */
+    bool speciate_plant;
+    int speciate_source;
+    int speciate_target;
+    bool speciate_popup_pending;
+    uint64_t speciate_actions;
+    /* Session 61: Rodney Mandelbrot (_ShowAboutRodDLOG
+     * 5:0xb730).  Bounds x10000, max_iter persists across
+     * opens (init 128, clamp 16..256), run_max refreshed
+     * only on restart/zoom (original quirk).  Visited
+     * 270x135 canvas, bit7 = plotted, low bits colour. */
+    int rod_xmin, rod_xmax, rod_ymin, rod_ymax;
+    int rod_max_iter, rod_run_max, rod_plotted;
+    uint8_t rod_visited[270 * 135];
+    /* Session 60: LifeOps popup (ribbon 0x415, resource
+     * 0x2a) reusing value_popup; completion applies
+     * popup.sel so cancel reapplies the current submode,
+     * as _ms_PopUpMenuResource leaves sel untouched. */
+    bool lifeops_popup_pending;
+    uint64_t lifeops_popup_opens;
+    uint64_t lifeops_popup_choices;
+    uint64_t populate_popup_opens;
+    uint64_t populate_popup_choices;
+    /* Session 58: highlighted orgot identity
+     * (_gHiliteOrgot/_gHiliteSpecies).  The original holds
+     * far pointers to the member record and species proto;
+     * the port holds kind + species index + member slot +
+     * member number (member+4, the title number), and the
+     * caller re-resolves slot/number against the live
+     * member model each frame, so a dead/reused slot does
+     * not silently show a different orgot. */
+    bool hilite_valid;
+    bool hilite_plant;
+    int hilite_species;
+    int hilite_member;
+    int32_t hilite_number;
+    /* Session 58: Gene Order open-time snapshot
+     * (_OpenGeneOrder DGROUP copies); Never Mind restores
+     * it, Make It So keeps the live edits. */
+    int16_t gene_saved_alt_ga;
+    uint8_t gene_saved_meat[32];
+    uint8_t gene_saved_leaf[9];
+    uint8_t gene_saved_crossovers;
+    bool gene_snapshot_valid;
     /* Species strip scroll offsets (animal/plant). */
     int strip_scroll[2];
     /* Lab name ownership (rename display sync). */
@@ -865,6 +970,12 @@ void MainLoop_panel_layout_origin(const MainLoop *self, int fb_width,
  * or was already the requested panel. */
 bool MainLoop_open_panel(MainLoop *self, MainPanel panel);
 void MainLoop_close_panel(MainLoop *self);
+/* Session 58: set/clear the highlighted orgot
+ * (_gHiliteOrgot).  Also mirrors sim->gHiliteOrgot as the
+ * 0/1 presentation flag the tutor/engine branches read. */
+void MainLoop_set_hilite(MainLoop *self, bool plant, int species,
+                         int member, int32_t number);
+void MainLoop_clear_hilite(MainLoop *self);
 /* Feed BioLab/SpeciesLab species presence (present may be NULL =
  * none present).  selected is clamped to 0..31. */
 void MainLoop_set_panel_species(MainLoop *self, bool plant_mode,
@@ -1019,7 +1130,9 @@ typedef enum {
      * (value)); modal code carries the value.  The eval_values
      * producer (_UpdateEvaluation group counts) is unlifted, so
      * shipped values are still the zeroed defaults. */
-    MainModalPending_EvalMessage
+    MainModalPending_EvalMessage,
+    /* Session 61: Speciate prototype confirm (1007/21). */
+    MainModalPending_SpeciatePrototype
 } MainModalPending;
 
 static inline bool MainLoop_save_prompt_proceeding(

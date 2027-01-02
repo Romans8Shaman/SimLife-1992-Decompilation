@@ -590,10 +590,11 @@ static Win16_Long input_on_mouse_button(GameInputHandler *self, const Win16Msg *
 }
 
 static void input_cheat_letter(GameInputHandler *self, int vk) {
-    /* Case handling: lowercase unless Shift xor CapsLock. */
+    /* Case handling (session 60, _DoKeyDown 11:0xb7be):
+     * uppercase iff Shift is down; CapsLock is ignored. */
     const Win16ModifierKeys mods = shim_modifier_keys();
     char c = (char)vk;
-    if (!(mods.shift ^ mods.caps_lock)) c = (char)(vk + 32);
+    if (!mods.shift) c = (char)(vk + 32);
     self->state.cheat_ring[self->state.cheat_write] = c;
     self->state.cheat_write = (self->state.cheat_write + 1) & 3;
     if (self->state.cheat_count < 4) ++self->state.cheat_count;

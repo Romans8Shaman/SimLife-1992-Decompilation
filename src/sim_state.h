@@ -340,6 +340,12 @@ typedef struct SimState {
     int32_t gTotalNumRequested;  // 14:0xb60a (dword)
     int16_t gLastError;          // 14:0xdbfc
     int16_t gAnimalSoundOn;      // 14:0xd8e2
+    /* Session 60: cheat/physics globals with no port field
+     * before.  gLastTimePct is write-only in the shipped
+     * build (set to 1 on ticks/days rescale and post-load;
+     * no direct readers found). */
+    int32_t gLastTimePct;        // 14:0xb488
+    int16_t gDoEEggHiliteOnly;   // 14:0xd2b0
 } SimState;
 static inline void SimState_init(SimState *self) {
     memset(self, 0, sizeof *self);

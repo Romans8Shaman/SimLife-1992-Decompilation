@@ -118,6 +118,8 @@ static void draw_stats_increment_type(DrawStats *stats, int type) {
 void DrawOptions_init(DrawOptions *self) {
     SL_VEC_INIT(self->text_overrides);
     SL_VEC_INIT(self->gauge_values);
+    SL_VEC_INIT(self->gauge_color_overrides);
+    SL_VEC_INIT(self->gauge_markers);
     SL_VEC_INIT(self->selected_overrides);
     SL_VEC_INIT(self->visible_overrides);
     SL_VEC_INIT(self->bitmap_overrides);
@@ -133,6 +135,8 @@ void DrawOptions_free(DrawOptions *self) {
         sl_string_free(&self->text_overrides.data[i].value);
     SL_VEC_FREE(self->text_overrides);
     SL_VEC_FREE(self->gauge_values);
+    SL_VEC_FREE(self->gauge_color_overrides);
+    SL_VEC_FREE(self->gauge_markers);
     SL_VEC_FREE(self->selected_overrides);
     SL_VEC_FREE(self->visible_overrides);
     SL_VEC_FREE(self->bitmap_overrides);
@@ -144,6 +148,8 @@ void DrawOptions_clear_overrides(DrawOptions *self) {
         sl_string_free(&self->text_overrides.data[i].value);
     self->text_overrides.size = 0;
     self->gauge_values.size = 0;
+    self->gauge_color_overrides.size = 0;
+    self->gauge_markers.size = 0;
     self->selected_overrides.size = 0;
     self->visible_overrides.size = 0;
     self->bitmap_overrides.size = 0;
@@ -193,6 +199,56 @@ void DrawOptions_set_gauge_value(DrawOptions *self, int object_id,
     self->gauge_values.size++;
     self->gauge_values.data[lo].key = object_id;
     self->gauge_values.data[lo].value = value;
+}
+void DrawOptions_set_gauge_color(DrawOptions *self, int object_id,
+                                 int color_index) {
+    size_t lo = 0;
+    while (lo < self->gauge_color_overrides.size &&
+           self->gauge_color_overrides.data[lo].key < object_id)
+        ++lo;
+    if (lo < self->gauge_color_overrides.size &&
+        self->gauge_color_overrides.data[lo].key == object_id) {
+        self->gauge_color_overrides.data[lo].value = color_index;
+        return;
+    }
+    SL_VEC_RESERVE(self->gauge_color_overrides,
+                   self->gauge_color_overrides.size + 1);
+    if (lo < self->gauge_color_overrides.size) {
+        memmove(self->gauge_color_overrides.data + lo + 1,
+                self->gauge_color_overrides.data + lo,
+                (self->gauge_color_overrides.size - lo) *
+                    sizeof *self->gauge_color_overrides.data);
+    }
+    self->gauge_color_overrides.size++;
+    self->gauge_color_overrides.data[lo].key = object_id;
+    self->gauge_color_overrides.data[lo].value = color_index;
+}
+void DrawOptions_set_gauge_markers(DrawOptions *self, int object_id,
+                                   int hi, int lo_thr, int max) {
+    size_t lo = 0;
+    while (lo < self->gauge_markers.size &&
+           self->gauge_markers.data[lo].key < object_id)
+        ++lo;
+    if (lo < self->gauge_markers.size &&
+        self->gauge_markers.data[lo].key == object_id) {
+        self->gauge_markers.data[lo].hi = hi;
+        self->gauge_markers.data[lo].lo = lo_thr;
+        self->gauge_markers.data[lo].max = max;
+        return;
+    }
+    SL_VEC_RESERVE(self->gauge_markers,
+                   self->gauge_markers.size + 1);
+    if (lo < self->gauge_markers.size) {
+        memmove(self->gauge_markers.data + lo + 1,
+                self->gauge_markers.data + lo,
+                (self->gauge_markers.size - lo) *
+                    sizeof *self->gauge_markers.data);
+    }
+    self->gauge_markers.size++;
+    self->gauge_markers.data[lo].key = object_id;
+    self->gauge_markers.data[lo].hi = hi;
+    self->gauge_markers.data[lo].lo = lo_thr;
+    self->gauge_markers.data[lo].max = max;
 }
 void DrawOptions_set_selected_override(DrawOptions *self, int object_id,
                                        bool selected) {
@@ -338,6 +394,32 @@ static bool draw_options_gauge_value(const DrawOptions *self, int object_id,
             return true;
         }
         if (self->gauge_values.data[i].key > object_id) break;
+    }
+    return false;
+}
+static bool draw_options_gauge_color(const DrawOptions *self,
+                                     int object_id, int *out) {
+    for (size_t i = 0; i < self->gauge_color_overrides.size; ++i) {
+        if (self->gauge_color_overrides.data[i].key == object_id) {
+            *out = self->gauge_color_overrides.data[i].value;
+            return true;
+        }
+        if (self->gauge_color_overrides.data[i].key > object_id)
+            break;
+    }
+    return false;
+}
+static bool draw_options_gauge_markers(const DrawOptions *self,
+                                       int object_id, int *hi,
+                                       int *lo, int *max) {
+    for (size_t i = 0; i < self->gauge_markers.size; ++i) {
+        if (self->gauge_markers.data[i].key == object_id) {
+            *hi = self->gauge_markers.data[i].hi;
+            *lo = self->gauge_markers.data[i].lo;
+            *max = self->gauge_markers.data[i].max;
+            return true;
+        }
+        if (self->gauge_markers.data[i].key > object_id) break;
     }
     return false;
 }
@@ -1107,8 +1189,18 @@ bool draw_object(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
     if (draw_options_selected_override(&ctx->options, id,
                                        &selected_override))
         selected = selected_override;
+    int color_index = object_color_index(obj, selected);
+    if (!selected) {
+        /* Session 59: _win_SetObjColor writes tail[0] only,
+         * so a gauge colour override replaces the
+         * unselected index and never the selected one. */
+        int override_index = 0;
+        if (draw_options_gauge_color(&ctx->options, id,
+                                     &override_index))
+            color_index = override_index;
+    }
     const ColorEntry color =
-        WinColors_get(&ctx->colors, object_color_index(obj, selected));
+        WinColors_get(&ctx->colors, color_index);
     const SlOptionalRectI clip = (obj->flags25 & 0x02)
                                      ? sl_optional_recti_some(rect)
                                      : sl_optional_recti_none();
@@ -1325,6 +1417,62 @@ bool draw_object(Framebuffer *fb, DrawContext *ctx, const WindowDef *window,
                                  sl_optional_recti_none(),
                                  sl_optional_u8_some(thumb->byte3));
                     if (stats) ++stats->bitmaps_drawn;
+                }
+            }
+            if (horiz) {
+                /* Session 59: threshold-marker strip
+                 * (helper 9:0x6f22, Variables animal
+                 * health/food/water/age).  Original: strip
+                 * at (authored left-3, authored top-10),
+                 * width (authored right+3)-authored left,
+                 * height 8, filled colour 8; bitmap 7365
+                 * at (width-6)*hi/max and 7366 at
+                 * (width-6)*lo/max, each clamped to max
+                 * and skipped when zero; both zero = no
+                 * strip.  rect here is the expanded gauge
+                 * rect (authored + (-4,-6,+6,+6)), so the
+                 * strip lands at rect.left+1, rect.top-4
+                 * with width RectI_width(rect)-7. */
+                int m_hi = 0, m_lo = 0, m_max = 0;
+                if (draw_options_gauge_markers(
+                        &ctx->options, id, &m_hi, &m_lo,
+                        &m_max) &&
+                    (m_hi != 0 || m_lo != 0) && m_max > 0) {
+                    const int sx = rect.left + 1;
+                    const int sy = rect.top - 4;
+                    const int sw = RectI_width(rect) - 7;
+                    if (sw > 6) {
+                        Framebuffer_fill_rect(fb, sx, sy, sw, 8,
+                                              8);
+                        const int thr[2] = {m_hi, m_lo};
+                        for (int i = 0; i < 2; ++i) {
+                            if (thr[i] == 0) continue;
+                            int t = thr[i];
+                            if (t > m_max) t = m_max;
+                            if (t < 0) t = 0;
+                            const int mx =
+                                sx + (sw - 6) * t / m_max;
+                            const Picture *mark =
+                                DrawContext_picture(
+                                    ctx, i == 0 ? 7365 : 7366);
+                            if (mark) {
+                                blit_picture(
+                                    fb, mark, mx, sy,
+                                    sl_optional_recti_none(),
+                                    sl_optional_u8_some(
+                                        mark->byte3));
+                                if (stats)
+                                    ++stats->bitmaps_drawn;
+                            } else {
+                                /* No-data fallback: a tick
+                                 * so the threshold stays
+                                 * visible without art. */
+                                Framebuffer_fill_rect(
+                                    fb, mx, sy, 2, 8,
+                                    i == 0 ? 2 : 1);
+                            }
+                        }
+                    }
                 }
             }
             if (stats) ++stats->gauges_drawn;

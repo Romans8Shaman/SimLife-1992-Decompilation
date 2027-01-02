@@ -155,13 +155,15 @@ static void test_genome_populate_build(void) {
     CHECK(f.loop.panel.populate_placement == 0x12, "land stored");
     panel_click(&f, 0x606);
     CHECK(f.loop.panel.populate_placement == 0x13, "water stored");
+    /* Session 59: species arrow opens the two-grid popup;
+     * release on a plant cell. */
+    panel_click(&f, 0x60c);
     {
-        UiEvent ev; UiEvent_init(&ev);
-        ev.kind = MainPanel_window_kind(MainPanel_Populate);
-        ev.object_id = 0x60c;
-        ev.event_word = kEventLeftDown;
-        ev.modifier_word = 1; /* Shift */
-        MainLoop_on_panel_event(&f.loop, &ev);
+        CensusPopupState *popup =
+            &f.loop.panel.census_state.popup;
+        MainLoop_on_census_release(
+            &f.loop, popup->plant_rect.left + 9,
+            popup->plant_rect.top + 9);
     }
     CHECK(f.loop.panel.populate_plant, "plant populate reachable");
     MainLoop_close_panel(&f.loop);

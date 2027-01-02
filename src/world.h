@@ -194,6 +194,7 @@ typedef struct {
     int32_t evaluation_pct_change;
     int32_t eval_values[18];   /* ds:0x74aa, session 51 */
     int16_t eval_visible[16];  /* ds:0x748a */
+    int16_t eval_status_ptr;   /* ds:0x74f6, session 55 */
     bool data_log_on;
     FILE *data_log_file;
     uint32_t data_log_options; /* 24-bit DUMP_OPT_* word; 0 = ALL sentinel */
@@ -224,6 +225,22 @@ typedef struct {
     uint64_t krill_gate_draws;  // Random() draws at the krill gate
     uint64_t krill_steps;       // sun_krill_step calls that changed a byte
     int16_t last_animal_start_species;  // QRandom()&31 draw, see .c
+    /* Session 61: Carrot input snapshot (presentation/input
+     * state, excluded from checksum; still_down false in
+     * headless runs so determinism is untouched).  Mouse in
+     * edit-window client pixels; tile_left/top = edit tile
+     * area origin; edit_origin = view cell origin. */
+    struct {
+        bool still_down, option_key;
+        int mouse_x, mouse_y;
+        int edit_origin_x, edit_origin_y;
+        int tile_left, tile_top;
+        bool dashboard_plant;
+        int dashboard_species;
+        bool hilite_valid, hilite_plant;
+        int hilite_species;
+        int32_t hilite_number;
+    } carrot;
 } World;
 void World_init(World *self);
 void World_free(World *self);
@@ -322,6 +339,25 @@ int World_populate_species(World *self, bool is_animal, int species,
                            int count, int placement, int grouping);
 int World_kill_species(World *self, bool is_animal, int species,
                        int count);
+/* Session 60: LifeOps exact-cell add/kill/move. */
+int World_add_orgot_at_cell(World *self, bool is_animal,
+                            int species, int cell);
+bool World_kill_orgot_at_cell(World *self, bool is_animal,
+                              int cell);
+bool World_move_orgot_cell(World *self, bool is_animal, int src,
+                           int dst);
+/* Session 61: publish Carrot mouse/modifier/target snapshot
+ * sampled by the UI before ticking (_ComputeTickEnergy
+ * 2:0x97ba carrot block). */
+void World_set_carrot_input(World *self, bool still_down,
+                            bool option_key, int mouse_x,
+                            int mouse_y, int edit_origin_x,
+                            int edit_origin_y, int tile_left,
+                            int tile_top, bool dashboard_plant,
+                            int dashboard_species,
+                            bool hilite_valid, bool hilite_plant,
+                            int hilite_species,
+                            int32_t hilite_number);
 /* Session 29 item 4: Build World OK tail (_ShowWorldDesignDLOG
  * wipe/alloc semantics) + _BuildAWorld terrain chain.  Gauge,
  * option (gThingsToCreate/gMakeLakes/gShowWorldSteps, modifier
@@ -335,6 +371,25 @@ void World_pre_populate(World *self, int animal_groups,
                         int plant_groups);
 size_t World_species_alive(const World *self, bool is_animal,
                            int species);
+/* Session 60: _UpdateAllSpeciesTimeStuff (Physics accept). */
+/* Session 61: Speciate dialog actions (_ShowSpeciateDLOG
+ * 6:0x6aca): 0 = make member prototype of its species
+ * (_CopyOrgotGenome to proto), 1 = make member into a new
+ * species (_CreateNewSpecies + history 0x3c/0x19 +
+ * _ChangeTheSpecies + genome/icon copy + _ModifyIcons),
+ * 2 = change member into target species.  Member resolved
+ * by kind+source species+member number; false (no change)
+ * when not found / target invalid / kind full (==32 gate
+ * is in MainLoop; >=32 also refused here).  On success
+ * *out_target (if non-NULL) = resulting species index and
+ * *out_number = resulting member number. */
+bool World_speciate_action(World *self, int action, bool plant,
+                           int source, int target,
+                           int32_t member_number,
+                           int *out_target,
+                           int32_t *out_number);
+int World_update_all_species_time_stuff(World *w, int old_exp,
+                                        int new_exp);
 /* Session 23 item 5: SpeciesLab/BiologyLab world operations.
  * World_population_to_prototype: _DoPopulation2Protoype
  * 4:0x5e54 on the selected proto (do_population2_prototype).

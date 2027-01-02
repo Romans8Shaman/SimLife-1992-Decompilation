@@ -908,6 +908,261 @@ static uint8_t edit_layer_byte(SlByteSpan layer, size_t idx) {
     return idx < layer.size ? layer.data[idx] : 0;
 }
 
+/* ---- Session 60: _DrawEditTiles 6:0x5532 tile composite --------
+ * Per cell: opaque base terrain tile (_gr_FastTileBuf: copy,
+ * nibble 13 -> 15), then at most one masked overlay in strict
+ * priority bones > animal > plant > walls > toxins > mutagens
+ * > food > house (_gr_FastMaskedTileBuf: nibble 13 skipped),
+ * then hilite (invert + tile 7/8, animal/plant branch only),
+ * fire and dozer masked overlays, then temp/moist/soil 8x8
+ * checker quadrants over everything.
+ *
+ * Orientation: bank art is stored bottom-up (memory row 0 =
+ * visual bottom; shoreline tile 571 north-water has water in
+ * stored rows 11-15), so bank tiles draw flipped vertically
+ * here.  Species tiles are the exception: the port's species
+ * loader packs them top-down (tile_set.c), so they draw
+ * unflipped and match BioLab.  The session-10 "rows top-down"
+ * note in tile_set.h describes the port packing, not the
+ * shipped bank. */
+static const uint8_t kShoreTable[16] = {0, 10, 13, 14, 12, 7, 9, 8,
+                                        11, 1, 3, 2, 15, 4, 6, 5};
+int edit_tile_shore_index(int wet_nabe) {
+    return kShoreTable[wet_nabe & 15];
+}
+int edit_tile_base_id(int pres, int alt, bool wet, int wet_nabe) {
+    if (wet) return 0;
+    if (alt == 0) return 0x230 + edit_tile_shore_index(wet_nabe);
+    return ((pres & 0x78) * 2) + edit_tile_shore_index(wet_nabe);
+}
+int edit_tile_wall_id(bool tall_walls, int wall_mask) {
+    if (!tall_walls) return 4;
+    switch (wall_mask & 15) {
+        case 0: case 5: case 13: return 0x270;
+        case 1: case 9: return 0x273;
+        case 2: case 6: return 0x272;
+        case 3: case 7: case 11: case 15: return 0x277;
+        case 4: return 0x275;
+        case 8: return 0x274;
+        case 10: case 14: return 0x271;
+        default: return 0x276; /* 12 */
+    }
+}
+int edit_tile_dozer_id(int dir) {
+    switch (dir) {
+        case 0: case 1: return 0x223;
+        case 2: case 3: return 0x221;
+        case 4: case 5: return 0x224;
+        case 6: case 7: return 0x222;
+        default: return -1;
+    }
+}
+
+/* Composite one tile into buf[16*16] palette indices.
+ * flip=true for shipped bank art (bottom-up), false for
+ * port-packed species tiles.  masked: skip 13; opaque:
+ * 13 -> 15. */
+static void edit_composite_tile(const TileSet *tiles, int tile_id,
+                                bool flip, bool masked,
+                                uint8_t buf[256]) {
+    const uint8_t *bytes = tile_set_tile_bytes(tiles, tile_id);
+    if (!bytes) return;
+    for (int row = 0; row < 16; ++row) {
+        const int src_row = flip ? 15 - row : row;
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t b = bytes[src_row * 8 + i];
+            const uint8_t pair[2] = {(uint8_t)(b >> 4),
+                                     (uint8_t)(b & 0x0f)};
+            for (int k = 0; k < 2; ++k) {
+                uint8_t color = pair[k];
+                if (color == TILE_SET_TRANSPARENT) {
+                    if (masked) continue;
+                    color = 15;
+                }
+                buf[row * 16 + 2 * i + k] = color;
+            }
+        }
+    }
+}
+
+static int edit_wet_nabe(const EditLayers *layers, int cx, int cy) {
+    if (layers->water_on == 0) return 0;
+    int mask = 0;
+    const size_t idx = (size_t)(cy * layers->cols + cx);
+    if (cy > 0 &&
+        (edit_layer_byte(layers->cell_lo, idx - (size_t)layers->cols) &
+         0x40))
+        mask |= 8;
+    if (cy < layers->rows - 1 &&
+        (edit_layer_byte(layers->cell_lo, idx + (size_t)layers->cols) &
+         0x40))
+        mask |= 4;
+    if (cx < layers->cols - 1 &&
+        (edit_layer_byte(layers->cell_lo, idx + 1) & 0x40))
+        mask |= 2;
+    if (cx > 0 && (edit_layer_byte(layers->cell_lo, idx - 1) & 0x40))
+        mask |= 1;
+    return mask;
+}
+
+static int edit_wall_mask(const EditLayers *layers, int cx, int cy) {
+    int mask = 0;
+    const size_t idx = (size_t)(cy * layers->cols + cx);
+    if (cx > 0 &&
+        (edit_layer_byte(layers->pres, idx - 1) & 7) == 1)
+        mask |= 1;
+    if (cy != layers->rows - 1 &&
+        (edit_layer_byte(layers->pres, idx + (size_t)layers->cols) & 7) ==
+            1)
+        mask |= 2;
+    if (cx != layers->cols - 1 &&
+        (edit_layer_byte(layers->pres, idx + 1) & 7) == 1)
+        mask |= 4;
+    if (cy > 0 &&
+        (edit_layer_byte(layers->pres, idx - (size_t)layers->cols) & 7) ==
+            1)
+        mask |= 8;
+    return mask;
+}
+
+/* _gr_CheckerBoxBuf quadrant: top-left 8x8, byte = py even ?
+ * Hi[value] : Lo[value], colour = px even ? byte>>4 : byte&15.
+ * Tables are the DGROUP pairs already in lifemap.c. */
+static void edit_checker(uint8_t buf[256], int value,
+                         const uint8_t lo[8], const uint8_t hi[8]) {
+    if (value < 0) value = 0;
+    if (value > 7) value = 7;
+    for (int py = 0; py < 8; ++py) {
+        const uint8_t byte = (py % 2 == 0) ? hi[value] : lo[value];
+        for (int px = 0; px < 8; ++px)
+            buf[py * 16 + px] =
+                (uint8_t)((px % 2 == 0) ? (byte >> 4) : (byte & 0x0f));
+    }
+}
+
+static void edit_draw_cell_tiles(const EditLayers *layers, int cx,
+                                 int cy, uint8_t buf[256]) {
+    static const uint8_t kMoistLo[8] = {0x66, 0xb6, 0xbb, 0xbb,
+                                        0xab, 0xaa, 0x2a, 0x22};
+    static const uint8_t kMoistHi[8] = {0x66, 0x6b, 0xbb, 0xba,
+                                        0xba, 0xaa, 0xa2, 0x22};
+    static const uint8_t kSoilLo[8] = {0x77, 0x76, 0x66, 0x66,
+                                       0x63, 0x33, 0x30, 0x00};
+    static const uint8_t kSoilHi[8] = {0x77, 0x67, 0x66, 0x66,
+                                       0x36, 0x33, 0x03, 0x00};
+    static const uint8_t kTempLo[8] = {0xff, 0xfb, 0xbb, 0xbb,
+                                       0xb9, 0x99, 0x91, 0x11};
+    static const uint8_t kTempHi[8] = {0xff, 0xbf, 0xbb, 0x9b,
+                                       0x9b, 0x99, 0x19, 0x11};
+    const size_t idx = (size_t)(cy * layers->cols + cx);
+    const uint8_t pres = edit_layer_byte(layers->pres, idx);
+    const uint8_t lo = edit_layer_byte(layers->cell_lo, idx);
+    const int alt = (pres & (uint8_t)layers->hill_on) & 0x78;
+    const bool wet = ((lo & (uint8_t)layers->water_on) & 0x40) != 0;
+    const int art = pres & 7;
+    const bool art_bones =
+        art == 5 && (1 & layers->bio_on) != 0;
+    const bool art_walls =
+        art == 1 && (1 & layers->rocks_on) != 0;
+    const bool art_food =
+        art == 2 && (1 & layers->food_on) != 0;
+    const bool art_mutagens =
+        art == 3 && (1 & layers->mutagen_on) != 0;
+    const bool art_toxins =
+        art == 4 && (1 & layers->poison_on) != 0;
+    const bool art_house = art == 7;
+    const bool art_fire =
+        layers->fire_in_progress != 0 && art == 6;
+    const uint8_t animal = edit_layer_byte(layers->animal_cell, idx);
+    const uint8_t plant = edit_layer_byte(layers->plant_cell, idx);
+    const bool animal_here =
+        ((animal & (uint8_t)layers->bio_on) & 0x80) != 0 &&
+        layers->animal_active[animal & 0x1f];
+    const bool plant_here =
+        ((plant & (uint8_t)layers->bio_on) & 0x80) != 0 &&
+        layers->plant_active[plant & 0x1f];
+
+    edit_composite_tile(layers->tiles,
+                        edit_tile_base_id(pres, alt, wet,
+                                          edit_wet_nabe(layers, cx, cy)),
+                        true, false, buf);
+    bool living = false;
+    if (art_bones) {
+        edit_composite_tile(layers->tiles, 9, true, true, buf);
+    } else if (animal_here) {
+        edit_composite_tile(
+            layers->tiles,
+            256 + 4 * (animal & 0x1f) + ((animal & 0x60) >> 5),
+            false, true, buf);
+        living = true;
+    } else if (plant_here) {
+        edit_composite_tile(
+            layers->tiles,
+            768 + 4 * (plant & 0x1f) + ((plant & 0x60) >> 5),
+            false, true, buf);
+        living = true;
+    } else if (art_walls) {
+        edit_composite_tile(
+            layers->tiles,
+            edit_tile_wall_id(layers->tall_walls != 0,
+                              edit_wall_mask(layers, cx, cy)),
+            true, true, buf);
+    } else if (art_toxins) {
+        edit_composite_tile(layers->tiles, 2, true, true, buf);
+    } else if (art_mutagens) {
+        edit_composite_tile(layers->tiles, 3, true, true, buf);
+    } else if (art_food) {
+        edit_composite_tile(layers->tiles, 1, true, true, buf);
+    } else if (art_house) {
+        edit_composite_tile(layers->tiles, 0x225, true, true, buf);
+    }
+    if (living && (int)idx == layers->hilite_cell) {
+        if (layers->hilite_invert)
+            for (int i = 0; i < 256; ++i)
+                buf[i] = (uint8_t)(15 - buf[i]);
+        edit_composite_tile(layers->tiles,
+                            7 + (int)((uint8_t)layers->g_time & 1),
+                            true, true, buf);
+    }
+    if (art_fire) {
+        uint32_t h = layers->fire_seed ^ (uint32_t)idx * 2654435761u;
+        h ^= h >> 13;
+        edit_composite_tile(layers->tiles, 0x21d + (int)(h & 3),
+                            true, true, buf);
+    }
+    if (layers->poacher_in_progress != 0 &&
+        (int)idx == layers->dozer_cell) {
+        const int id = edit_tile_dozer_id(layers->dozer_dir);
+        if (id >= 0)
+            edit_composite_tile(layers->tiles, id, true, true, buf);
+    }
+    /* Checker quadrants, in original order temp, moist, soil
+     * (soil last overwrites moist on shared parity). */
+    const int parity_match = ((cx & 1) == (cy & 1));
+    if (layers->temp_on != 0 && !parity_match) {
+        const size_t q = (size_t)((cy & ~1) * layers->cols + (cx | 1));
+        const int v = (int)((edit_layer_byte(layers->cell_lo, q) &
+                             0x38) >>
+                            3) +
+                      layers->shifted_temp;
+        edit_checker(buf, v, kTempLo, kTempHi);
+    }
+    if (layers->moist_on != 0 && parity_match) {
+        const size_t q = (size_t)((cy & ~1) * layers->cols + (cx & ~1));
+        const int v = (int)((edit_layer_byte(layers->cell_lo, q) &
+                             0x38) >>
+                            3) +
+                      layers->shifted_rain;
+        edit_checker(buf, v, kMoistLo, kMoistHi);
+    }
+    if (layers->can_edit_soil != 0 && alt != 0 && parity_match) {
+        const size_t q = (size_t)((cy | 1) * layers->cols + (cx & ~1));
+        const int v =
+            (int)((edit_layer_byte(layers->cell_lo, q) & 0x38) >> 3);
+        edit_checker(buf, v, kSoilLo, kSoilHi);
+    }
+}
+
 int draw_edit_tiles(Framebuffer *fb, RectI rect, int view_cell_x,
                     int view_cell_y, const EditLayers *layers,
                     const EditCellColorHook *color_hook,
@@ -915,6 +1170,9 @@ int draw_edit_tiles(Framebuffer *fb, RectI rect, int view_cell_x,
     if (!fb || !layers || RectI_empty(rect)) return 0;
     const int cols = (RectI_width(rect) + 15) / 16;
     const int rows = (RectI_height(rect) + 15) / 16;
+    const bool use_tiles = layers->tiles &&
+                           TileSet_loaded(layers->tiles) &&
+                           layers->tiles->bank_loaded;
     int drawn = 0;
     for (int row = 0; row < rows; ++row) {
         for (int col = 0; col < cols; ++col) {
@@ -930,19 +1188,29 @@ int draw_edit_tiles(Framebuffer *fb, RectI rect, int view_cell_x,
                 x, y,
                 x + 15 < rect.right ? x + 15 : rect.right,
                 y + 15 < rect.bottom ? y + 15 : rect.bottom);
+            if (use_tiles && !(color_hook && color_hook->fn)) {
+                uint8_t buf[256];
+                memset(buf, 15, sizeof buf);
+                edit_draw_cell_tiles(layers, cx, cy, buf);
+                for (int py = 0; py < RectI_height(cell); ++py)
+                    for (int px = 0; px < RectI_width(cell); ++px)
+                        Framebuffer_set_pixel(
+                            fb, cell.left + px, cell.top + py,
+                            buf[py * 16 + px]);
+                drawn++;
+                if (stats) stats->edit_cells++;
+                continue;
+            }
             uint8_t color;
             if (color_hook && color_hook->fn) {
                 color = color_hook->fn(color_hook->ctx, cx, cy);
             } else {
                 /* Reconstructed fallback from layer bytes: wet
-                 * cells blue, altitude ramp otherwise.  Callers
-                 * with lifemap colours should pass the hook. */
+                 * cells blue, altitude ramp otherwise.  Used
+                 * only when no tile bank is loaded (partial /
+                 * no-data), where the original art is absent. */
                 const uint8_t lo = edit_layer_byte(layers->cell_lo, idx);
                 const uint8_t pres = edit_layer_byte(layers->pres, idx);
-                /* Session 36: wet cells were index 1 (maroon
-                 * lakes in the edit window); the comment above
-                 * always said blue.  Index 4 is the classic
-                 * map's water navy. */
                 color = (lo & 0xc0) ? 4
                         : (uint8_t)(2 + ((pres & 0x78) >> 5));
             }
@@ -1006,15 +1274,15 @@ bool edit_window_tile_rect(const WindowDef *window, int origin_x,
 }
 
 const char *edit_window_title(void) {
-    return "Edit Window - zoomed cells (port legend)";
+    return "Edit Window - zoomed cells";
 }
 
 int edit_legend_count(void) { return 4; }
 
 const EditLegendItem *edit_legend_item(int i) {
     static const EditLegendItem kItems[] = {
-        {"Land", 2, EditLegend_Fill},
-        {"Water", 4, EditLegend_Fill},
+        {"Land", 3, EditLegend_Fill},
+        {"Water", 12, EditLegend_Fill},
         {"Living", 15, EditLegend_Living},
         {"Artifact", 5, EditLegend_Outline},
     };

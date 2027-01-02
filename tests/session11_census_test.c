@@ -246,7 +246,8 @@ static void hook_lab(void *ctx, bool animal, int species) {
     l->lab_animal = animal;
     l->lab_species = species;
 }
-static void hook_message(void *ctx, int32_t v) {
+static void hook_message(void *ctx, int32_t v, int ptr) {
+    (void)ptr;
     ((HookLog *)ctx)->message = v;
 }
 static void hook_redraw(void *ctx, CensusWindowKind kind) {

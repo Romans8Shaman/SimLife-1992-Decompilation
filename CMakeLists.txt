@@ -1444,3 +1444,122 @@ if(BUILD_TESTING)
   set_tests_properties(session53_hold_eval_test
       PROPERTIES TIMEOUT 300)
 endif()
+
+# Session 54: Evaluation draw helper 10:0xef70 + rating bands
+# (10:0xf2c6) + Graphs numeric axis order (_DrawLabels).
+if(BUILD_TESTING)
+  add_executable(session54_eval_test tests/session54_eval_test.c)
+  target_link_libraries(session54_eval_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session54_eval_test)
+  add_test(NAME session54_eval_test COMMAND session54_eval_test)
+  set_tests_properties(session54_eval_test PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 55: Evaluation status producer (10:0xe1be) + click
+# message ptrs (10:0xe197).
+if(BUILD_TESTING)
+  add_executable(session55_eval_status_test
+      tests/session55_eval_status_test.c)
+  target_link_libraries(session55_eval_status_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session55_eval_status_test)
+  add_test(NAME session55_eval_status_test
+      COMMAND session55_eval_status_test)
+  set_tests_properties(session55_eval_status_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 56: Populate placement seeding, World Design name
+# edit field, fallback label/background/name-field fixes.
+if(BUILD_TESTING)
+  add_executable(session56_dialog_test
+      tests/session56_dialog_test.c)
+  target_link_libraries(session56_dialog_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session56_dialog_test)
+  add_test(NAME session56_dialog_test
+      COMMAND session56_dialog_test)
+  set_tests_properties(session56_dialog_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 57: genome panel kind adoption / index fallback.
+if(BUILD_TESTING)
+  add_executable(session57_genome_test
+      tests/session57_genome_test.c)
+  target_link_libraries(session57_genome_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session57_genome_test)
+  add_test(NAME session57_genome_test
+      COMMAND session57_genome_test)
+  set_tests_properties(session57_genome_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 58: phenotype/variables/gene-order/physics accept.
+if(BUILD_TESTING)
+  add_executable(session58_panels_test
+      tests/session58_panels_test.c)
+  target_link_libraries(session58_panels_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session58_panels_test)
+  add_test(NAME session58_panels_test
+      COMMAND session58_panels_test)
+  set_tests_properties(session58_panels_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 59: preference tile popup, gauge colours, gap slice.
+if(BUILD_TESTING)
+  add_executable(session59_panels_test
+      tests/session59_panels_test.c)
+  target_link_libraries(session59_panels_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session59_panels_test)
+  add_test(NAME session59_panels_test
+      COMMAND session59_panels_test)
+  set_tests_properties(session59_panels_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 60: edit-window tile art.
+if(BUILD_TESTING)
+  add_executable(session60_lifeops_test
+      tests/session60_lifeops_test.c)
+  target_link_libraries(session60_lifeops_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session60_lifeops_test)
+  add_test(NAME session60_lifeops_test
+      COMMAND session60_lifeops_test)
+  set_tests_properties(session60_lifeops_test
+      PROPERTIES TIMEOUT 300)
+  add_executable(session60_edit_tiles_test
+      tests/session60_edit_tiles_test.c)
+  target_link_libraries(session60_edit_tiles_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session60_edit_tiles_test)
+  add_test(NAME session60_edit_tiles_test
+      COMMAND session60_edit_tiles_test)
+  set_tests_properties(session60_edit_tiles_test
+      PROPERTIES TIMEOUT 300)
+endif()
+
+# Session 61: Carrot/Speciate/Fund/Rodney.
+if(BUILD_TESTING)
+  add_executable(session61_dialogs_test
+      tests/session61_dialogs_test.c)
+  target_link_libraries(session61_dialogs_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session61_dialogs_test)
+  add_test(NAME session61_dialogs_test
+      COMMAND session61_dialogs_test)
+  set_tests_properties(session61_dialogs_test
+      PROPERTIES TIMEOUT 300)
+  add_executable(session61_test tests/session61_test.c)
+  target_link_libraries(session61_test
+      PRIVATE win16_shim simlife_platform simlife_core)
+  simlife_warnings(session61_test)
+  add_test(NAME session61_test COMMAND session61_test)
+  set_tests_properties(session61_test PROPERTIES TIMEOUT 300)
+endif()
